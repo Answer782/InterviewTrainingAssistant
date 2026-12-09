@@ -1,0 +1,30 @@
+name: Windows 故障反馈
+description: 提交可复现的故障和脱敏诊断
+title: '[故障] '
+body:
+  - type: input
+    id: build
+    attributes:
+      label: 应用版本及 ZIP SHA-256
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows 版本与架构
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤、预期和实际结果
+      description: 用虚构项目或最少的示例数据复现。若涉及音频或网络，只填设备类别或连接方式。
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: 错误码与脱敏诊断片段
+      description: 请检查附件，移除密钥、手机访问链接、账号、资料正文、转写、截图和私人路径。
+    validations:
+      required: false

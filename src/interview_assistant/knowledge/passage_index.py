@@ -1,0 +1,222 @@
+"""Local passage embeddings bound to one active project's evidence order."""
+
+import sys
+from dataclasses import dataclass, replace
+from pathlib import Path
+from zipfile import BadZipFile, ZipFile
+
+import numpy as np
+
+from .chunker import card_heading_tokens
+from .semantic_encoder import LocalSemanticEncoder
+
+GTE_MODEL_SHA256 = "ab2bd164ebd8ca9003dc49a981b611e849b5d326f504c8873ba76e07fa6c0082"
+GTE_TOKENIZER_SHA256 = "3a56def25aa40facc030ea8b0b87f3688e4b3c39eb8b45d5702b3a1300fe2a20"
+MODEL_DIRECTORY = Path("semantic/gte-multilingual-base")
+MAX_INDEX_BYTES = 64 * 1024 * 1024
+IMPORTED_PASSAGE_INDEX = ".passage-index.npz"
+# Two vectors per passage and one per alias. Bound the native work needed
+# for one import independently of the format's maximum decoded size.
+_IMPORT_VECTOR_LIMIT = 8192
+_NAMES = {"epoch", "evidence_ids", "body", "title", "alias_row", "alias"}
+_LEGACY_ALIAS_LAYOUT = 0
+_CARD_HEADING_ALIAS_LAYOUT = 1
+
+
+def gte_asset_directory(models: Path) -> Path | None:
+    bundled_root = getattr(sys, "_MEIPASS", None)
+    roots = (Path(bundled_root), models) if bundled_root else (models,)
+    for root in roots:
+        directory = root / MODEL_DIRECTORY
+        if (directory / "model_int8.onnx").is_file() and (directory / "tokenizer.json").is_file():
+            return directory
+    return None
+
+
+def gte_encoder(directory: Path) -> LocalSemanticEncoder:
+    return LocalSemanticEncoder.shared(
+        directory / "model_int8.onnx", directory / "tokenizer.json",
+        max_length=192, pooled_output="sentence_embedding",
+        model_sha256=GTE_MODEL_SHA256, tokenizer_sha256=GTE_TOKENIZER_SHA256,
+    )
+
+
+def index_path(models: Path, pack_epoch: str) -> Path:
+    return models / MODEL_DIRECTORY / "indexes" / f"{pack_epoch}.npz"
+
+
+def encode_batches(encoder: LocalSemanticEncoder, texts: tuple[str, ...], *, check_cancelled=None) -> np.ndarray:
+    batches = []
+    for begin in range(0, len(texts), 12):
+        group = texts[begin:begin + 12]
+        if check_cancelled is not None:
+            check_cancelled()
+            if isinstance(encoder, LocalSemanticEncoder):
+                batches.append(encoder.encode(group, check_cancelled=check_cancelled))
+                continue
+        batches.append(encoder.encode(group))
+    return np.vstack(batches)
+
+
+def passage_title(item) -> str:
+    return item.location.rsplit(" > ", 1)[-1].split("｜")[-1].strip()
+
+
+def _authored_aliases(chunks, library, heading_ids):
+    entries = {entry.entry_id: entry for entry in library._entries() if entry.response_policy != "LOCAL_FINAL"}
+    aliases = []
+    for row, item in enumerate(chunks):
+        for entry_id in sorted(entries.keys() & heading_ids(item.location)):
+            entry = entries[entry_id]
+            aliases.extend((row, text) for text in (*entry.patterns, *entry.semantic_patterns))
+    return tuple(dict.fromkeys(aliases))
+
+
+def _legacy_heading_ids(location: str) -> tuple[str, ...]:
+    parts = location.rsplit("｜", 2)
+    return (parts[1],) if len(parts) == 3 else ()
+
+
+def aliases_for_passages(retriever, library, reviewed=()):
+    """Bind owned author aliases to their matching context headings."""
+    authored = _authored_aliases(retriever._chunks, library, card_heading_tokens)
+    if not reviewed:
+        return authored
+    by_id = {item.evidence_id: row for row, item in enumerate(retriever._chunks)}
+    aliases = list(authored)
+    aliases.extend((by_id[identifier], text) for identifier, text in reviewed)
+    return tuple(dict.fromkeys(aliases))
+
+
+def imported_index_path(prepared) -> Path | None:
+    version = prepared.context.path.parent.parent.parent
+    if version.name != prepared.material_fingerprint:
+        return None
+    return version / IMPORTED_PASSAGE_INDEX
+
+
+def compile_imported_passages(prepared, models: Path, destination: Path, *, check_cancelled) -> None:
+    """Prepare a derived index inside the caller's disposable import copy."""
+    from .context_retriever import ContextPackRetriever
+
+    assets = gte_asset_directory(models)
+    if assets is None:
+        return
+    check_cancelled()
+    retriever = ContextPackRetriever(prepared.context)
+    items = retriever._chunks
+    if not items or 2 * len(items) > _IMPORT_VECTOR_LIMIT:
+        return
+    ids = tuple(item.evidence_id for item in items)
+    prebuilt = index_path(models, prepared.pack_epoch)
+    if prebuilt.is_file():
+        try:
+            with prebuilt.open("rb") as stream:
+                PassageIndex.load(stream, epoch=prepared.pack_epoch, evidence_ids=ids)
+            return
+        except (OSError, ValueError, BadZipFile):
+            # A bad optional cache can be replaced by a derived index inside
+            # this new version, without touching the configured model cache.
+            pass
+    aliases = aliases_for_passages(retriever, prepared.answer_library)
+    if 2 * len(items) + len(aliases) > _IMPORT_VECTOR_LIMIT:
+        return
+    index = PassageIndex.build(gte_encoder(assets), items, aliases, check_cancelled=check_cancelled)
+    check_cancelled()
+    with destination.open("xb") as stream:
+        index.save(stream, epoch=prepared.pack_epoch, evidence_ids=ids)
+
+
+@dataclass(frozen=True)
+class PassageIndex:
+    """Rank the existing corpus while keeping its original text outside the index."""
+
+    body: np.ndarray
+    title: np.ndarray
+    alias_row: np.ndarray
+    alias: np.ndarray
+    alias_layout: int = _CARD_HEADING_ALIAS_LAYOUT
+
+    @classmethod
+    def build(cls, encoder, evidence, aliases, *, check_cancelled=None) -> "PassageIndex":
+        headings = tuple(passage_title(item) for item in evidence)
+        passages = tuple(f"{heading}\n{item.text[:400]}" for heading, item in zip(headings, evidence, strict=True))
+        examples = tuple(dict.fromkeys(text for _row, text in aliases))
+        body = encode_batches(encoder, passages, check_cancelled=check_cancelled)
+        if examples:
+            encoded = encode_batches(encoder, examples, check_cancelled=check_cancelled)
+            ordinal = {text: row for row, text in enumerate(examples)}
+            alias = encoded[[ordinal[text] for _row, text in aliases]]
+        else:
+            alias = np.empty((0, body.shape[1]), dtype=np.float32)
+        return cls(body, encode_batches(encoder, headings, check_cancelled=check_cancelled),
+                   np.asarray([row for row, _text in aliases], dtype=np.int32), alias)
+
+    def with_imported_aliases(self, chunks, library, encoder) -> "PassageIndex":
+        """Rebind only aliases affected by older imports' heading parser."""
+        if self.alias_layout != _LEGACY_ALIAS_LAYOUT:
+            return self
+        previous = _authored_aliases(chunks, library, _legacy_heading_ids)
+        corrected = _authored_aliases(chunks, library, card_heading_tokens)
+        if previous == corrected:
+            return self
+        if 2 * len(chunks) + len(corrected) > _IMPORT_VECTOR_LIMIT:
+            corrected = ()
+
+        # The old compiler emitted one row per exact (section, alias) pair.
+        # Reuse its vectors by text only when that entire sequence matches.
+        vectors = {}
+        if self.alias_row.tolist() == [row for row, _ in previous]:
+            vectors = {text: vector for (_, text), vector in zip(previous, self.alias, strict=True)}
+        missing = tuple(dict.fromkeys(text for _, text in corrected if text not in vectors))
+        if missing:
+            vectors.update(zip(missing, encode_batches(encoder, missing), strict=True))
+        alias = (np.stack([vectors[text] for _, text in corrected]) if corrected
+                 else np.empty((0, self.body.shape[1]), dtype=np.float32))
+        return replace(self, alias_row=np.asarray([row for row, _ in corrected], dtype=np.int32), alias=alias,
+                       alias_layout=_CARD_HEADING_ALIAS_LAYOUT)
+
+    def score_components(self, queries: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        title = queries @ self.title.T
+        heading = title
+        if self.alias_row.size:
+            heading = title.copy()
+            scores = queries @ self.alias.T
+            np.maximum.at(heading.T, self.alias_row, scores.T)
+        return queries @ self.body.T, title, heading
+
+    def scores(self, queries: np.ndarray) -> np.ndarray:
+        body, _, heading = self.score_components(queries)
+        return 0.65 * body + 0.35 * heading
+
+    def save(self, file, *, epoch: str, evidence_ids: tuple[str, ...]) -> None:
+        np.savez_compressed(
+            file, epoch=epoch, evidence_ids=evidence_ids, body=self.body, title=self.title,
+            alias_row=self.alias_row, alias=self.alias, alias_layout=self.alias_layout,
+        )
+
+    @classmethod
+    def load(cls, file, *, epoch: str, evidence_ids: tuple[str, ...], dimensions: int = 768) -> "PassageIndex":
+        with ZipFile(file) as archive:
+            members = archive.infolist()
+            legacy = {name + ".npy" for name in _NAMES}
+            names = {item.filename for item in members}
+            if (len(members) != len(names) or names not in (legacy, legacy | {"alias_layout.npy"})
+                    or sum(item.file_size for item in members) > MAX_INDEX_BYTES):
+                raise ValueError("Unexpected passage index layout")
+        file.seek(0)
+        with np.load(file, allow_pickle=False) as content:
+            if str(content["epoch"].item()) != epoch or tuple(content["evidence_ids"]) != evidence_ids:
+                raise ValueError("Passage index does not match the current pack")
+            body, title, alias_row, alias = (
+                content["body"], content["title"], content["alias_row"], content["alias"],
+            )
+            layout = content["alias_layout"].item() if "alias_layout" in content else _LEGACY_ALIAS_LAYOUT
+        if type(layout) is not int or layout not in (_LEGACY_ALIAS_LAYOUT, _CARD_HEADING_ALIAS_LAYOUT):
+            raise ValueError("Unexpected passage alias layout")
+        if (body.shape != (len(evidence_ids), dimensions) or title.shape != body.shape
+                or alias_row.ndim != 1 or alias_row.dtype != np.int32 or alias.shape != (alias_row.size, dimensions)
+                or np.any(alias_row < 0) or np.any(alias_row >= len(evidence_ids))
+                or any(table.dtype != np.float32 or not np.isfinite(table).all() for table in (body, title, alias))):
+            raise ValueError("Invalid passage embeddings")
+        return cls(body, title, alias_row, alias, layout)

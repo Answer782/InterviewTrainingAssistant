@@ -1,0 +1,301 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "interview-training-assistant"
+version = "1.0.0-preview"
+description = "Windows Chinese interview training and permitted AI assistance tool"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = { file = "LICENSE" }
+authors = [{ name = "Interview Training Assistant Contributors" }]
+dependencies = [
+  "PySide6>=6.8,<6.9",
+  "PyYAML>=6.0,<7",
+  "opencc-python-reimplemented>=0.1.7,<0.2",
+  "pydantic>=2.9,<3",
+  "PyMuPDF>=1.24,<2",
+  "python-docx>=1.1,<2",
+  "numpy>=2.0,<3",
+  "httpx>=0.28,<0.29",
+  "websockets==17.3",
+  "segno==1.6.6",
+  "SoundCard>=0.2,<1; sys_platform == 'win32'",
+  "onnxruntime>=1.20,<2; sys_platform == 'win32'",
+  # The local ONNX encoder uses this tokenizer at both index-build and
+  # runtime. Keeping it declared prevents a candidate package from passing
+  # static index checks but failing the first semantic retrieval import.
+  "tokenizers>=0.20,<1",
+  "winrt-Windows.Graphics; sys_platform == 'win32'",
+  "winrt-Windows.Graphics.Capture.Interop; sys_platform == 'win32'",
+  "winrt-Windows.Graphics.DirectX; sys_platform == 'win32'",
+  "winrt-Windows.Graphics.DirectX.Direct3D11.Interop>=4.1,<5; sys_platform == 'win32'",
+  "winrt-Windows.Graphics.Imaging; sys_platform == 'win32'",
+  "winrt-Windows.Storage.Streams; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+audio = [
+  "PyAudioWPatch>=0.2.12.7",
+  "numpy>=2.0,<3",
+  "onnxruntime>=1.20,<2; sys_platform != 'win32'",
+  "webrtcvad-wheels>=2.0.14",
+  "sounddevice>=0.5,<1",
+  "SoundCard>=0.2,<1; sys_platform != 'win32'",
+]
+dev = [
+  "pytest>=8.3,<9",
+  "pytest-asyncio>=0.24,<1",
+  "pytest-qt>=4.4,<5",
+  "ruff>=0.8,<1",
+  "mypy==1.18.2",
+  "types-PyYAML==6.0.12.20260906",
+  "pyinstaller>=6.11,<7",
+]
+
+[project.scripts]
+interview-training-assistant = "interview_assistant.simplified_app:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/interview_assistant"]
+# The development tree retains historical diagnostic/test inputs until their
+# callers are migrated. They are outside the current production inventory and
+# must not return through Hatch's recursive package collection.
+exclude = [
+  "src/interview_assistant/main.py",
+  "src/interview_assistant/qwen_standby_app.py",
+  "src/interview_assistant/launcher_startup.py",
+  "src/interview_assistant/stable_launcher.py",
+  "src/interview_assistant/startup_progress.py",
+  "src/interview_assistant/application/asr_pipeline.py",
+  "src/interview_assistant/application/cloud_asr_pipeline.py",
+  "src/interview_assistant/application/composition.py",
+  "src/interview_assistant/application/controller.py",
+  "src/interview_assistant/application/answer_draft_lifecycle.py",
+  "src/interview_assistant/application/answer_execution_bindings.py",
+  "src/interview_assistant/application/answer_execution_composition.py",
+  "src/interview_assistant/application/answer_execution_delivery.py",
+  "src/interview_assistant/application/answer_execution_facets.py",
+  "src/interview_assistant/application/answer_execution_root.py",
+  "src/interview_assistant/application/answer_owner_completion.py",
+  "src/interview_assistant/application/answer_pack_handoff.py",
+  "src/interview_assistant/application/answer_terminal_persistence.py",
+  "src/interview_assistant/application/candidate_microphone_runtime.py",
+  "src/interview_assistant/application/cloud_asr_runtime.py",
+  "src/interview_assistant/application/diagnostic_failure_capture.py",
+  "src/interview_assistant/application/resident_audio_capture.py",
+  "src/interview_assistant/application/resident_business_authority.py",
+  "src/interview_assistant/application/resident_cancel_delegation.py",
+  "src/interview_assistant/application/resident_controller_evidence_hooks.py",
+  "src/interview_assistant/application/resident_evidence_wire.py",
+  "src/interview_assistant/application/resident_gui_capture_binding.py",
+  "src/interview_assistant/application/session_application_service.py",
+  "src/interview_assistant/application/session_preparation_retention.py",
+  "src/interview_assistant/application/session_restore_application_service.py",
+  "src/interview_assistant/application/session_shutdown_application_service.py",
+  "src/interview_assistant/application/session_start_retirement.py",
+  "src/interview_assistant/application/speech_question_bridge.py",
+  "src/interview_assistant/application/startup_application_service.py",
+  "src/interview_assistant/application/question_coordinator.py",
+  "src/interview_assistant/release_live_observation.py",
+  "src/interview_assistant/release_runtime_observation.py",
+  "src/interview_assistant/release_scene_actions.py",
+  "src/interview_assistant/resident_breaker_recheck.py",
+  "src/interview_assistant/resident_candidate_runtime.py",
+  "src/interview_assistant/resident_config_transition.py",
+  "src/interview_assistant/resident_device_transition.py",
+  "src/interview_assistant/resident_early_entry.py",
+  "src/interview_assistant/resident_gui_lifecycle.py",
+  "src/interview_assistant/resident_gui_phone_proof.py",
+  "src/interview_assistant/resident_idle_capture.py",
+  "src/interview_assistant/resident_idle_recovery.py",
+  "src/interview_assistant/resident_keeper_completion.py",
+  "src/interview_assistant/resident_phone_sql_admission.py",
+  "src/interview_assistant/resident_recovery_status.py",
+  "src/interview_assistant/resident_start_reconciliation.py",
+  "src/interview_assistant/resident_successor_fence.py",
+  "src/interview_assistant/resident_supervisor_composition.py",
+  "src/interview_assistant/resident_supervisor_runtime.py",
+  "src/interview_assistant/asr/qwen_*.py",
+  "src/interview_assistant/speaker/**",
+  "src/interview_assistant/storage/speaker_profiles.py",
+  "src/interview_assistant/ui/speaker_enrollment_dialog.py",
+  "src/interview_assistant/ui/new_interview_dialog.py",
+  "src/interview_assistant/ui/main_window.py",
+  "src/interview_assistant/session/reading*.py",
+  "src/interview_assistant/session/mobile_commands.py",
+  "src/interview_assistant/mobile/gateway.py",
+  "src/interview_assistant/mobile/reading_transport.py",
+  "src/interview_assistant/mobile/resident_phone_facade.py",
+  "src/interview_assistant/web/dual_phone_server.py",
+  "src/interview_assistant/web/mobile_server.py",
+  "src/interview_assistant/web/reading_ui.py",
+  "src/interview_assistant/web/resident_phone_owner.py",
+  "src/interview_assistant/storage/runtime_v20.py",
+  "src/interview_assistant/storage/runtime_v21.py",
+  "src/interview_assistant/storage/runtime_v22.py",
+  "src/interview_assistant/storage/runtime_v25.py",
+]
+
+[tool.hatch.build.targets.wheel.force-include]
+"config/project_registry.json" = "interview_assistant/_bundled/project_registry.json"
+"docs/LOCAL_PROJECT_PACK.md" = "interview_assistant/_bundled/LOCAL_PROJECT_PACK.md"
+"docs/PROJECT_PACK_FICTIONAL_EXAMPLE.zip" = "interview_assistant/_bundled/PROJECT_PACK_FICTIONAL_EXAMPLE.zip"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+asyncio_mode = "auto"
+addopts = "-ra"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "UP035", "UP037", "UP042"]
+
+# Only migrated modules are gated strictly; legacy imports remain visible for
+# their real signatures but are not silently treated as fully migrated code.
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+strict = true
+follow_imports = "silent"
+files = [
+  "src/interview_assistant/release_verified_metadata_contract.py",
+  "maintenance/release_verified_metadata_retirement.py",
+  "maintenance/database_copy_upgrade.py",
+  "maintenance/database_copy_path_handles.py",
+  "maintenance/database_copy_nt.py",
+  "maintenance/database_copy_memory.py",
+  "src/interview_assistant/storage/current_schema_v27.py",
+  "src/interview_assistant/storage/schema_v27_definition.py",
+  "maintenance/source_identity.py",
+  "maintenance/benchmarks.py",
+  "maintenance/artifacts.py",
+  "maintenance/artifact_native.py",
+  "maintenance/artifact_install_guard.py",
+  "maintenance/artifact_delete.py",
+  "maintenance/artifact_schema.py",
+  "maintenance/artifact_schedule.py",
+  "maintenance/artifact_success.py",
+  "maintenance/diagnostics.py",
+  "maintenance/diagnostic_drills.py",
+  "src/interview_assistant/asr/errors.py",
+  "src/interview_assistant/configuration_compat.py",
+  "src/interview_assistant/storage/project_registration.py",
+  "maintenance/release_registration.py",
+  "src/interview_assistant/release_operation_contract.py",
+  "src/interview_assistant/release_interrupted_plan_contract.py",
+  "src/interview_assistant/release_entry.py",
+  "maintenance/release_entry_tool.py",
+  "maintenance/release_cli.py",
+  "maintenance/release_inputs.py",
+  "maintenance/release_native.py",
+  "maintenance/release_quiescence.py",
+  "maintenance/release_runner.py",
+  "maintenance/release_acceptance.py",
+  "maintenance/release_scene_semantics.py",
+  "maintenance/release_final_resource.py",
+  "maintenance/release_staged_abandon.py",
+  "maintenance/release_interrupted_plan_retirement.py",
+  "maintenance/release_managed_semantics.py",
+  "maintenance/release_stop_observer.py",
+  "maintenance/release_runtime_absence.py",
+  "src/interview_assistant/release_postcheck.py",
+  "src/interview_assistant/release_runtime_observation.py",
+  "src/interview_assistant/release_live_observation.py",
+  "src/interview_assistant/release_scene_actions.py",
+  "src/interview_assistant/release_shell_protocol.py",
+  "src/interview_assistant/diagnostic_asr.py",
+  "src/interview_assistant/diagnostic_release.py",
+  "maintenance/__main__.py",
+  "maintenance/test_runner.py",
+  "maintenance/test_observation.py",
+  "maintenance/pytest_finalization_recovery.py",
+  "maintenance/pytest_same_plan_finalization_recovery.py",
+  "maintenance/test_suite.py",
+  "maintenance/build_runner.py",
+  "maintenance/test_secrets.py",
+  "maintenance/test_guards.py",
+  "maintenance/controller_harness.py",
+  "maintenance/native_contract_catalog.py",
+  "maintenance/native_contract_harness.py",
+  "maintenance/native_contract_native.py",
+  "maintenance/stable_navigation_capability.py",
+  "maintenance/controller_harness_manifest.py",
+  "maintenance/packs.py",
+  "maintenance/packs_schema.py",
+  "maintenance/packs_compile.py",
+  "maintenance/packs_verify.py",
+  "maintenance/packs_cli.py",
+  "maintenance/packs_cases.py",
+  "maintenance/packs_lineage.py",
+  "maintenance/packs_acceptance.py",
+  "maintenance/packs_acceptance_run.py",
+  "src/interview_assistant/diagnostics.py",
+  "src/interview_assistant/diagnostic_events.py",
+  "src/interview_assistant/diagnostic_records.py",
+  "src/interview_assistant/diagnostic_bridge.py",
+  "src/interview_assistant/diagnostic_export.py",
+  "src/interview_assistant/diagnostic_context.py",
+  "src/interview_assistant/application/diagnostic_lifecycle.py",
+  "src/interview_assistant/application/diagnostic_service.py",
+  "src/interview_assistant/application/diagnostic_probe.py",
+  "src/interview_assistant/application/diagnostic_answer.py",
+  "src/interview_assistant/application/diagnostic_source.py",
+  "src/interview_assistant/application/diagnostic_question.py",
+  "src/interview_assistant/application/diagnostic_shutdown.py",
+  "src/interview_assistant/application/diagnostic_shutdown_wiring.py",
+  "src/interview_assistant/application/history_query.py",
+  "src/interview_assistant/application/answer_persistence.py",
+  "src/interview_assistant/application/answer_owner_completion.py",
+  "src/interview_assistant/application/answer_application.py",
+  "src/interview_assistant/application/answer_application_ports.py",
+  "src/interview_assistant/application/answer_application_state.py",
+  "src/interview_assistant/application/answer_bundle_adapter.py",
+  "src/interview_assistant/application/answer_bundle_composition.py",
+  "src/interview_assistant/application/answer_draft_lifecycle.py",
+  "src/interview_assistant/application/answer_evidence_preparation.py",
+  "src/interview_assistant/application/answer_execution_bindings.py",
+  "src/interview_assistant/application/answer_execution_composition.py",
+  "src/interview_assistant/application/answer_execution_delivery.py",
+  "src/interview_assistant/application/answer_execution_facets.py",
+  "src/interview_assistant/application/answer_execution_ports.py",
+  "src/interview_assistant/application/answer_execution_root.py",
+  "src/interview_assistant/application/answer_execution_runtime.py",
+  "src/interview_assistant/application/answer_execution_timeline.py",
+  "src/interview_assistant/application/answer_output_preparation.py",
+  "src/interview_assistant/application/answer_owner_adapters.py",
+  "src/interview_assistant/application/answer_pack_handoff.py",
+  "src/interview_assistant/application/answer_public_input.py",
+  "src/interview_assistant/application/session_services.py",
+  "src/interview_assistant/application/speech_question_bridge.py",
+  "src/interview_assistant/application/session_application_service.py",
+  "src/interview_assistant/application/session_restore_application_service.py",
+  "src/interview_assistant/application/session_shutdown_application_service.py",
+  "src/interview_assistant/application/runtime_presentation.py",
+  "src/interview_assistant/application/interview_application.py",
+  "tests/typecheck/application_boundary.py",
+  "src/interview_assistant/application/startup_application_service.py",
+  "src/interview_assistant/application/session_shutdown_contracts.py",
+  "src/interview_assistant/application/session_preparation_retention.py",
+  "src/interview_assistant/application/session_start_retirement.py",
+  "src/interview_assistant/storage/session_start_proof.py",
+  "src/interview_assistant/application/session_shutdown_end_ports.py",
+  "src/interview_assistant/application/answer_preparation_ports.py",
+  "src/interview_assistant/application/answer_route_audit.py",
+  "src/interview_assistant/application/answer_terminal_persistence.py",
+  "src/interview_assistant/application/answer_writer_recovery.py",
+  "src/interview_assistant/ui/diagnostic_dialog.py",
+]
+
+# ONNX exposes its documented C extension API through top-level re-exports.
+# Read that installed package's API rather than blanket-ignoring missing types.
+[[tool.mypy.overrides]]
+module = ["onnxruntime", "onnxruntime.*"]
+follow_untyped_imports = true
+implicit_reexport = true
