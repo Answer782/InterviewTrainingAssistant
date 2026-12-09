@@ -141,35 +141,28 @@ class PreflightOverview(QGroupBox):
         self._rows = {}
         layout = ReadableColumn(self)
         layout.setContentsMargins(12, 10, 12, 12)
-        layout.setSpacing(9)
-        steps = QWidget(self)
-        steps.setObjectName("preflightWalkthrough")
-        steps_layout = ReadableColumn(steps)
-        steps_layout.setContentsMargins(0, 0, 0, 0)
-        steps_layout.setSpacing(7)
-        for index, text in enumerate((
+        layout.setSpacing(7)
+        instructions = (
             "准备材料。收集你的简历、项目说明，以及能证明你做过哪些工作的代码或报告。",
             "请 AI 整理。导出 AI 提示词和虚构示例 ZIP，连同你的材料一起交给 AI。",
             "核对并导入。照原材料核对 AI 写的内容。如需在本机生成成品，按制作说明操作。"
             "用「管理本地资料包」导入成品，选中项目后点「保存」。",
-            "配置服务。到「云服务与密钥」填写语音地址并保存密钥。回到这里试音，"
-            "成功后点「开始本场」。手机可稍后连接。",
-        ), 1):
-            step = QLabel(f"{index}. {text}")
-            step.setObjectName(f"preflightStep{index}")
-            step.setTextFormat(Qt.TextFormat.PlainText)
-            step.setWordWrap(True)
-            step.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-            steps_layout.addWidget(step)
+            "到「云服务与密钥」保存配置，试音后点「开始本场」。手机可稍后连接。",
+        )
+        steps = QLabel("\n".join(f"{index}. {text}" for index, text in enumerate(instructions, 1)), self)
+        steps.setObjectName("preflightWalkthrough")
+        steps.setTextFormat(Qt.TextFormat.PlainText)
+        steps.setWordWrap(True)
+        steps.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        steps.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         show_steps = not dict(projects()).get(settings().active_project_id)
         walkthrough = QPushButton("收起新手步骤" if show_steps else "展开新手步骤", self)
         walkthrough.setObjectName("preflightWalkthroughToggle")
         walkthrough.setCheckable(True)
         walkthrough.setChecked(show_steps)
         walkthrough.setAutoDefault(False)
-        layout.addWidget(walkthrough, alignment=Qt.AlignmentFlag.AlignLeft)
-        layout.addWidget(steps)
-        steps.setVisible(show_steps)
+        guide_actions = ActionRows()
+        guide_actions.addWidget(walkthrough)
 
         def toggle_walkthrough(expanded: bool) -> None:
             walkthrough.setText("收起新手步骤" if expanded else "展开新手步骤")
@@ -185,7 +178,10 @@ class PreflightOverview(QGroupBox):
             guide.setToolTip("查看制作说明、导出 AI 提示词及示例 ZIP")
             guide.setAutoDefault(False)
             guide.clicked.connect(open_guide)
-            layout.addWidget(guide, alignment=Qt.AlignmentFlag.AlignLeft)
+            guide_actions.addWidget(guide)
+        layout.addLayout(guide_actions)
+        layout.addWidget(steps)
+        steps.setVisible(show_steps)
 
         def open_project():
             if prepare_project is not None and settings().active_project_id not in dict(projects()):
@@ -238,8 +234,8 @@ class PreflightOverview(QGroupBox):
         self._expand.setAutoDefault(False)
         self._expand.setCheckable(True)
         self._expand.toggled.connect(self.refresh)
+        actions.addWidget(self._expand)
         layout.addLayout(actions)
-        layout.addWidget(self._expand, alignment=Qt.AlignmentFlag.AlignLeft)
         checks.changed.connect(self.refresh)
         self.refresh()
 

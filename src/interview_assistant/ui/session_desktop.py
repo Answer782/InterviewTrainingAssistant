@@ -351,7 +351,8 @@ class _SettingsDialog(WorkAreaDialog):
         content_height = (layout.totalHeightForWidth(width) if layout.hasHeightForWidth()
                           else layout.totalSizeHint().height())
         chrome = self.height() - self.pages.height() + 2 * overview.frameWidth()
-        target = min(self.maximumHeight(), max(self.height(), content_height + chrome))
+        # Qt rounds the wrapped content and the viewport frame separately.
+        target = min(self.maximumHeight(), max(self.height(), content_height + chrome + 1))
         if target > self.height():
             self.resize(self.width(), target)
     drafts: SettingsDrafts | None = None
