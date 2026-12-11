@@ -50,6 +50,7 @@ _GROUPED_AUTHORITY = {
     "guardian_max_reopens": "recovery",
     "active_project_id": "session",
     "auto_start_training": "session",
+    "save_session_transcript": "session",
     "mobile_web_enabled": "mobile",
     "phone_start_mode": "mobile",
     **dict.fromkeys(PHONE_READER_FIELDS, "mobile"),
@@ -146,8 +147,9 @@ def flatten_grouped_settings(
             "heartbeat_miss_limit": recovery.get("heartbeat_miss_limit", 3),
         }
     )
-    if "auto_start_training" in session:
-        values["auto_start_training"] = session["auto_start_training"]
+    for key in ("auto_start_training", "save_session_transcript"):
+        if key in session:
+            values[key] = session[key]
     for group, key, field in (
         ("capacity", "profile", "capacity_profile"),
         ("diagnostics", "report_retention", "diagnostic_report_retention"),

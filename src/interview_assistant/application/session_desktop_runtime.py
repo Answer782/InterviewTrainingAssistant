@@ -86,6 +86,7 @@ from .session_diagnostics import (
     write_diagnostic_report,
 )
 from .session_host import run_session_process
+from .transcript_archive import TranscriptArchive
 
 # Undo restores only ordinary preferences. Cloud, phone and capture authority
 # keep their latest explicit settings even if they changed in the same save.
@@ -306,7 +307,7 @@ class SessionDesktopRuntime:
     """
 
     def __init__(self, window, paths, settings_store, guardian_connection, exit_event,
-                 *, guardian_stop_event=None, spawn=spawn_process, on_closed=None, confirm_consent=None,
+                 *, guardian_stop_event=None, spawn=spawn_process, on_closed=None,
                  diagnostic_build=None, session_ended=None, candidate_mute_intent=None):
         self.window, self.paths, self.settings_store = window, paths, settings_store
         self.window.material_paths = paths
@@ -318,11 +319,12 @@ class SessionDesktopRuntime:
             signal.connect(self._refresh_qwen_warmup)
         self.guardian_connection, self.exit_event = guardian_connection, exit_event
         self._session_ended = session_ended
+        self._scene_transcript = None
+        self._pending_transcript_exports = []
         self._candidate_mute_intent = candidate_mute_intent
         self._guardian_stop_event = guardian_stop_event
         self._spawn_process = spawn
         self._on_closed = on_closed
-        self._confirm_consent = confirm_consent
         self._start_admission = None
         self._index_start_wait = None
         self._cloud_dialog = None
@@ -790,29 +792,7 @@ class SessionDesktopRuntime:
             self._event({"kind": "phase", "phase": "stopped"})
             self._error("START-PORTABLE-ASR-REQUIRED")
             return False
-        consent = self.settings_store.load_consent()
-        if not consent.accepted and self._confirm_consent:
-            original_settings = deepcopy(loaded.settings)
-            accepted = self._confirm_consent()
-            # Qt keeps dispatching STOP and settings events while consent is open.
-            if not self._start_current(admission):
-                return False
-            if accepted:
-                current = self.settings_store.load_result()
-                if not self._start_current(admission):
-                    return False
-                if (current.state is not SettingsLoadState.VALID or current.settings != original_settings
-                        or getattr(current, "source_hash", "") != getattr(loaded, "source_hash", "")
-                        or getattr(current, "source_path", None) != getattr(loaded, "source_path", None)):
-                    self._event({"kind": "phase", "phase": "stopped"})
-                    self._error("START-CONFIG-CHANGED")
-                    return False
-                consent = self.settings_store.save_consent(True)
         if not self._start_current(admission):
-            return False
-        if not consent.accepted:
-            self._error("START-CONSENT-REQUIRED")
-            self._event({"kind": "phase", "phase": "stopped"})
             return False
         capture_ready = self._capture_ready()
         if not self._start_current(admission):
@@ -869,7 +849,12 @@ class SessionDesktopRuntime:
             # Only an explicit new scene clears the guardian's privacy choice.
             # At this point the old process has already reached IDLE.
             self._candidate_mute_intent.value = False
+        archive = TranscriptArchive() if not audio_probe and loaded.settings.save_session_transcript else None
         started = self.lifecycle.start()
+        if started and not audio_probe:
+            if self._scene_transcript:
+                self._pending_transcript_exports.append(self._scene_transcript)
+            self._scene_transcript = archive
         # A successful spawn must be retained by lifecycle before STOP runs.
         if self._stop_if_shutdown_requested():
             return False
@@ -958,6 +943,27 @@ class SessionDesktopRuntime:
         if self._session_ended is not None and not probe:
             self._session_ended.value = True
         self._stop_session(exiting=False)
+        if not probe:
+            self._finish_transcript_archive()
+
+    def _finish_transcript_archive(self) -> None:
+        archive, self._scene_transcript = self._scene_transcript, None
+        if archive:
+            self._pending_transcript_exports.append(archive)
+        self._save_transcript_archives()
+
+    def _save_transcript_archives(self) -> None:
+        if not self._pending_transcript_exports:
+            return
+        remaining = []
+        latest = ""
+        for archive in self._pending_transcript_exports:
+            try:
+                latest = str(archive.save(self.paths.root / "transcripts"))
+            except OSError:
+                remaining.append(archive)
+        self._pending_transcript_exports = remaining
+        self.window.apply_event({"kind": "transcript_export", "path": latest, "pending": bool(remaining)})
 
     def _stop_session(self, *, exiting: bool) -> None:
         self._retire_settings_write()
@@ -1024,6 +1030,8 @@ class SessionDesktopRuntime:
                 request_local_data_stop()
         finally:
             self._stop_session(exiting=True)
+        if self.exit_event.is_set():
+            self._finish_transcript_archive()
         if self._balance_task is not None:
             loop, task = self._balance_task
             try:
@@ -1055,16 +1063,19 @@ class SessionDesktopRuntime:
         if name == "settings_undo":
             self._undo_settings()
             return
+        if name == "retry_transcript_export":
+            self._save_transcript_archives()
+            return
         if name == "phone_connection":
             if self._shutdown_requested():
                 return
             self._record_diagnostic({"kind": "diagnostic_action", "action": name})
             if self._application_phone is not None:
-                self._show_phone()
+                self._show_phone(raise_existing=True)
                 self._application_phone.command(name)
                 return
             if self._phone_dialog is not None:
-                self._show_phone()
+                self._show_phone(raise_existing=True)
                 self._request_phone_refresh()
             elif self._phone_open_request is None:
                 self._phone_open_request = self._request_phone_refresh()
@@ -1150,7 +1161,7 @@ class SessionDesktopRuntime:
         parent = self.window.audio_probe_section()
         if parent is None:
             return
-        # Reuse consent, capture protection, exact Job ownership and STOP.
+        # Reuse capture protection, exact Job ownership and STOP.
         if not self._start(audio_probe=True):
             return
         owner = self.lifecycle.worker
@@ -2419,6 +2430,11 @@ class SessionDesktopRuntime:
                     }
                 else:
                     capture.reconnects += 1
+        elif kind == "transcript":
+            if not self._session_id or (self._candidate_muted and event.get("speaker") == TranscriptSpeaker.CANDIDATE):
+                return
+            if self._scene_transcript is not None:
+                self._scene_transcript.add(event)
         elif kind == "answer_result":
             snapshot = event.get("snapshot") or {}
             if not self._session_id or snapshot.get("session_id", self._session_id) != self._session_id:
@@ -2698,17 +2714,17 @@ class SessionDesktopRuntime:
         elif not remaining:
             dialog.rotation_timer.stop()
 
-    def _show_phone(self) -> None:
+    def _show_phone(self, *, raise_existing=False) -> None:
         from io import BytesIO
 
         import segno
         from PySide6.QtCore import Qt, QTimer
         from PySide6.QtGui import QGuiApplication, QPixmap
         from PySide6.QtWidgets import (
-            QDialogButtonBox, QGridLayout, QGroupBox, QLabel, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout,
+            QGridLayout, QGroupBox, QLabel, QLineEdit, QPushButton, QSizePolicy, QVBoxLayout,
         )
 
-        from ..ui.dialog_geometry import ActionRows, WorkAreaDialog, scroll_dialog_body
+        from ..ui.dialog_geometry import ActionRows, ReadableColumn, WorkAreaDialog, scroll_dialog_body
 
         dialog = self._phone_dialog
         if dialog is None:
@@ -2718,7 +2734,7 @@ class SessionDesktopRuntime:
             dialog.setWindowTitle("手机连接")
             dialog.preferred_size = (760, 440)
             layout = QVBoxLayout(dialog)
-            body_layout = QVBoxLayout(scroll_dialog_body(layout, fit_dialog=dialog))
+            body_layout = ReadableColumn(scroll_dialog_body(layout, fit_dialog=dialog))
             dialog.status = QLabel()
             dialog.status.setWordWrap(True)
             body_layout.addWidget(dialog.status)
@@ -2726,6 +2742,7 @@ class SessionDesktopRuntime:
             dialog.service.setWordWrap(True)
             body_layout.addWidget(dialog.service)
             dialog.rows = {}
+            dialog.qr_renderers = {}
             dialog.browser_activity = {}
 
             def links_current():
@@ -2752,6 +2769,8 @@ class SessionDesktopRuntime:
                 copy.setAccessibleName("复制" + title + "链接")
                 scan = QPushButton("显示二维码")
                 scan.setCheckable(True)
+                scan.setChecked(True)
+                scan.setText("收起二维码")
                 scan.setAccessibleName(title + "二维码")
                 for control in (copy, scan):
                     row.addWidget(control)
@@ -2761,6 +2780,7 @@ class SessionDesktopRuntime:
                 image = QLabel()
                 image.setAlignment(Qt.AlignmentFlag.AlignCenter)
                 image.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+                image.setFixedHeight(144)
                 image.hide()
                 card_layout.addWidget(image)
                 dialog.rows[key] = (address, copy, scan, image)
@@ -2777,19 +2797,17 @@ class SessionDesktopRuntime:
                         address.selectAll()
                         address.setFocus()
                         dialog.status.setText("复制失败。链接已选中，可按 Ctrl+C 重试。")
-                    QTimer.singleShot(0, dialog, dialog.fit_content_height)
-
-                def show_code(checked, *, address=address, scan=scan, image=image):
-                    if checked and (not links_current() or not address.text()):
-                        scan.setChecked(False)
-                        return
-                    scan.setText("收起二维码" if checked else "显示二维码")
-                    QTimer.singleShot(0, dialog, dialog.fit_content_height)
-                    if not checked:
+                def render_code(keep_space=False, *, key=key, address=address, scan=scan, image=image):
+                    if (not scan.isChecked() or not address.text() or not links_current()
+                            or self._phone.get(key) != address.text()):
                         image.clear()
-                        image.hide()
+                        if keep_space and scan.isChecked():
+                            image.setText("正在更换二维码…")
+                            image.show()
+                        else:
+                            image.hide()
                         return
-                    # Encode in-process so the role token never leaves the LAN.
+                    # Rebuild in-process only after the replacement URL is admitted.
                     png = BytesIO()
                     qr = segno.make_qr(address.text())
                     scale = max(1, 144 // qr.symbol_size(scale=1)[0])
@@ -2799,26 +2817,29 @@ class SessionDesktopRuntime:
                     image.setPixmap(pixmap)
                     image.show()
 
-                copy.clicked.connect(copy_address)
-                scan.toggled.connect(show_code)
+                def toggle_code(checked, *, scan=scan, render=render_code):
+                    scan.setText("收起二维码" if checked else "显示二维码")
+                    render()
+                    QTimer.singleShot(0, dialog, dialog.fit_content_height)
 
-            actions = QGridLayout()
+                copy.clicked.connect(copy_address)
+                scan.toggled.connect(toggle_code)
+                dialog.qr_renderers[key] = render_code
+
+            actions = ActionRows()
             layout.addLayout(actions)
             dialog.start_phone = QPushButton("开启手机服务")
             dialog.stop_phone = QPushButton("关闭手机服务")
             dialog.refresh_phone = QPushButton("刷新连接")
-            dialog.rotate_tokens = QPushButton("更换令牌")
+            dialog.rotate_tokens = QPushButton("更换令牌（5 秒）")
+            dialog.rotate_tokens.setMinimumWidth(dialog.rotate_tokens.sizeHint().width())
             dialog.rotate_tokens.setToolTip("更换后，旧链接和二维码失效。再次更换需等待 5 秒。")
             dialog.rotation_timer = QTimer(dialog)
             dialog.rotation_timer.setSingleShot(True)
             dialog.rotation_timer.timeout.connect(lambda: self._update_phone_rotation(dialog))
-            for index, button in enumerate((dialog.start_phone, dialog.stop_phone, dialog.refresh_phone,
-                                            dialog.rotate_tokens)):
-                actions.addWidget(button, index // 2, index % 2)
-            buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-            buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
-            buttons.rejected.connect(dialog.reject)
-            layout.addWidget(buttons)
+            for button in (dialog.start_phone, dialog.stop_phone, dialog.refresh_phone, dialog.rotate_tokens):
+                button.setAutoDefault(False)
+                actions.addWidget(button)
             dialog.start_phone.clicked.connect(lambda: self.command({"command": "phone_start"}))
             dialog.stop_phone.clicked.connect(lambda: self.command({"command": "phone_stop"}))
             dialog.refresh_phone.clicked.connect(
@@ -2905,25 +2926,23 @@ class SessionDesktopRuntime:
         elif self._application_phone is not None or any(
                 dialog.rows[key][0].text() != value for key, value in addresses.items()):
             dialog.status.setText("请让手机和电脑接入同一个局域网，再打开链接或扫描二维码。")
-        for key, (address, copy, scan, _) in dialog.rows.items():
+        rotating = status == "rotating" or (mutation is not None and mutation[2] == "phone_rotate_tokens")
+        for key, (address, copy, scan, image) in dialog.rows.items():
             value = addresses[key]
-            if address.text() != value:
-                reveal = scan.isChecked() or not address.text()
-                scan.setChecked(False)
+            keep_space = rotating and not image.isHidden()
+            if address.text() != value or (not rotating and image.text()):
                 address.setText(value)
                 address.setCursorPosition(0)
-                if value and reveal:
-                    scan.setChecked(True)
-            address.setVisible(bool(value))
+                dialog.qr_renderers[key](keep_space)
+            address.setVisible(bool(value) or (rotating and not address.isHidden()))
             copy.setEnabled(bool(value))
             scan.setEnabled(bool(value))
-        dialog.rotate_tokens.setVisible(bool(dialog.link_session_id and self._phone.get("endpoints")))
+        dialog.rotate_tokens.setVisible(bool(dialog.link_session_id and (rotating or self._phone.get("endpoints"))))
         self._update_phone_rotation(dialog)
-        if dialog.isVisible():
-            dialog.raise_()
-        else:
+        if not dialog.isVisible():
             dialog.open()
-        QTimer.singleShot(0, dialog, dialog.fit_content_height)
+        elif raise_existing:
+            dialog.raise_()
 
     def _preflight_stopping(self) -> bool:
         return self._preflight_stop_deadline is not None or self._shutdown_requested()
@@ -3232,8 +3251,7 @@ class SessionDesktopRuntime:
             from ..answer.service_profile import official_deepseek_model
 
             active = self.window.settings
-            if automatic and (not active.deepseek_external_enabled or active.answer_provider_profile
-                              or not self.settings_store.load_consent().accepted):
+            if automatic and (not active.deepseek_external_enabled or active.answer_provider_profile):
                 return
             if check_model and not editable():
                 dialog.balance_status.setText("请在待开始时运行会前自测。")

@@ -48,9 +48,11 @@ class WindowShortcutEditor(QWidget):
             )
             editor.setMaximumSequenceLength(1)
             editor.setClearButtonEnabled(True)
-            editor.findChild(QLineEdit).setPlaceholderText("按下快捷键")
+            hint = "输入框内按 Enter" if name == "submit" else "按下快捷键"
+            editor.findChild(QLineEdit).setPlaceholderText(hint)
             editor.setAccessibleName(_LABELS[name])
-            editor.setToolTip("按键录入。点击输入框右侧的清除按钮关闭该项。")
+            editor.setToolTip("清除后仍可在问题和提示框按 Enter 发送。" if name == "submit"
+                              else "按键录入。点击输入框右侧的清除按钮关闭该项。")
             label = QLabel(_LABELS[name], self)
             label.setBuddy(editor)
             label.setWordWrap(True)

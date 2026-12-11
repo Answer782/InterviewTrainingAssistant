@@ -150,10 +150,8 @@ class QwenWarmup:
 
     def batch_progress(self):
         with self._condition:
-            _, done, total, _, rate = self._progress
-            remaining = max(0, total - done) / rate if rate and total else None
             return (self._batch_project, self._batch_finished, self._batch_total,
-                    self._batch_failed, done, total, remaining)
+                    self._batch_failed, self._stage_progress())
 
     def preparation_status(self) -> str:
         """Report the selected project and model's current stage."""
@@ -170,10 +168,14 @@ class QwenWarmup:
         """Return the measured work and ETA for the current stage."""
         with self._condition:
             status = self.preparation_status()
-            _, done, total, _, rate = self._progress
-            if status != "indexing":
+            if status not in {"indexing", "tail"}:
                 return (status, 1, 1, 0.0) if status == "ready" else (status, 0, 0, None)
-            return status, done, total, max(0, total - done) / rate if rate else None
+            return self._stage_progress()
+
+    def _stage_progress(self):
+        stage, done, total, _, rate = self._progress
+        remaining = max(0, total - done) / rate if rate and total else None
+        return stage, done, total, remaining
 
     def matches(self, settings: AppSettings) -> bool:
         with self._condition:
@@ -181,9 +183,10 @@ class QwenWarmup:
                     and self._profile[0] == settings.qwen_use_gpu
                     and self._profile[1] >= settings.qwen_query_character_limit)
 
-    def _report_pack_progress(self, endpoint, revision, stage, done, total):
+    def _report_pack_progress(self, endpoint, revision, stage, done, total, *, batch_revision=None):
         with self._condition:
-            if self._selected is not endpoint or self._revision != revision:
+            if (self._selected is not endpoint or self._revision != revision
+                    or (batch_revision is not None and self._batch_revision != batch_revision)):
                 return
             previous_stage, previous_done, _, updated, rate = self._progress
             now = monotonic()
@@ -352,6 +355,8 @@ class QwenWarmup:
                     wake.clear()
                     queued = self._batch_pending[0] if self._batch_pending and revision == completed_revision else ""
                     self._batch_project = queued
+                    if queued or revision != completed_revision:
+                        self._progress = ("indexing", 0, 0, monotonic(), 0.0)
                     batch_revision = self._batch_revision
                 if queued:
                     ready = await self._warm_pack(endpoint, revision, queued, batch_revision=batch_revision)
@@ -405,10 +410,10 @@ class QwenWarmup:
             retriever = prepared_passage_retriever(prepared, self._paths.models)
             if retriever is None:
                 return False
-            self._report_pack_progress(endpoint, revision, "indexing", 0, 0)
             warmer = QwenPassageRanker(
                 prepared, retriever, self._paths.models, endpoint=endpoint,
-                report_progress=lambda *args: self._report_pack_progress(endpoint, revision, *args),
+                report_progress=lambda *args: self._report_pack_progress(
+                    endpoint, revision, *args, batch_revision=batch_revision),
             )
             try:
                 with self._condition:

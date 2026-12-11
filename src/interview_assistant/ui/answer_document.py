@@ -132,6 +132,8 @@ class AnswerDocumentView(QTextBrowser):
         self.verticalScrollBar().setValue(vertical)
         self._appearance_changed = False
 
+    extend_context_menu = None
+
     def contextMenuEvent(self, event) -> None:  # noqa: N802 - Qt API
         menu = self.createStandardContextMenu()
         plain, raw = self.toPlainText(), self._raw_answer
@@ -179,6 +181,8 @@ class AnswerDocumentView(QTextBrowser):
                         f"第 {index} 个代码块",
                         lambda value=document.toPlainText(): copy_current(value),
                     )
+        if self.extend_context_menu is not None:
+            self.extend_context_menu(menu)
         menu.exec(position)
 
     def _copy_text(self, value: str, position: QPoint) -> None:

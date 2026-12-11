@@ -72,10 +72,11 @@ def keep_window_in_work_area(window, available) -> None:
 class ActionRows(QLayout):
     """Keep action captions intact and wrap the buttons when width runs out."""
 
-    def __init__(self, *, align_right=False):
+    def __init__(self, *, align_right=False, align_last_right=False):
         super().__init__()
         self._items = []
         self._align_right = align_right
+        self._align_last_right = align_last_right
         self.setContentsMargins(0, 0, 0, 0)
         self.setSpacing(6)
 
@@ -112,9 +113,12 @@ class ActionRows(QLayout):
     def setGeometry(self, rect: QRect) -> None:  # noqa: N802 - Qt API
         super().setGeometry(rect)
         y = rect.y()
-        for items, width, height in self._rows(rect.width()):
+        rows = self._rows(rect.width())
+        for row_index, (items, width, height) in enumerate(rows):
             x = rect.x() + (max(0, rect.width() - width) if self._align_right else 0)
-            for item, size in items:
+            for item_index, (item, size) in enumerate(items):
+                if self._align_last_right and row_index == len(rows) - 1 and item_index == len(items) - 1:
+                    x = max(x, rect.right() - size.width() + 1)
                 item.setGeometry(QRect(x, y, size.width(), height))
                 x += size.width() + self.spacing()
             y += height + self.spacing()
@@ -130,6 +134,9 @@ class ActionRows(QLayout):
             if isinstance(widget, QLabel) and widget.wordWrap():
                 label_width = min(width, widget.fontMetrics().horizontalAdvance(widget.text()) + 4)
                 size = QSize(label_width, widget.heightForWidth(label_width))
+            elif widget is not None and item.hasHeightForWidth():
+                fitted_width = max(item.minimumSize().width(), min(width, size.width()))
+                size = QSize(fitted_width, item.heightForWidth(fitted_width))
             needed = size.width() + (self.spacing() if items else 0)
             if items and used + needed > width:
                 rows.append((items, used, height))

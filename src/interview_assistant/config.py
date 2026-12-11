@@ -589,6 +589,7 @@ class AppSettings:
     # automatically. An explicit “结束本场” still ends only that session; a
     # later full restart creates a fresh configured session.
     auto_start_training: bool = False
+    save_session_transcript: bool = False
     recovery_mode: str = "standard"
     guardian_max_reopens: int = 1
     heartbeat_interval_seconds: float = 1.0
@@ -2148,6 +2149,7 @@ class SettingsStore:
                 "project_pack_epoch": settings.project_pack_epoch,
                 "pack_handoff_intent": settings.pack_handoff_intent,
                 "auto_start_training": settings.auto_start_training,
+                "save_session_transcript": settings.save_session_transcript,
             },
             "cloud_usage": {
                 "deepseek_request_limit": settings.cloud_usage_deepseek_request_limit,

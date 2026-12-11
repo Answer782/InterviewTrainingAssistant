@@ -286,6 +286,9 @@ QComboBox {{
     selection-color: {combo_selection_text};
 }}
 QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {{ border-color: {control_outline}; }}
+QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled, QAbstractSpinBox:disabled QLineEdit {{
+    background: {colors['surface_strong']}; color: {colors['text_muted']}; border-color: {colors['border']};
+}}
 QComboBox QAbstractItemView {{
     background-color: {colors['surface']};
     color: {colors['text']};
@@ -362,6 +365,7 @@ QPushButton[primary="true"]:hover {{ background: {colors['control_hover']}; }}
 QPushButton[primary="true"]:pressed {{ background: {colors['control_pressed']}; }}
 QPushButton:focus {{ border-color: {colors['text']}; }}
 QPushButton:disabled {{ background: {colors['surface_strong']}; color: {colors['text_muted']}; border-color: {colors['border']}; }}
+QPushButton[timeStep="true"] {{ min-width: 38px; min-height: 36px; padding: 0; }}
 QPushButton[topicButton="true"] {{ border-width: 2px; padding: 3px 9px; }}
 QPushButton[topicButton="true"]:checked {{ border-color: {colors['focus']}; }}
 QProgressBar {{

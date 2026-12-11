@@ -5,15 +5,21 @@ from dataclasses import replace
 from threading import Event
 
 from PySide6.QtCore import QThreadPool, QTimer, Signal
-from PySide6.QtWidgets import QFormLayout, QLabel, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFormLayout, QLabel
 
 from ..application.gte_preparation import GteIndexPreparation, measure_gte
 from ..config import DEFAULT_GTE_RECOMMENDATION_SECONDS, SEMANTIC_QUERY_CHARACTER_LIMITS
+from .index_setup_controls import (
+    IndexResultLabel,
+    IndexSetupPanel,
+    SecondsSpinBox,
+    preparation_label,
+    time_fields,
+)
 from .personal_materials_dialog import _LocalOperation
-from .qwen_preparation import _SecondsSpinBox, add_preparation_actions, preparation_label
 
 
-class GteSetup(QWidget):
+class GteSetup(IndexSetupPanel):
     progress_received = Signal(int, int)
     finished = Signal(object, str)
 
@@ -31,39 +37,25 @@ class GteSetup(QWidget):
         for value in SEMANTIC_QUERY_CHARACTER_LIMITS:
             self.limit.addItem(f"{value:,} 字", value)
         self.limit.setCurrentIndex(self.limit.findData(window.settings.gte_query_character_limit))
-        self.target = _SecondsSpinBox()
-        self.target.setRange(0.1, 60.0)
-        self.target.setDecimals(1)
-        self.target.setSingleStep(0.1)
-        self.target.setSuffix(" 秒")
-        self.target.setValue(window.settings.gte_recommendation_seconds)
-        self.target.setAccessibleName("GTE 建议平均耗时")
+        self.target = SecondsSpinBox("GTE 建议平均耗时", window.settings.gte_recommendation_seconds)
         self.note = QLabel("固定字数用于题末选材。答题使用完整题目。")
         self.note.setWordWrap(True)
         self.note.setProperty("muted", True)
         self.index_status = QLabel()
         self.index_status.setWordWrap(True)
         self.index_status.setProperty("muted", True)
-        self.result = QLabel()
-        self.result.setWordWrap(True)
-        self.result.setProperty("muted", True)
-        self.progress = QProgressBar()
-        self.progress.setAccessibleName("GTE 准备或测速进度")
-        self.progress.setProperty("qwenPreparation", True)
-        self.progress.setTextVisible(False)
-        self.progress.hide()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        self.result = IndexResultLabel()
+        self.progress = self.progress_bar("GTE 准备或测速进度")
+        layout = self.layout_column
         form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.addRow("字数上限", self.limit)
-        form.addRow(self.note)
-        form.addRow("建议平均耗时", self.target)
         layout.addLayout(form)
+        layout.addWidget(self.note)
+        layout.addLayout(time_fields(self.target))
         (self.reset_timing, self.all_button, self.cancel_button,
-         self.test_button, self.recommend_button) = add_preparation_actions(layout, self._start)
+         self.test_button, self.recommend_button) = self.add_index_actions(self._start)
         self.test_button.setToolTip("字数上限为自动时，测试 6,000 字。")
-        form.addRow(self.reset_timing)
         layout.addWidget(self.progress)
         layout.addWidget(self.index_status)
         layout.addWidget(self.result)
@@ -91,7 +83,7 @@ class GteSetup(QWidget):
         enabled = (self.pending is None and self.window.material_paths is not None and self.window._phase == "stopped"
                    and bool(self.dialog.project.currentData()) and (operation is None or operation.done())
                    and not self.window._local_data_stop_requested.is_set())
-        _, done, total, failed, indexing, cancelled = self.service.status() if self.service else ("idle", 0, 0, 0, False, False)
+        state, done, total, failed, indexing, cancelled = self.service.status() if self.service else ("idle", 0, 0, 0, False, False)
         self.all_button.setEnabled(enabled and not indexing)
         can_test = enabled and not indexing and self.service is not None and self.service.ready_for(self.dialog.project.currentData())
         self.test_button.setEnabled(can_test)
@@ -109,11 +101,15 @@ class GteSetup(QWidget):
                     self.progress.setValue(done * 1000 + round(vectors / vector_total * 1000))
                 else:
                     self.progress.setRange(0, 0)
-            detail = preparation_label("gte_indexing", remaining)
+            detail = preparation_label("gte_indexing", remaining, vectors, vector_total)
             self.index_status.setText(f"{detail}。已处理 {done}/{total} 个项目。")
         elif total:
-            self.index_status.setText(f"索引已就绪 {max(0, done - failed)}/{total} 个项目。")
-        elif not self.service or not self.service.ready_for(self.dialog.project.currentData()):
+            completed = max(0, done - failed)
+            state_text = "当前项目索引未能建立。" if state == "failed" else ""
+            self.index_status.setText(f"{state_text}索引已就绪 {completed}/{total} 个项目。")
+        elif self.service is not None and self.service.ready_for(self.dialog.project.currentData()):
+            self.index_status.setText("当前项目索引已就绪。")
+        else:
             self.index_status.setText("请先建立索引，再测速或检测推荐值。")
 
     def _start(self, action):

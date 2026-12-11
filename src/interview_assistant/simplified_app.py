@@ -81,7 +81,7 @@ def _project_pointer_diagnostic(stop_event, connection, exit_event, pointer):
     from time import monotonic
 
     from PySide6.QtCore import Qt, QTimer
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication
 
     from .application.session_diagnostics import (
         AutomaticDiagnosticWriter,
@@ -145,7 +145,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
 
     from .application.session_desktop_runtime import SessionDesktopRuntime
     from .application.session_diagnostics import running_build_identity
-    from .config import CONSENT_STATEMENT, SettingsLoadState, SettingsStore
+    from .config import SettingsLoadState, SettingsStore
     from .knowledge.project_registry import ProjectPackRegistry
     from .ui.qt_language import install_chinese_qt
     from .ui.session_desktop import SessionDesktop
@@ -175,7 +175,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
         startup_error = startup_error or "START-CONFIG-INVALID"
     elif first_run:
         # Defaults for the editable first-install draft. START still needs
-        # saved project and consent, and cloud calls still need local keys.
+        # saved project, and cloud calls still need local keys.
         settings.deepseek_external_enabled = True
         settings.mobile_web_enabled = True
         settings.phone_start_mode = "auto"
@@ -203,15 +203,8 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     window.unavailable_projects = unavailable
     window.settings_repair_hash = repair_hash
 
-    def confirm_consent() -> bool:
-        buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        response = QMessageBox.question(window, "确认使用场景", CONSENT_STATEMENT, buttons,
-                                        QMessageBox.StandardButton.No)
-        return response == QMessageBox.StandardButton.Yes
-
     runtime = SessionDesktopRuntime(window, runtime_paths, store, connection, exit_event,
                                     guardian_stop_event=stop_event, on_closed=app.quit,
-                                    confirm_consent=confirm_consent if runtime_paths.portable else None,
                                     diagnostic_build=diagnostic_build, session_ended=session_ended,
                                     candidate_mute_intent=candidate_mute_intent)
     timer = QTimer()

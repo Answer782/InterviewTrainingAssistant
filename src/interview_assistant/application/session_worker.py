@@ -420,7 +420,8 @@ class SessionWorker:
         self.emit({"kind": "transcript", "speaker": record.speaker.value,
                    "raw_text": record.raw_text, "source_key": record.source_key,
                    "revision": record.segment_revision, "utterance_id": record.utterance_id,
-                   "display_turn": display_turn})
+                   "display_turn": display_turn, "capture_start_ns": record.start_ns,
+                   "capture_end_ns": record.end_ns})
         if not self._accepts_work():
             return True  # The transcript was already admitted before STOP.
         if record.speaker is TranscriptSpeaker.CANDIDATE:

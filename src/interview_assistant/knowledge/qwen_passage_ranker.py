@@ -195,8 +195,19 @@ class QwenPassageRanker:
             cache_key.update(body)
         path = qwen_component(self._models) / "indexes" / f"{cache_key.hexdigest()}.gte-tails"
         self.index_files.add(path)
-        if self._report_progress is not None:
-            self._report_progress("tail", 0, 0)
+        progress = self._report_progress
+        completed = 0
+        if progress is not None:
+            progress("tail", completed, len(texts))
+
+        def batch_completed(count):
+            nonlocal completed
+            completed += count
+            progress("tail", completed, len(texts))
+
+        def encode():
+            return encode_batches(self._retriever.encoder, texts, check_cancelled=self._check_stop,
+                                  batch_completed=batch_completed if progress is not None else None)
         dimensions = self._retriever.passage_index.body.shape[1]
         size = 32 + len(texts) * dimensions * 4
         self._check_stop()
@@ -210,9 +221,9 @@ class QwenPassageRanker:
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
-            return encode_batches(self._retriever.encoder, texts, check_cancelled=self._check_stop)
+            return encode()
 
-        vectors = encode_batches(self._retriever.encoder, texts, check_cancelled=self._check_stop)
+        vectors = encode()
         body = vectors.astype("<f4", copy=False).tobytes()
         temporary = None
         try:
@@ -400,13 +411,15 @@ class QwenPassageRanker:
         # Restrict each embedding view without modifying the source evidence.
         values = [text.encode("utf-8")[:_VIEW_BYTES].decode("utf-8", "ignore") for text in texts]
         if self._logical_cpus > 2 or len(values) <= 2:
-            result = self._encode_batch(values)
-        else:
-            parts = []
-            for offset in range(0, len(values), 2):
-                self._check_stop()
-                parts.append(self._encode_batch(values[offset:offset + 2]))
-            result = np.vstack(parts)
+            return self._encode_index_batch(values)
+        parts = []
+        for offset in range(0, len(values), 2):
+            self._check_stop()
+            parts.append(self._encode_index_batch(values[offset:offset + 2]))
+        return np.vstack(parts)
+
+    def _encode_index_batch(self, values):
+        result = self._encode_batch(values)
         if self._report_progress is not None and self._index_work_total:
             self._index_work_done += sum(self._index_weight(text) for text in values)
             self._report_progress("indexing", self._index_work_done, self._index_work_total)

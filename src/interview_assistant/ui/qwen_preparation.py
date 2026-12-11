@@ -1,69 +1,25 @@
 """Controls for preparing and timing the local Qwen material index."""
 from dataclasses import replace
-from math import ceil
 
-from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal
-from PySide6.QtWidgets import (
-    QCheckBox,
-    QDoubleSpinBox,
-    QFormLayout,
-    QLabel,
-    QProgressBar,
-    QPushButton,
-    QSizePolicy,
-    QVBoxLayout,
-    QWidget,
-)
+from PySide6.QtCore import QThreadPool, QTimer, Signal
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QLabel
 
 from ..config import (
     DEFAULT_QWEN_RECOMMENDATION_SECONDS,
     DEFAULT_QWEN_WAIT_SECONDS,
     QWEN_QUERY_CHARACTER_LIMITS,
 )
-from .dialog_geometry import ActionRows
+from .index_setup_controls import (
+    IndexResultLabel,
+    IndexSetupPanel,
+    SecondsSpinBox,
+    preparation_label,
+    time_fields,
+)
 from .personal_materials_dialog import _LocalOperation
 
 
-def preparation_label(phase, remaining):
-    text = {"loading": "正在加载千问模型", "indexing": "正在建立资料索引", "tail": "正在准备资料补充索引",
-            "gte_indexing": "正在建立 GTE 索引", "cancelled": "已终止建立索引",
-            "ready": "当前项目索引已就绪", "failed": "当前项目索引未能建立", "idle": "当前项目等待建立索引"}.get(phase, "")
-    if phase in {"loading", "indexing", "tail", "gte_indexing"}:
-        if phase == "gte_indexing" and remaining == 0:
-            return "正在核对 GTE 索引"
-        if remaining is None:
-            return text + "，正在估算剩余时间"
-        minutes, seconds = divmod(ceil(remaining), 60)
-        duration = f"{minutes} 分 {seconds:02d} 秒" if minutes else f"{seconds} 秒"
-        return text + f"，预计剩余 {duration}"
-    return text
-
-
-class _SecondsSpinBox(QDoubleSpinBox):
-    def wheelEvent(self, event):  # noqa: N802 - Qt API
-        event.ignore()
-
-
-def add_preparation_actions(layout, on_action):
-    reset = QPushButton("恢复默认时间")
-    reset.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
-    reset.clicked.connect(lambda: on_action("reset"))
-    buttons = []
-    for items in (
-        (("all", "一键建立索引"), ("cancel", "终止建立索引")),
-        (("test", "测试当前字数"), ("recommend", "检测并应用推荐值")),
-    ):
-        row = ActionRows()
-        for action, label in items:
-            button = QPushButton(label)
-            button.clicked.connect(lambda _checked=False, action=action: on_action(action))
-            row.addWidget(button)
-            buttons.append(button)
-        layout.addLayout(row)
-    return reset, *buttons
-
-
-class QwenSetup(QWidget):
+class QwenSetup(IndexSetupPanel):
     measured = Signal(object, str)
 
     def __init__(self, dialog, window, combo_type):
@@ -87,18 +43,8 @@ class QwenSetup(QWidget):
         for value in QWEN_QUERY_CHARACTER_LIMITS:
             self.limit.addItem(f"{value:,} 字", value)
         self.limit.setCurrentIndex(self.limit.findData(window.settings.qwen_query_character_limit))
-        self.recommendation_seconds = _SecondsSpinBox()
-        self.wait_seconds = _SecondsSpinBox()
-        for control, name, value in (
-            (self.recommendation_seconds, "建议平均耗时", window.settings.qwen_recommendation_seconds),
-            (self.wait_seconds, "等待千问上限", window.settings.qwen_wait_seconds),
-        ):
-            control.setRange(0.1, 60.0)
-            control.setDecimals(1)
-            control.setSingleStep(0.1)
-            control.setSuffix(" 秒")
-            control.setValue(value)
-            control.setAccessibleName(name)
+        self.recommendation_seconds = SecondsSpinBox("建议平均耗时", window.settings.qwen_recommendation_seconds)
+        self.wait_seconds = SecondsSpinBox("等待千问上限", window.settings.qwen_wait_seconds)
         self.note = QLabel("超过上限时，千问用末尾文字选材。答题仍使用完整原题。")
         self.note.setWordWrap(True)
         self.note.setProperty("muted", True)
@@ -110,30 +56,20 @@ class QwenSetup(QWidget):
         self.state_text = QLabel()
         self.state_text.setWordWrap(True)
         self.state_text.setProperty("muted", True)
-        self.result_text = QLabel()
-        self.result_text.setWordWrap(True)
-        self.result_text.setProperty("muted", True)
-        self.progress = QProgressBar()
-        self.progress.setAccessibleName("千问准备进度")
-        self.progress.setProperty("qwenPreparation", True)
-        self.progress.setTextVisible(False)
-        self.progress.hide()
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        self.result_text = IndexResultLabel()
+        self.progress = self.progress_bar("千问准备进度")
+        layout = self.layout_column
         form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        form.setFormAlignment(Qt.AlignmentFlag.AlignTop)
         form.addRow("运行设备", self.use_gpu)
-        form.addRow(self.warning)
         form.addRow("字数上限", self.limit)
-        form.addRow(self.note)
-        form.addRow("建议平均耗时", self.recommendation_seconds)
-        form.addRow("等待千问上限", self.wait_seconds)
-        form.addRow(self.keep_indexes)
         layout.addLayout(form)
+        layout.addWidget(self.warning)
+        layout.addWidget(self.note)
+        layout.addLayout(time_fields(self.recommendation_seconds, self.wait_seconds))
+        actions = self.add_index_actions(self._action, self.keep_indexes)
         (self.reset_timing, self.all_button, self.cancel_button,
-         self.test_button, self.recommend_button) = add_preparation_actions(layout, self._action)
-        form.insertRow(6, self.reset_timing)
+         self.test_button, self.recommend_button) = actions
         layout.addWidget(self.progress)
         layout.addWidget(self.state_text)
         layout.addWidget(self.result_text)
@@ -142,8 +78,13 @@ class QwenSetup(QWidget):
         self.timer.setInterval(250)
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
-        dialog.semantic_retrieval_model.currentIndexChanged.connect(self.refresh)
-        dialog.project.currentIndexChanged.connect(self.refresh)
+        dialog.semantic_retrieval_model.currentIndexChanged.connect(self._selection_changed)
+        dialog.project.currentIndexChanged.connect(self._selection_changed)
+        self.refresh()
+
+    def _selection_changed(self, *_args):
+        if not self.testing:
+            self.result_text.clear()
         self.refresh()
 
     def proposed(self):
@@ -247,8 +188,8 @@ class QwenSetup(QWidget):
             elif state == "failed":
                 self.calibration_settings = None
                 self._show_timing(None, "长题测速准备失败")
-        active, complete, count, failed, batch_done, batch_total, batch_remaining = (
-            service.batch_progress() if service else ("", 0, 0, 0, 0, 0, None)
+        active, complete, count, failed, batch = (
+            service.batch_progress() if service else ("", 0, 0, 0, None)
         )
         project = self.dialog.project.currentData()
         aligned = service is not None and service.matches(self.proposed())
@@ -260,23 +201,21 @@ class QwenSetup(QWidget):
         can_test = idle and aligned and state == "ready" and not indexing and not self.testing
         self.test_button.setEnabled(can_test)
         self.recommend_button.setEnabled(can_test)
-        status = preparation_label(state, remaining) if aligned else "索引就绪后即可测试。"
+        status = preparation_label(state, remaining, done, total) if aligned else "索引就绪后即可测试。"
         owner = service.ready_owner() if aligned and state == "ready" else None
         if owner is not None and owner.backend == "cpu" and self.use_gpu.isChecked():
             status += "，本次使用 CPU。建议先测试耗时。"
         if cancelled:
             status = "已终止建立索引，已完成的索引可继续使用。"
         elif active:
-            status = f"正在建立索引 {complete + 1}/{count} · {dict(self.window.project_options).get(active, active)}"
-            if batch_remaining is not None:
-                status += f"，当前项目预计剩余 {ceil(batch_remaining)} 秒"
-            done = complete * 1000 + (round(batch_done / batch_total * 1000) if batch_total else 0)
-            total = count * 1000
+            stage, done, total, remaining = batch
+            name = dict(self.window.project_options).get(active, active)
+            detail = preparation_label(stage, remaining, done, total)
+            status = f"其余项目 {complete + 1}/{count} · {name}\n{detail}"
         elif count and complete == count:
             status += f"。其余项目完成 {complete - failed}/{count} 个"
-        if total and (active or state == "indexing"):
-            status += f" · {round(done / total * 100)}%"
-        self.state_text.setText(status)
-        self.progress.setVisible(indexing and (aligned or bool(active)))
+        if self.state_text.text() != status:
+            self.state_text.setText(status)
         self.progress.setRange(0, total)
         self.progress.setValue(done)
+        self.progress.setVisible(indexing and (aligned or bool(active)))
