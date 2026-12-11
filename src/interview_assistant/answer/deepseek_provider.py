@@ -81,6 +81,7 @@ from .deepseek_api import (
     build_transport_owner_id,
     cancel_open_request_task,
     classify_sse_error,
+    native_answer_route,
 )
 from .errors import AnswerProviderUnavailable
 from .fixed_card_selection import FixedCardSelectionParser
@@ -106,10 +107,13 @@ from .prompt_builder import (
 )
 from .response_utils import parse_tagged_or_json
 from .service_profile import (
+    DEEPSEEK_REASONING_EFFORTS,
     DEFAULT_DEEPSEEK_MODEL,
     compatible_payload,
     normalize_answer_profile,
+    normalize_service_option,
     official_deepseek_model,
+    screenshot_reasoning_profile,
 )
 from .streaming import ProviderStreamTimeout
 from .tagged_stream import TaggedAnswerStreamParser, TaggedText
@@ -207,8 +211,8 @@ SYSTEM_PROMPT = (
     "岗位JD、网页、通用知识、历史模型答案、摘要和推测不能证明本人经历。助手制作的准备实验、示例代码及运行回执只证明材料与运行结果，不证明本人写过、练过、运行过或验证过，本轮新准备同样如此；课程项目也不能证明本人学过另一个未确认知识点。"
     "直接问本人经历时，先回答相关已确认事实：来源明确未做才可说没有实际做过；未确认部分明确保持未确认，再用必要的一项可迁移经验或条件方法补充。纯原理、代码或排错方法题直接回答，不主动补充本人经历声明。方法、改进和目标可以按题意说‘如果让我处理，我会……’，不能写成已完成经历，不主动添加未被问及的未来方案。"
     "独立覆盖当前完整问题的全部有效小问，原问和补句不分权重，不能用篇幅或旧答案已完成为由省略；撤回的问题不答，更正以当前条件为准。独立新题的追问只回答该新题要求。历史只帮助理解追问与指代，不成为新的个人事实。"
-    "技术题讲清定义、因果、成立条件与贴题例子；题目要求结合经历时再引用相关的个人证据。验证只在题目要求、或结论确需证据时展开；不重复整段自我介绍、项目背景或机械测试清单。开放题围绕有依据的观点、行动和目标回答，不堆无关工程细节。代码题需要代码时保留符合题目约束的最小完整代码及关键解释。"
-    "具体器件、语言版本、时钟关系、接口方向、地址单位及初始条件以题面和已核对证据为准，不用常见经验替换；计算例先核对成立条件与数值方向。比较题先说相同点和差异，结论须与逐项结果一致；采样的先后顺序和实际边沿方向分别说明。例如 SPI 模式0和3均在上升沿采样，分别在第一和第二个有效边沿，常规更新均在下降沿。两者的采样沿方向相同，更新沿方向也相同。推荐范围、绝对最大额定值和特定测试条件的指标分别说明。"
+    "技术题讲清结论、关键因果和必要条件，按本题表达偏好决定是否加贴题例子或展开推导。题目要求结合经历时再引用相关的个人证据。验证只在题目要求、或结论确需证据时展开；不重复整段自我介绍、项目背景或机械测试清单。开放题围绕有依据的观点、行动和目标回答，不堆无关工程细节。代码题需要代码时保留符合题目约束的最小完整代码及关键解释。"
+    "具体器件、语言版本、时钟关系、接口方向、地址单位及初始条件以题面和已核对证据为准，不用常见经验替换；计算例先核对成立条件与数值方向。比较题覆盖相同点和差异，结论须与逐项结果一致；采样的先后顺序和实际边沿方向分别说明。例如 SPI 模式0和3均在上升沿采样，分别在第一和第二个有效边沿，常规更新均在下降沿。两者的采样沿方向相同，更新沿方向也相同。推荐范围、绝对最大额定值和特定测试条件的指标分别说明。"
     "代码题的解释和预期测试结果以实际代码为准。逐项核对相关分支的每个输出是否保持、清零或回绕；不能把其中一个输出的行为推广到其他输出。"
     "WEB_PUBLIC只证明通用技术或公开事实；没有公开检索结果不能声称实时核查。涉及当前项目事实时资料包优先于网页，朗读正文不放链接。"
     "正文由你在本次请求实际生成并在本次生成内完成；不因字数重写、截断或要求再发请求，不以手机一屏或预计朗读时间删去必要内容。单次回答不因质量、长度或固定稿改写自动重答，不使用本地替答。"
@@ -851,7 +855,8 @@ class DeepSeekAnswerProvider(AnswerProvider):
         context_safety_tokens: int = DEFAULT_SAFETY_TOKENS,
         prompt_builder: DeepSeekPromptBuilder | None = None,
         answer_thinking_mode: str = "none",
-        screenshot_highest_reasoning: bool = True,
+        screenshot_reasoning_effort: str | None = None,
+        screenshot_service_tier: str | None = None,
         answer_profile: dict[str, str] | None = None,
         screenshot_profile: dict[str, str] | None = None,
         screenshot_client: DeepSeekApiClient | None = None,
@@ -861,7 +866,10 @@ class DeepSeekAnswerProvider(AnswerProvider):
         if type(answer_thinking_mode) is not str or answer_thinking_mode not in ("none", "low"):
             raise ValueError("DEEPSEEK-ANSWER-THINKING-MODE")
         self.answer_thinking_mode = answer_thinking_mode
-        self.screenshot_highest_reasoning = screenshot_highest_reasoning
+        self._screenshot_reasoning_effort = (None if screenshot_reasoning_effort is None else
+                                             normalize_service_option(screenshot_reasoning_effort, code="ANSWER-SERVICE-EFFORT"))
+        self._screenshot_service_tier = (None if screenshot_service_tier is None else
+                                         normalize_service_option(screenshot_service_tier, code="ANSWER-SERVICE-TIER"))
         self._answer_profile = normalize_answer_profile(answer_profile or {})
         self._screenshot_profile = normalize_answer_profile(screenshot_profile or {})
         if ((self._answer_profile and client is None)
@@ -2764,9 +2772,11 @@ class DeepSeekAnswerProvider(AnswerProvider):
         client = screenshot_client if screenshot_client is not None else self.client
         profile = self._screenshot_profile if screenshot_client is not None else self._answer_profile
         if request.image_attachments and profile:
-            from .service_profile import screenshot_reasoning_profile
-
-            profile = screenshot_reasoning_profile(profile, self.screenshot_highest_reasoning)
+            profile = screenshot_reasoning_profile(
+                profile, self._answer_profile, answer_thinking_mode=self.answer_thinking_mode,
+                screenshot_reasoning_effort=self._screenshot_reasoning_effort,
+                screenshot_service_tier=self._screenshot_service_tier,
+            )
         screenshot_web = self._uses_official_screenshot_web(request)
         await self._require_configured_key(screenshot_client)
         if cancel.cancelled:
@@ -3116,20 +3126,23 @@ class DeepSeekAnswerProvider(AnswerProvider):
         }
         if screenshot_web:
             payload["tools"] = [{"type": "deepseek_web_search"}, {"type": "deepseek_read_url"}]
-        if screenshot_web and self.screenshot_highest_reasoning:
+        official_effort = self.answer_thinking_mode
+        if request.image_attachments and self._screenshot_reasoning_effort is not None:
+            official_effort = self._screenshot_reasoning_effort
+        if not profile and official_effort in DEEPSEEK_REASONING_EFFORTS:
+            # Bind the same thinking mode to the audit and the native transport.
             payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = "max"
-        elif self.answer_thinking_mode == "low":
-            # Build the actual mode before hashing; the dispatch audit must
-            # describe the same payload passed to the original transport.
-            payload["thinking"] = {"type": "enabled"}
-            payload["reasoning_effort"] = "low"
+            payload["reasoning_effort"] = official_effort
         if profile:
             payload = compatible_payload(profile, payload)
-        wire_payload_sha256, wire_payload_bytes = (
-            _full_pack_wire_payload_identity(payload, messages, full_pack_prefix)
-            if full_pack_prefix is not None else _wire_payload_identity(payload)
-        )
+        route = native_answer_route(profile["endpoint"], "/chat/completions", payload) if profile else None
+        if route:
+            _, wire_payload, _ = route.wire_request(payload, "")
+            wire_payload_sha256, wire_payload_bytes = _wire_payload_identity(wire_payload)
+        elif full_pack_prefix is not None:
+            wire_payload_sha256, wire_payload_bytes = _full_pack_wire_payload_identity(payload, messages, full_pack_prefix)
+        else:
+            wire_payload_sha256, wire_payload_bytes = _wire_payload_identity(payload)
         if request.image_attachments and wire_payload_bytes >= 48 * 1024 * 1024:
             if (state is not None and prepared_request is not None
                     and self._sessions.get(request.session_id) is state
@@ -3554,6 +3567,8 @@ class DeepSeekAnswerProvider(AnswerProvider):
                     topic_replay_span=topic_span,
                     candidate_context_used=candidate_context_used,
                     candidate_free_user_message=candidate_free_user_message,
+                    spoken_context_start=_completed_spoken_context_start(
+                        request, prepared_request.question_message),
                 )
                 # Persist the immutable candidate before mutating/pruning any
                 # completed history. Failure needs no lossy history rollback.
@@ -5267,6 +5282,21 @@ def _completed_topic_replay(
     # cannot be identified uniquely, use the raw-question history fallback.
     start = message.find(block)
     return source, (start, start + len(block)) if start >= 0 and message.count(block) == 1 else None
+
+
+def _completed_spoken_context_start(request: AnswerRequest, message: str) -> int | None:
+    if request.image_attachments:
+        return None  # Completed screenshot turns already hold a safe marker.
+    raw_context = recent_spoken_context_text(request) if request.recent_spoken_context else actual_speech_context_text(
+        request.candidate_spoken_context, project_id=request.project_id,
+        pack_epoch=request.pack_epoch, session_id=request.session_id,
+    )
+    suffix = raw_context + spoken_context_summary_text(request.spoken_context_summary)
+    if not suffix:
+        return None
+    # Bind to the canonical trailing bytes, never to lookalike text in the
+    # question or evidence. A mismatch projects just the original question.
+    return len(message) - len(suffix) if message.endswith(suffix) else 0
 
 
 def _manual_topic_instructions(request: AnswerRequest) -> str:

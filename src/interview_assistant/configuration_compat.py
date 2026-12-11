@@ -16,12 +16,13 @@ _FLAT_RETIRED = (
     "asr_fallback_enabled", "asr_fallback_model",
     "asr_fallback_device", "asr_fallback_compute_type", "fallback_providers",
     "qwen_failure_confirm_seconds", "qwen_recovery_grace_seconds", "asr_switch_deadline_seconds",
+    "screenshot_highest_reasoning",
 )
 _GROUPED_RETIRED = {
     "speaker": ("profile_id", "model_path", "manifest_path"),
     "asr": ("compute_type", "beam_size", "allow_download", "model_directory", "vad_model_path",
             "fallback_enabled", "fallback_model", "fallback_device", "fallback_compute_type"),
-    "answer": ("fallback_provider",),
+    "answer": ("fallback_provider", "screenshot_highest_reasoning"),
     "recovery": ("qwen_failure_confirm_seconds", "qwen_recovery_grace_seconds", "asr_switch_deadline_seconds"),
 }
 _GROUPED_AUTHORITY = {
@@ -43,13 +44,16 @@ _GROUPED_AUTHORITY = {
     "web_research_enabled": "answer",
     "answer_provider_profile": "answer",
     "screenshot_answer_provider_profile": "answer",
-    "screenshot_highest_reasoning": "answer",
+    "screenshot_follow_answer_options": "answer",
+    "screenshot_reasoning_effort": "answer",
+    "screenshot_service_tier": "answer",
     "answer_material_strategy": "answer",
     "deepseek_context_history_turns": "answer",
     "deepseek_spoken_summary_enabled": "answer",
     "guardian_max_reopens": "recovery",
     "active_project_id": "session",
     "auto_start_training": "session",
+    "save_session_transcript": "session",
     "mobile_web_enabled": "mobile",
     "phone_start_mode": "mobile",
     **dict.fromkeys(PHONE_READER_FIELDS, "mobile"),
@@ -146,8 +150,9 @@ def flatten_grouped_settings(
             "heartbeat_miss_limit": recovery.get("heartbeat_miss_limit", 3),
         }
     )
-    if "auto_start_training" in session:
-        values["auto_start_training"] = session["auto_start_training"]
+    for key in ("auto_start_training", "save_session_transcript"):
+        if key in session:
+            values[key] = session[key]
     for group, key, field in (
         ("capacity", "profile", "capacity_profile"),
         ("diagnostics", "report_retention", "diagnostic_report_retention"),

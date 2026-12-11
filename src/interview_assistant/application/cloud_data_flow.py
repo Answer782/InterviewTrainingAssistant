@@ -39,6 +39,9 @@ def cloud_data_flow(settings: AppSettings) -> tuple[CloudDataFlow, ...]:
     transcript = ("相关面试官转写",)
     if candidate == "participate":
         transcript += ("相关本人转写",)
+    summary_enabled = settings.deepseek_spoken_summary_enabled
+    spoken_summary = ("已有的口述摘要",) if summary_enabled else ()
+    completed_history = ("最近所选数量的完整题答", "已有的题答摘要") if settings.deepseek_context_history_turns else ()
     answer_material = {
         "full_pack": "当前项目完整资料正文及固定卡",
         "broad": "当前项目约半份资料正文及固定卡，有效发送量受模型窗口限制",
@@ -51,14 +54,13 @@ def cloud_data_flow(settings: AppSettings) -> tuple[CloudDataFlow, ...]:
                       ("所选声道的测试音频", "百炼语音 API Key"),
                       "手动确认云语音测试后，发送所选声道最多 4 秒的测试音频。"),
         CloudDataFlow("answer", "文字答题与原稿核对", answer_recipient, deepseek,
-                      ("本题文字和手动提示", answer_material,
-                       "最近最多四题完整题答", *transcript, "已有的口述摘要", answer_key),
+                      ("本题文字和手动提示", answer_material, *completed_history, *transcript, *spoken_summary, answer_key),
                       "生成文字答案或核对固定原稿时使用，具体内容随题目而定。"),
-        CloudDataFlow("summary", "口述摘要", answer_recipient, deepseek,
+        CloudDataFlow("summary", "口述摘要", answer_recipient, deepseek and summary_enabled,
                       (*transcript, "上一份口述摘要（如有）", answer_key),
                       "较早的确认转写需要归纳时发送。"),
         CloudDataFlow("screenshot", "截图答题", screenshot_recipient, deepseek,
-                      ("所提交的截图原图", *transcript, "已有的口述摘要", screenshot_key),
+                      ("所提交的截图原图", *transcript, *spoken_summary, screenshot_key),
                       "截图提交后发送本批图像和相关口述。"),
         CloudDataFlow("research", "公开资料研究", "DeepSeek", deepseek and settings.web_research_enabled,
                       ("从当前问题提取的公开技术词", "问题中提到的当前项目公司名称（如适用）", deepseek_key),

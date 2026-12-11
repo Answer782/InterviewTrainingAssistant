@@ -292,6 +292,8 @@ class CompletedConversationTurn:
     # None denotes a compatibility turn whose answer provenance is unknown.
     candidate_context_used: bool | None = None
     candidate_free_user_message: str | None = field(default=None, repr=False)
+    # Character offset of the original oral context suffix, for replay only.
+    spoken_context_start: int | None = None
 
 
 # Short alias for integrations that used the less explicit name while the

@@ -110,6 +110,7 @@ def test_frozen_portable_entry_uses_executable_location_and_custom_data(monkeypa
         return 0
 
     monkeypatch.setattr(windows_mutex, "WindowsSingleInstance", Mutex)
+    monkeypatch.setattr(windows_mutex, "_older_portable_instance_running", lambda: False)
     monkeypatch.setattr(gui_guardian, "run_gui_guardian", guardian)
     assert simplified_app.main() == 0
     assert launched[-1].portable
@@ -121,15 +122,16 @@ def test_frozen_portable_entry_uses_executable_location_and_custom_data(monkeypa
     assert simplified_app.main() == 0
     assert launched[-1].config == custom / "config"
     assert launched[-1].projects == custom / "projects"
-    assert all(name.startswith(windows_mutex.DIRECT_V200_MUTEX_NAME + ".Portable.") for name in locks)
-    assert len(set(locks)) == 2
+    guard_names = [windows_mutex.DESKTOP_INSTANCE_MUTEX_NAME, windows_mutex.DIRECT_V200_MUTEX_NAME,
+                   windows_mutex.STABLE_LAUNCHER_MUTEX_NAME]
+    assert locks == guard_names * 2
 
     (internal / PORTABLE_MARKER_NAME).unlink()
     monkeypatch.delenv(PROJECT_PACK_ROOT_ENV)
     assert simplified_app.main() == 0
     assert not launched[-1].portable
     assert launched[-1].root == custom
-    assert locks[-1] == windows_mutex.DIRECT_V200_MUTEX_NAME
+    assert locks == guard_names * 3
 
 
 def test_portable_registry_only_reads_local_declarations(monkeypatch, tmp_path):

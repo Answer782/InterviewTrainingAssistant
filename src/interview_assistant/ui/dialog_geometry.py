@@ -3,14 +3,14 @@
 from math import ceil
 
 from PySide6.QtCore import QDir, QPropertyAnimation, QRect, QSize, QStandardPaths, Qt, QUrl
-from PySide6.QtGui import QTextOption
+from PySide6.QtGui import QFontDatabase, QTextOption
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
     QGraphicsOpacityEffect,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLayout,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QTextEdit,
+    QTreeView,
     QVBoxLayout,
     QWidget,
 )
@@ -39,17 +40,17 @@ def show_with_short_feedback(widget: QWidget) -> None:
     animation.start()
 
 
-def work_area_client_limit(window, available) -> QSize:
+def work_area_client_limit(window, available, *, percent=90) -> QSize:
     frame = window.windowHandle().frameMargins()
     return QSize(
-        max(1, available.width() * 9 // 10 - frame.left() - frame.right()),
-        max(1, available.height() * 9 // 10 - frame.top() - frame.bottom()),
+        max(1, available.width() * percent // 100 - frame.left() - frame.right()),
+        max(1, available.height() * percent // 100 - frame.top() - frame.bottom()),
     )
 
 
-def fit_window_to_work_area(window, available, preferred_size, *, constrain_size=True) -> None:
+def fit_window_to_work_area(window, available, preferred_size, *, constrain_size=True, percent=90) -> None:
     """Size a Qt window in logical pixels, including room for its native frame."""
-    limit = work_area_client_limit(window, available)
+    limit = work_area_client_limit(window, available, percent=percent)
     if constrain_size:
         window.setMaximumSize(limit)
     window.layout().activate()
@@ -71,10 +72,12 @@ def keep_window_in_work_area(window, available) -> None:
 class ActionRows(QLayout):
     """Keep action captions intact and wrap the buttons when width runs out."""
 
-    def __init__(self, *, align_right=False):
+    def __init__(self, *, align_right=False, align_last_right=False, fill_width=False):
         super().__init__()
         self._items = []
         self._align_right = align_right
+        self._align_last_right = align_last_right
+        self._fill_width = fill_width
         self.setContentsMargins(0, 0, 0, 0)
         self.setSpacing(6)
 
@@ -111,11 +114,23 @@ class ActionRows(QLayout):
     def setGeometry(self, rect: QRect) -> None:  # noqa: N802 - Qt API
         super().setGeometry(rect)
         y = rect.y()
-        for items, width, height in self._rows(rect.width()):
+        rows = self._rows(rect.width())
+        for row_index, (items, width, height) in enumerate(rows):
             x = rect.x() + (max(0, rect.width() - width) if self._align_right else 0)
-            for item, size in items:
-                item.setGeometry(QRect(x, y, size.width(), height))
-                x += size.width() + self.spacing()
+            widths = [size.width() for _, size in items]
+            if self._fill_width:
+                available = rect.width() - (len(items) - 1) * self.spacing()
+                equal, remainder = divmod(available, len(items))
+                if equal >= max(widths):
+                    widths = [equal + (index < remainder) for index in range(len(items))]
+                elif rect.width() > width:
+                    extra, remainder = divmod(rect.width() - width, len(items))
+                    widths = [value + extra + (index < remainder) for index, value in enumerate(widths)]
+            for item_index, ((item, _), button_width) in enumerate(zip(items, widths, strict=True)):
+                if self._align_last_right and row_index == len(rows) - 1 and item_index == len(items) - 1:
+                    x = max(x, rect.right() - button_width + 1)
+                item.setGeometry(QRect(x, y, button_width, height))
+                x += button_width + self.spacing()
             y += height + self.spacing()
 
     def _rows(self, width: int) -> list:
@@ -129,6 +144,9 @@ class ActionRows(QLayout):
             if isinstance(widget, QLabel) and widget.wordWrap():
                 label_width = min(width, widget.fontMetrics().horizontalAdvance(widget.text()) + 4)
                 size = QSize(label_width, widget.heightForWidth(label_width))
+            elif widget is not None and item.hasHeightForWidth():
+                fitted_width = max(item.minimumSize().width(), min(width, size.width()))
+                size = QSize(fitted_width, item.heightForWidth(fitted_width))
             needed = size.width() + (self.spacing() if items else 0)
             if items and used + needed > width:
                 rows.append((items, used, height))
@@ -150,16 +168,19 @@ class ReadableColumn(QVBoxLayout):
         content_width = max(0, width - margins.left() - margins.right())
         items = [self.itemAt(index) for index in range(self.count())]
         rows = [item for item in items if not item.isEmpty()]
-        # Qt can shrink nested rows below their minimum height even when
-        # the viewport can scroll. Keep their hit areas separate.
-        minimum = sum(max(item.minimumSize().height(), item.minimumHeightForWidth(content_width))
-                      for item in rows)
+        # Use the measured minimum for wrapping rows. Their width-independent
+        # minimum size may include lines wrapped to a much narrower size hint.
+        minimum = 0
+        for item in rows:
+            height = item.minimumHeightForWidth(content_width)
+            minimum += height if height >= 0 else item.minimumSize().height()
         minimum += max(0, len(rows) - 1) * self.spacing() + margins.top() + margins.bottom()
         return max(super().heightForWidth(width), minimum)
 
 
 class WorkAreaDialog(QDialog):
     preferred_size = (500, 500)
+    work_area_percent = 90
     fitted_scroll: QScrollArea | None = None
     _work_area = None
 
@@ -173,7 +194,7 @@ class WorkAreaDialog(QDialog):
 
     def _fit_initial_geometry(self, available) -> None:
         self._work_area = available
-        fit_window_to_work_area(self, available, self.preferred_size)
+        fit_window_to_work_area(self, available, self.preferred_size, percent=self.work_area_percent)
         self.fit_content_height()
 
     def fit_content_height(self) -> None:
@@ -236,6 +257,7 @@ class WorkAreaFileDialog(QFileDialog):
             paths.setdefault(drive.filePath(), (None, None))
         self.setSidebarUrls([QUrl.fromLocalFile(path) for path in paths])
         sidebar = self.findChild(QListView, "sidebar")
+        sidebar.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         sidebar.setItemDelegate(_FileSidebarDelegate(self, paths, sidebar))
         model = sidebar.model()
         for row, (label, icon) in enumerate(paths.values()):
@@ -244,7 +266,8 @@ class WorkAreaFileDialog(QFileDialog):
                 model.setData(index, label, Qt.ItemDataRole.DisplayRole)
             if icon is not None and not icon.isNull():
                 model.setData(index, icon, Qt.ItemDataRole.DecorationRole)
-        font = QApplication.font()
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
+        self.setFont(font)
         self.setStyleSheet(f"""
         QFileDialog, QFileDialog QWidget {{
             color: #1e2935; background-color: #ffffff;
@@ -261,10 +284,15 @@ class WorkAreaFileDialog(QFileDialog):
         }}
         QFileDialog QWidget:disabled {{ color: #677483; }}
         """)
+        header = self.findChild(QTreeView, "treeView").header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setResizeContentsPrecision(80)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
         owner = self.parentWidget() or self
-        fit_window_to_work_area(self, owner.screen().availableGeometry(), (720, 520))
+        fit_window_to_work_area(self, owner.screen().availableGeometry(), (820, 520))
         splitter = self.findChild(QSplitter, "splitter")
         if splitter is not None:
             sidebar_width = min(self.width() // 3, max(150, self.fontMetrics().horizontalAdvance("桌面") + 56))

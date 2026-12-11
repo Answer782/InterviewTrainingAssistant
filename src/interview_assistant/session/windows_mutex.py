@@ -2,8 +2,8 @@
 
 The public ports are still checked as a second defence, but a port-only guard
 is too late: two PyInstaller processes can both finish bootstrapping before
-one of them observes the collision.  This module keeps the ownership decision
-at process entry and never enumerates or terminates unrelated processes.
+one of them observes the collision. The desktop admits one launcher before
+resolving the data directory or allocating any service.
 """
 
 from __future__ import annotations
@@ -11,8 +11,12 @@ from __future__ import annotations
 import ctypes
 import os
 import uuid
+from contextlib import contextmanager
 from ctypes import wintypes
+from pathlib import Path
+from typing import Iterator
 
+DESKTOP_INSTANCE_MUTEX_NAME = r"Global\InterviewTrainingAssistant.Desktop"
 STABLE_LAUNCHER_MUTEX_NAME = r"Local\InterviewTrainingAssistant.StableLauncher"
 # The direct v2.0 build has no resident launcher to provide the process
 # boundary.  It therefore owns a separate entry-point mutex for the complete
@@ -25,6 +29,87 @@ DIRECT_V200_MUTEX_NAME = r"Local\InterviewTrainingAssistant.DirectV200"
 # GUI waits for that result before it can attach to the service.
 QWEN_STANDBY_TRANSITION_MUTEX_NAME = r"Local\InterviewTrainingAssistant.QwenStandbyTransition"
 ERROR_ALREADY_EXISTS = 183
+
+
+class _ProcessEntry(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+        ("heap", ctypes.c_void_p), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+        ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+        ("image", wintypes.WCHAR * 260),
+    ]
+
+
+def _packaged_assistant_parents() -> dict[int, int]:
+    """Find only processes with the shipped simplified executable basename."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    kernel.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    kernel.Process32FirstW.argtypes = kernel.Process32NextW.argtypes = [
+        wintypes.HANDLE, ctypes.POINTER(_ProcessEntry),
+    ]
+    kernel.Process32FirstW.restype = kernel.Process32NextW.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    snapshot = kernel.CreateToolhelp32Snapshot(2, 0)  # TH32CS_SNAPPROCESS
+    if not snapshot or snapshot == ctypes.c_void_p(-1).value:
+        return {}
+    try:
+        result = {}
+        entry = _ProcessEntry()
+        entry.size = ctypes.sizeof(entry)
+        if kernel.Process32FirstW(snapshot, ctypes.byref(entry)):
+            while True:
+                if entry.image.casefold() == "interviewassistantsimplified.exe":
+                    result[entry.pid] = entry.parent
+                if not kernel.Process32NextW(snapshot, ctypes.byref(entry)):
+                    break
+        return result
+    finally:
+        kernel.CloseHandle(snapshot)
+
+
+def _process_image_path(pid: int) -> Path | None:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        buffer = ctypes.create_unicode_buffer(32768)
+        length = wintypes.DWORD(len(buffer))
+        if kernel.QueryFullProcessImageNameW(handle, 0, buffer, ctypes.byref(length)):
+            return Path(buffer.value)
+        return None
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _older_portable_instance_running() -> bool:
+    """Recognise a running old portable guardian with a same-image child."""
+    if os.name != "nt":
+        return False
+    processes = _packaged_assistant_parents()
+    own_pid = os.getpid()
+    for pid, parent in processes.items():
+        if pid == own_pid or parent == own_pid or parent not in processes:
+            continue
+        # Fresh onedir contenders have no same-image worker yet. Older portable
+        # guardians may have an isolated per-profile lock, so check their exact
+        # shared executable and portable marker instead of the profile contents.
+        image = _process_image_path(parent)
+        if (image is not None and image == _process_image_path(pid)
+                and any((root / "portable-mode.txt").is_file()
+                        for root in (image.parent, image.parent / "_internal"))):
+            return True
+    return False
 
 
 def _native_error(stage: str) -> OSError:
@@ -156,10 +241,56 @@ class WindowsSingleInstance:
             pass
 
 
+@contextmanager
+def hold_desktop_launch() -> Iterator[bool]:
+    """Admit one desktop across data profiles and retain the old entry locks."""
+    held = []
+    primary = None
+    try:
+        # Keep the legacy guards in the order used by the release quiescence
+        # check. New builds also share a machine-wide guard across sessions.
+        for name in (DESKTOP_INSTANCE_MUTEX_NAME, DIRECT_V200_MUTEX_NAME, STABLE_LAUNCHER_MUTEX_NAME):
+            instance = WindowsSingleInstance(name)
+            try:
+                acquired = instance.acquire()
+            except OSError as error:
+                if name != DESKTOP_INSTANCE_MUTEX_NAME or getattr(error, "winerror", None) != 5:
+                    raise
+                # The default Windows ACL can block access to a machine-wide
+                # object owned by a different signed-in user.
+                acquired = False
+            if not acquired:
+                yield False
+                return
+            held.append(instance)
+        yield not _older_portable_instance_running()
+    except BaseException as error:
+        primary = error
+        raise
+    finally:
+        cleanup = None
+        for instance in reversed(held):
+            try:
+                instance.release()
+            except BaseException as error:
+                if primary is not None:
+                    primary.add_note(f"MUTEX-CLEANUP: {instance.name} ({type(error).__name__})")
+                    for note in getattr(error, "__notes__", ()):
+                        primary.add_note(note)
+                elif cleanup is None:
+                    cleanup = error
+                else:
+                    cleanup.add_note(f"MUTEX-CLEANUP: {instance.name} ({type(error).__name__})")
+        if cleanup is not None:
+            raise cleanup
+
+
 __all__ = [
+    "DESKTOP_INSTANCE_MUTEX_NAME",
     "DIRECT_V200_MUTEX_NAME",
     "ERROR_ALREADY_EXISTS",
     "QWEN_STANDBY_TRANSITION_MUTEX_NAME",
     "STABLE_LAUNCHER_MUTEX_NAME",
     "WindowsSingleInstance",
+    "hold_desktop_launch",
 ]

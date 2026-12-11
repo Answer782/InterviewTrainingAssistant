@@ -102,14 +102,24 @@ def _two_color_palette(base: str, accent: str) -> dict[str, str]:
     )
     dark = ink == "#ffffff"
     surface = _blend(base, ink, 0.04) if dark else _blend(base, "#ffffff", 0.32)
+    on_accent = _foreground(accent)
+
+    def control_state(amount: float) -> str:
+        tint = _blend(accent, base, amount)
+        if color_contrast(tint, on_accent) >= 4.5:
+            return tint
+        # Keep the same readable text while the control changes state.
+        contrast_tint = "#000000" if on_accent == "#ffffff" else "#ffffff"
+        return _blend(accent, contrast_tint, amount)
+
     return {
         "canvas": base, "surface": surface,
         "surface_muted": _blend(base, ink, 0.08), "surface_strong": _blend(base, ink, 0.14),
         "border": _blend(base, edge, 0.65), "border_strong": edge, "focus": edge,
         "text": ink, "text_muted": _blend(ink, base, 0.18),
-        "control": accent, "control_hover": _blend(accent, base, 0.08),
-        "control_pressed": _blend(accent, base, 0.14), "button_text": ink,
-        "selection": accent, "selection_soft": accent, "on_accent": _foreground(accent),
+        "control": accent, "control_hover": control_state(0.08),
+        "control_pressed": control_state(0.14), "button_text": ink,
+        "selection": accent, "selection_soft": accent, "on_accent": on_accent,
         "selection_outline": edge,
         "success": "#b7f4c3" if dark else COLORS["success"],
         "warning": "#ffe1a2" if dark else COLORS["warning"],
@@ -142,6 +152,8 @@ def desktop_stylesheet(scheme: str, chinese: str = DEFAULT_CHINESE_FONT, english
     families = ", ".join(f'"{family}"' for family in desktop_font_families(chinese, english))
     colors = DESKTOP_PALETTES.get(scheme, DESKTOP_COLORS)
     on_accent = colors.get("on_accent", colors["surface"])
+    on_selection = (on_accent if color_contrast(on_accent, colors["selection"]) >= 4.5
+                    else _foreground(colors["selection"]))
     button_text = colors.get("button_text", colors["control"])
     edge = colors["border_strong"]
     control_outline = (edge if all(color_contrast(edge, colors[role]) >= 3
@@ -149,6 +161,16 @@ def desktop_stylesheet(scheme: str, chinese: str = DEFAULT_CHINESE_FONT, english
     combo_selection_text = _foreground(control_outline)
     rail = colors["surface"]
     rail_selection = _blend(rail, control_outline, 0.13)
+    progress_track = colors["surface_muted"]
+    progress_fill = next(tone for weight in range(21)
+                         if color_contrast((tone := _blend(colors["selection"], colors["text"], weight / 20)),
+                                           progress_track) >= 3)
+    capture_status = {
+        state: next(tone for weight in range(21)
+                    if color_contrast((tone := _blend(colors[state], colors["text"], weight / 20)),
+                                      colors["canvas"]) >= 4.5)
+        for state in ("success", "warning", "danger")
+    }
     return f"""
 QMainWindow, QDialog, QWidget {{
     color: {colors['text']};
@@ -171,8 +193,8 @@ QLabel[sectionHeading="true"] {{ font-weight: 700; padding: 1px 0 4px; }}
 QFrame[settingsExplanations="true"] {{
     background: {colors['surface_muted']}; border: 1px solid {colors['border']}; border-radius: 7px;
 }}
-QFrame[settingsExplanations="true"] QLabel {{
-    color: {colors['text_muted']}; font-size: {max(12, size - 2)}px; font-weight: 400;
+QLabel[settingsNote="true"] {{
+    color: {colors['text_muted']}; font-size: {max(11, size - 2)}px; font-weight: 400;
 }}
 QLabel#settingsSaveMessage {{ color: {colors['text_muted']}; }}
 QTabWidget#projectPackGuideTabs::pane {{
@@ -235,8 +257,12 @@ QListWidget#settingsNavigation::item:selected:disabled {{
 }}
 QLabel[muted="true"] {{ color: {colors['text_muted']}; }}
 QLabel[state="success"], QTextEdit[state="success"] {{ color: {colors['success']}; font-weight: 700; }}
+QPushButton#sessionPhoneConnection[state="success"]:enabled {{ color: {colors['success']}; }}
 QLabel[state="warning"] {{ color: {colors['warning']}; font-weight: 700; }}
 QLabel[state="danger"], QTextEdit[state="danger"] {{ color: {colors['danger']}; font-weight: 700; }}
+QLabel#captureProtectionStatus[state="success"] {{ color: {capture_status['success']}; }}
+QLabel#captureProtectionStatus[state="warning"] {{ color: {capture_status['warning']}; }}
+QLabel#captureProtectionStatus[state="danger"] {{ color: {capture_status['danger']}; }}
 QGroupBox {{
     border: 1px solid {colors['border']};
     border-radius: 8px;
@@ -246,7 +272,7 @@ QGroupBox {{
     font-weight: 600;
 }}
 QGroupBox::title {{ subcontrol-origin: margin; left: 10px; padding: 0 5px; background: {colors['surface']}; font-weight: 700; }}
-QLineEdit, QSpinBox, QTextEdit, QPlainTextEdit, QTextBrowser, QComboBox, QScrollArea {{
+QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit, QTextBrowser, QComboBox, QScrollArea {{
     background: {colors['surface']};
     color: {colors['text']};
     border: 1px solid {colors['border']};
@@ -255,12 +281,15 @@ QLineEdit, QSpinBox, QTextEdit, QPlainTextEdit, QTextBrowser, QComboBox, QScroll
     selection-color: {on_accent};
 }}
 QLineEdit, QComboBox {{ min-height: 30px; padding: 2px 7px; }}
-QSpinBox QLineEdit {{ border: 0; background: transparent; padding: 0; min-height: 0; }}
+QAbstractSpinBox QLineEdit {{ border: 0; background: transparent; padding: 0; min-height: 0; }}
 QComboBox {{
     selection-background-color: {control_outline};
     selection-color: {combo_selection_text};
 }}
-QLineEdit:focus, QComboBox:focus, QSpinBox:focus {{ border-color: {control_outline}; }}
+QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {{ border-color: {control_outline}; }}
+QLineEdit:disabled, QComboBox:disabled, QAbstractSpinBox:disabled, QAbstractSpinBox:disabled QLineEdit {{
+    background: {colors['surface_strong']}; color: {colors['text_muted']}; border-color: {colors['border']};
+}}
 QComboBox QAbstractItemView {{
     background-color: {colors['surface']};
     color: {colors['text']};
@@ -296,15 +325,16 @@ QCheckBox::indicator:disabled {{
     background: {colors['surface_muted']};
 }}
 QCheckBox::indicator:checked:disabled {{ background: #e6e7e9; }}
-QLineEdit[unsaved="true"], QComboBox[unsaved="true"], QSpinBox[unsaved="true"], QListWidget[unsaved="true"],
+QLineEdit[unsaved="true"], QComboBox[unsaved="true"], QAbstractSpinBox[unsaved="true"], QListWidget[unsaved="true"],
 QCheckBox[unsaved="true"], QPushButton[unsaved="true"], QKeySequenceEdit[unsaved="true"] QLineEdit,
-QComboBox[unsaved="true"] QLineEdit, QSpinBox[unsaved="true"] QLineEdit,
+QComboBox[unsaved="true"] QLineEdit, QAbstractSpinBox[unsaved="true"] QLineEdit,
 QLabel[unsaved="true"] {{
     font-weight: 700;
     color: {colors['danger']};
     border-color: {colors['danger']};
 }}
 QCheckBox[unsaved="true"]::indicator {{ border-color: {colors['danger']}; }}
+QAbstractSpinBox[fontSizeStepper="true"][unsaved="true"] {{ border-color: {colors['border']}; }}
 QPlainTextEdit, QTextBrowser {{ padding: 7px; font-size: {size + 3}px; font-weight: 600; }}
 QTextBrowser#projectPackGuidePage {{ border: 0; border-radius: 0; padding: 0; font-size: {size}px; font-weight: 400; }}
 QTextBrowser#projectPackGuidePage QScrollBar:vertical {{
@@ -329,7 +359,7 @@ QPushButton {{
     font-weight: 400;
 }}
 QPushButton:hover {{ background: {colors['surface_muted']}; }}
-QPushButton:pressed, QPushButton:checked {{ background: {colors['selection']}; color: {on_accent}; }}
+QPushButton:pressed, QPushButton:checked {{ background: {colors['selection']}; color: {on_selection}; }}
 QPushButton[primary="true"] {{
     background: {colors['control']}; color: {on_accent}; border-color: {colors['control']}; font-weight: 700;
 }}
@@ -337,6 +367,7 @@ QPushButton[primary="true"]:hover {{ background: {colors['control_hover']}; }}
 QPushButton[primary="true"]:pressed {{ background: {colors['control_pressed']}; }}
 QPushButton:focus {{ border-color: {colors['text']}; }}
 QPushButton:disabled {{ background: {colors['surface_strong']}; color: {colors['text_muted']}; border-color: {colors['border']}; }}
+QPushButton[timeStep="true"] {{ min-height: 28px; padding: 0 2px; }}
 QPushButton[topicButton="true"] {{ border-width: 2px; padding: 3px 9px; }}
 QPushButton[topicButton="true"]:checked {{ border-color: {colors['focus']}; }}
 QProgressBar {{
@@ -348,10 +379,16 @@ QProgressBar {{
     text-align: center;
 }}
 QProgressBar::chunk {{ background: {colors['control']}; border-radius: 4px; }}
+QProgressBar[qwenPreparation="true"] {{
+    min-height: 10px;
+    border-color: {colors['border']};
+    background: {progress_track};
+}}
+QProgressBar[qwenPreparation="true"]::chunk {{ background: {progress_fill}; }}
 QStatusBar {{ background: {colors['surface_muted']}; color: {colors['text_muted']}; border-top: 1px solid {colors['border']}; }}
 QSplitter::handle {{ background: {colors['border']}; height: 2px; }}
 QMenu {{ background: {colors['surface']}; color: {colors['text']}; border: 1px solid {colors['border']}; }}
-QMenu::item:selected {{ background: {colors['selection']}; color: {on_accent}; }}
+QMenu::item:selected {{ background: {colors['selection']}; color: {on_selection}; }}
 """
 
 

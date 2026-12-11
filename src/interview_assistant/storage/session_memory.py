@@ -85,6 +85,7 @@ class _SummaryState:
     text: str
     candidate_start_ns: int = -1
     candidate_received_ns: int = -1
+    interviewer_start_ns: int = -1
 
     @property
     def interviewer_only(self) -> bool:
@@ -440,17 +441,47 @@ class InMemorySessionStore:
             if eligible_by_source[key] is position.item:
                 yield position
 
+    def _interviewer_rows(self, excluded_sources, onset_ns=None):
+        rows = self._acoustic_latest[TranscriptSpeaker.INTERVIEWER]
+        end = len(rows) if onset_ns is None else bisect_right(rows, onset_ns, key=lambda row: row.start_ns)
+        return (row for index in range(end - 1, -1, -1)
+                if (row := rows[index]).item.raw.source_key not in excluded_sources)
+
     def _recent_spoken(self, *, include_candidate: bool, use_summary: bool,
-                       receipt_ns: int | None = None, onset_ns: int | None = None) -> tuple[ConfirmedTranscript, ...]:
-        interviewer = reversed(self._acoustic_latest[TranscriptSpeaker.INTERVIEWER])
-        rows = merge(interviewer, self._candidate_as_of(receipt_ns, onset_ns), reverse=True) if include_candidate else interviewer
-        selected = (row.item.raw for row in rows if not use_summary or row.item.raw not in self._summary_sources)
-        return tuple(reversed(tuple(islice(selected, RECENT_SPOKEN_SOURCE_LIMIT))))
+                       receipt_ns: int | None = None, onset_ns: int | None = None,
+                       interviewer_limit: int | None = None, interviewer_onset_ns: int | None = None,
+                       excluded_interviewer_sources: frozenset = frozenset()) -> tuple[ConfirmedTranscript, ...]:
+        def interviewer_rows():
+            return (row for row in self._interviewer_rows(excluded_interviewer_sources, interviewer_onset_ns)
+                    if not use_summary or row.item.raw not in self._summary_sources)
+
+        rows = interviewer_rows()
+        if include_candidate:
+            candidate = (row for row in self._candidate_as_of(receipt_ns, onset_ns)
+                         if not use_summary or row.item.raw not in self._summary_sources)
+            rows = merge(rows, candidate, reverse=True)
+        if interviewer_limit is None:
+            chosen = tuple(islice(rows, RECENT_SPOKEN_SOURCE_LIMIT))
+        else:
+            interviewers = tuple(islice(interviewer_rows(), interviewer_limit))
+            # Reserve the requested interviewer slots even in a long stretch
+            # of candidate speech. Keep candidates from the existing mixed tail.
+            candidate_tail = (row for row in islice(rows, RECENT_SPOKEN_SOURCE_LIMIT)
+                              if row.item.raw.speaker == TranscriptSpeaker.CANDIDATE)
+            chosen = tuple(merge(interviewers, islice(candidate_tail, RECENT_SPOKEN_SOURCE_LIMIT - len(interviewers)),
+                                 reverse=True))
+        return tuple(row.item.raw for row in reversed(chosen))
+
+    def _summary_covers_source(self, source_keys) -> bool:
+        return any((item := self._latest_transcripts.get(key)) is not None and item.raw in self._summary_sources
+                   for key in source_keys)
 
     def spoken_prompt_context(
         self, scope: TranscriptScope, *, include_candidate: bool,
         candidate_receipt_deadline_ns: int | None,
         candidate_onset_deadline_ns: int | None, include_summary: bool = True,
+        interviewer_limit: int | None = None, interviewer_onset_deadline_ns: int | None = None,
+        excluded_interviewer_sources: frozenset = frozenset(),
     ) -> SpokenPromptContext:
         """Read only the bounded acoustic tail and the current summary provenance."""
         with self._lock:
@@ -465,20 +496,37 @@ class InMemorySessionStore:
                     and summary.candidate_start_ns > candidate_onset_deadline_ns)
             ):
                 summary = None
+            if summary is not None and (self._summary_covers_source(excluded_interviewer_sources)
+                    or (interviewer_onset_deadline_ns is not None
+                        and summary.interviewer_start_ns > interviewer_onset_deadline_ns)
+                    or (interviewer_limit is not None and any(
+                        row.item.raw in self._summary_sources for row in islice(
+                            self._interviewer_rows(excluded_interviewer_sources, interviewer_onset_deadline_ns),
+                            interviewer_limit)))):
+                # An old revision can make one of its summarized utterances
+                # current or recent again. Keep the exact source on this turn.
+                summary = None
+            interviewer_selection = dict(interviewer_limit=interviewer_limit,
+                                         interviewer_onset_ns=interviewer_onset_deadline_ns,
+                                         excluded_interviewer_sources=excluded_interviewer_sources)
             recent = self._recent_spoken(
                 include_candidate=include_candidate, use_summary=summary is not None,
                 receipt_ns=candidate_receipt_deadline_ns, onset_ns=candidate_onset_deadline_ns,
+                **interviewer_selection,
             )
             interviewer_summary = summary is not None and summary.interviewer_only
             interviewer_recent = None
             if include_candidate and (summary is not None and not interviewer_summary
                                       or any(item.speaker is TranscriptSpeaker.CANDIDATE for item in recent)):
-                interviewer_recent = self._recent_spoken(include_candidate=False, use_summary=interviewer_summary)
+                interviewer_recent = self._recent_spoken(include_candidate=False, use_summary=interviewer_summary,
+                                                         **interviewer_selection)
             return SpokenPromptContext(recent, interviewer_recent, summary.text if summary is not None else "",
                                        interviewer_summary)
 
     @contextmanager
-    def spoken_summary_candidates(self, scope: TranscriptScope, *, include_candidate: bool):
+    def spoken_summary_candidates(self, scope: TranscriptScope, *, include_candidate: bool,
+                                  interviewer_limit: int | None = None,
+                                  excluded_interviewer_sources: frozenset = frozenset()):
         """Yield oldest unsummarized records until the recent window, under one read."""
         with self._lock:
             if scope != self._scope:
@@ -488,19 +536,27 @@ class InMemorySessionStore:
             recent = tuple(islice(merge(
                 *(reversed(self._acoustic_latest[speaker]) for speaker in speakers), reverse=True,
             ), RECENT_SPOKEN_SOURCE_LIMIT))
+            mixed_cutoff = recent[-1] if len(recent) == RECENT_SPOKEN_SOURCE_LIMIT else None
+            cutoffs = dict.fromkeys(speakers, mixed_cutoff)
+            if interviewer_limit is not None:
+                recent_interviewer = tuple(islice(self._interviewer_rows(excluded_interviewer_sources),
+                                                 interviewer_limit))
+                cutoffs[TranscriptSpeaker.INTERVIEWER] = (
+                    recent_interviewer[-1] if len(recent_interviewer) == interviewer_limit else None)
+                recent = (*recent_interviewer, *(row for row in recent
+                                                 if row.item.raw.speaker == TranscriptSpeaker.CANDIDATE))
             summary = self._summary
             extends = (summary is not None and (include_candidate or summary.interviewer_only)
+                       and not self._summary_covers_source(excluded_interviewer_sources)
                        and all(row.item.raw not in self._summary_sources for row in recent))
             plan = SpokenSummaryPlan(summary.text if extends else "", summary, extends)
-            if len(recent) < RECENT_SPOKEN_SOURCE_LIMIT:
-                yield plan, ()
-                return
             index = self._acoustic_uncovered if extends else self._acoustic_latest
-            oldest_recent = recent[-1]
             yield plan, (
                 row.item.raw for row in merge(
-                    *(islice(index[speaker], bisect_left(index[speaker], oldest_recent)) for speaker in speakers)
+                    *(islice(index[speaker], bisect_left(index[speaker], cutoff))
+                      for speaker, cutoff in cutoffs.items() if cutoff is not None)
                 )
+                if row.item.raw.source_key not in excluded_interviewer_sources
             )
 
     def _sources_current(self, sources: tuple[ConfirmedTranscript, ...]) -> bool:
@@ -526,6 +582,7 @@ class InMemorySessionStore:
             }
         candidate_start = previous.candidate_start_ns if extend and previous is not None else -1
         candidate_received = previous.candidate_received_ns if extend and previous is not None else -1
+        interviewer_start = previous.interviewer_start_ns if extend and previous is not None else -1
         for source in sources:
             if extend and source not in self._summary_sources:
                 self._summary_sources.add(source)
@@ -535,7 +592,9 @@ class InMemorySessionStore:
             if source.speaker is TranscriptSpeaker.CANDIDATE:
                 candidate_start = max(candidate_start, source.start_ns)
                 candidate_received = max(candidate_received, source.received_ns)
-        self._summary = _SummaryState(text, candidate_start, candidate_received)
+            else:
+                interviewer_start = max(interviewer_start, source.start_ns)
+        self._summary = _SummaryState(text, candidate_start, candidate_received, interviewer_start)
         self._summary_snapshot = None
         self._body_bytes = total
 

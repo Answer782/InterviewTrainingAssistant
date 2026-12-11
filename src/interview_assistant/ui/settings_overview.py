@@ -18,6 +18,8 @@ from PySide6.QtWidgets import (
 
 from ..session.speaker_transcripts import TranscriptSpeaker
 from .dialog_geometry import ActionRows, ReadableColumn, show_with_short_feedback
+from .settings_controls import settings_note
+from .theme import refresh_widget_property
 
 @dataclass(frozen=True)
 class _Check:
@@ -113,12 +115,12 @@ class _OverviewChecks(QWidget):
             self._grid.addWidget(status, 2 * index + 1, 0, 1, 2)
         else:
             self._grid.addWidget(button, index, 0, Qt.AlignmentFlag.AlignVCenter)
-            self._grid.addWidget(status, index, 1)
+            self._grid.addWidget(status, index, 1, Qt.AlignmentFlag.AlignVCenter)
 
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
-        longest = max((button.sizeHint().width() for button, _ in self._checks), default=0)
+    def fit_columns(self, width: int) -> None:
+        longest = max((button.sizeHint().width() for button, _ in self._checks if not button.isHidden()), default=0)
         readable = self.fontMetrics().horizontalAdvance("可以正常打开页面")
-        stacked = event.size().width() < longest + readable + self._grid.horizontalSpacing()
+        stacked = width < longest + readable + self._grid.horizontalSpacing()
         if stacked != self._stacked:
             self._stacked = stacked
             self._grid.setColumnStretch(1, int(not stacked))
@@ -126,6 +128,9 @@ class _OverviewChecks(QWidget):
                 self._grid.removeWidget(button)
                 self._grid.removeWidget(status)
                 self._place(index, button, status)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
+        self.fit_columns(event.size().width())
         super().resizeEvent(event)
 
 
@@ -136,6 +141,9 @@ class PreflightOverview(QGroupBox):
                  *, prepare_project=None, test_audio=None, open_guide=None):
         super().__init__("会前总览", parent)
         self.setObjectName("preflightOverview")
+        # The scroll body must use height-for-width instead of the narrow
+        # intrinsic minimum from the wrapped status rows.
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Ignored)
         self._checks = checks
         self._settings, self._inventory, self._projects, self._phase = settings, inventory, projects, phase
         self._rows = {}
@@ -149,10 +157,8 @@ class PreflightOverview(QGroupBox):
             "用「管理本地资料包」导入成品，选中项目后点「保存」。",
             "到「云服务与密钥」保存配置，试音后点「开始本场」。手机可稍后连接。",
         )
-        steps = QLabel("\n".join(f"{index}. {text}" for index, text in enumerate(instructions, 1)), self)
+        steps = settings_note("\n".join(f"{index}. {text}" for index, text in enumerate(instructions, 1)), self)
         steps.setObjectName("preflightWalkthrough")
-        steps.setTextFormat(Qt.TextFormat.PlainText)
-        steps.setWordWrap(True)
         steps.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         steps.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         show_steps = not dict(projects()).get(settings().active_project_id)
@@ -180,7 +186,7 @@ class PreflightOverview(QGroupBox):
             guide.clicked.connect(open_guide)
             guide_actions.addWidget(guide)
         layout.addLayout(guide_actions)
-        layout.addWidget(steps)
+        layout.addWidget(steps, alignment=Qt.AlignmentFlag.AlignTop)
         steps.setVisible(show_steps)
 
         def open_project():
@@ -189,7 +195,7 @@ class PreflightOverview(QGroupBox):
             else:
                 open_checks()
 
-        rows = _OverviewChecks(self)
+        rows = self._check_rows = _OverviewChecks(self)
         for key, title, action in (
             ("project", "项目资料", open_project),
             ("microphone", "本人麦克风", lambda: navigate(1)),
@@ -210,7 +216,7 @@ class PreflightOverview(QGroupBox):
             status.setProperty("muted", True)
             rows.add_check(button, status)
             self._rows[key] = button, status
-        layout.addWidget(rows)
+        layout.addWidget(rows, alignment=Qt.AlignmentFlag.AlignTop)
         self._audio = None
         actions = ActionRows()
         self._quick_audio = {}
@@ -318,9 +324,12 @@ class PreflightOverview(QGroupBox):
         for row, (ready, message) in values.items():
             button, label = self._rows[row]
             label.setText(message)
+            refresh_widget_property(label, "state", "success" if ready else None)
             button.setEnabled(row not in {"project", "asr", "answer"} or phase == "stopped")
             button.setVisible(expanded or not ready)
             label.setVisible(expanded or not ready)
+        self._check_rows.setVisible(expanded or count < len(values))
+        self._check_rows.fit_columns(self._check_rows.width())
         self._expand.setVisible(bool(count))
         self._expand.setText(f"{'收起' if expanded else '展开'}已就绪项（{count}）")
 

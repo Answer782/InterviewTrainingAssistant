@@ -104,6 +104,16 @@ _CLEANUP_FAILURE_LABELS = {
     "provider": "云服务连接",
     "ipc": "后台通信",
 }
+_PENDING_CLEANUP_LABELS = {
+    **_CLEANUP_FAILURE_LABELS,
+    "audio": "采音与语音识别",
+    "answer": "答题任务与模型连接",
+    "preparing": "撤销本场任务",
+    "startup": "停止尚在启动的任务",
+    "commands": "结束在途命令",
+    "semantic": "关闭本地语义任务",
+    "teardown": "工作进程退出收尾",
+}
 _QUESTION_STAGES = {
     "voice_open_clause_append": "未完整的起句已与紧接的语音合并",
     "voice_explicit_append": "相邻语音明确补充当前题，沿用题号",
@@ -323,6 +333,12 @@ def diagnostic_overview(report: dict, guardian_report: dict | None = None) -> st
     result = incident.get("cleanup_result") or report.get("latest_stop") or {}
     if result or incident.get("cleanup_pending") is True:
         lines.append("最近清场 · " + stop_summary(result, pending=incident.get("cleanup_pending") is True))
+    pending_stages = result.get("cleanup_pending_at_force")
+    if isinstance(pending_stages, (list, tuple)):
+        labels = [_PENDING_CLEANUP_LABELS[stage] for stage in pending_stages
+                  if isinstance(stage, str) and stage in _PENDING_CLEANUP_LABELS]
+        if labels:
+            lines.append("发出强制停止时仍在等待 " + "、".join(labels))
     events = report.get("events", ())
     if capture := next((item for item in reversed(events) if item.get("screenshot_backend")), None):
         lines.append("最近截图后端 · " + SCREENSHOT_BACKEND_LABELS[capture["screenshot_backend"]])

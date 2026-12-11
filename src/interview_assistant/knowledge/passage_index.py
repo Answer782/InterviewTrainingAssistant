@@ -45,16 +45,19 @@ def index_path(models: Path, pack_epoch: str) -> Path:
     return models / MODEL_DIRECTORY / "indexes" / f"{pack_epoch}.npz"
 
 
-def encode_batches(encoder: LocalSemanticEncoder, texts: tuple[str, ...], *, check_cancelled=None) -> np.ndarray:
+def encode_batches(encoder: LocalSemanticEncoder, texts: tuple[str, ...], *, check_cancelled=None,
+                   batch_completed=None) -> np.ndarray:
     batches = []
     for begin in range(0, len(texts), 12):
         group = texts[begin:begin + 12]
         if check_cancelled is not None:
             check_cancelled()
-            if isinstance(encoder, LocalSemanticEncoder):
-                batches.append(encoder.encode(group, check_cancelled=check_cancelled))
-                continue
-        batches.append(encoder.encode(group))
+        if check_cancelled is not None and isinstance(encoder, LocalSemanticEncoder):
+            batches.append(encoder.encode(group, check_cancelled=check_cancelled))
+        else:
+            batches.append(encoder.encode(group))
+        if batch_completed is not None:
+            batch_completed(len(group))
     return np.vstack(batches)
 
 
@@ -95,7 +98,8 @@ def imported_index_path(prepared) -> Path | None:
     return version / IMPORTED_PASSAGE_INDEX
 
 
-def compile_imported_passages(prepared, models: Path, destination: Path, *, check_cancelled) -> None:
+def compile_imported_passages(prepared, models: Path, destination: Path, *, check_cancelled,
+                              report_vectors=None) -> None:
     """Prepare a derived index inside the caller's disposable import copy."""
     from .context_retriever import ContextPackRetriever
 
@@ -121,7 +125,8 @@ def compile_imported_passages(prepared, models: Path, destination: Path, *, chec
     aliases = aliases_for_passages(retriever, prepared.answer_library)
     if 2 * len(items) + len(aliases) > _IMPORT_VECTOR_LIMIT:
         return
-    index = PassageIndex.build(gte_encoder(assets), items, aliases, check_cancelled=check_cancelled)
+    index = PassageIndex.build(gte_encoder(assets), items, aliases, check_cancelled=check_cancelled,
+                               report_vectors=report_vectors)
     check_cancelled()
     with destination.open("xb") as stream:
         index.save(stream, epoch=prepared.pack_epoch, evidence_ids=ids)
@@ -138,19 +143,36 @@ class PassageIndex:
     alias_layout: int = _CARD_HEADING_ALIAS_LAYOUT
 
     @classmethod
-    def build(cls, encoder, evidence, aliases, *, check_cancelled=None) -> "PassageIndex":
+    def build(cls, encoder, evidence, aliases, *, check_cancelled=None,
+              reuse_heading_vectors: bool = False, report_vectors=None) -> "PassageIndex":
         headings = tuple(passage_title(item) for item in evidence)
         passages = tuple(f"{heading}\n{item.text[:400]}" for heading, item in zip(headings, evidence, strict=True))
         examples = tuple(dict.fromkeys(text for _row, text in aliases))
-        body = encode_batches(encoder, passages, check_cancelled=check_cancelled)
+        unique_headings = tuple(dict.fromkeys(headings)) if reuse_heading_vectors else headings
+        batch_completed = None
+        if report_vectors is not None:
+            total = len(passages) + len(examples) + len(unique_headings)
+            finished = 0
+            report_vectors(finished, total)
+
+            def batch_completed(count):
+                nonlocal finished
+                finished += count
+                report_vectors(finished, total)
+
+        options = dict(check_cancelled=check_cancelled, batch_completed=batch_completed)
+        body = encode_batches(encoder, passages, **options)
         if examples:
-            encoded = encode_batches(encoder, examples, check_cancelled=check_cancelled)
+            encoded = encode_batches(encoder, examples, **options)
             ordinal = {text: row for row, text in enumerate(examples)}
             alias = encoded[[ordinal[text] for _row, text in aliases]]
         else:
             alias = np.empty((0, body.shape[1]), dtype=np.float32)
-        return cls(body, encode_batches(encoder, headings, check_cancelled=check_cancelled),
-                   np.asarray([row for row, _text in aliases], dtype=np.int32), alias)
+        title = encode_batches(encoder, unique_headings, **options)
+        if len(unique_headings) != len(headings):
+            title_rows = {text: row for row, text in enumerate(unique_headings)}
+            title = title[[title_rows[text] for text in headings]]
+        return cls(body, title, np.asarray([row for row, _text in aliases], dtype=np.int32), alias)
 
     def with_imported_aliases(self, chunks, library, encoder) -> "PassageIndex":
         """Rebind only aliases affected by older imports' heading parser."""

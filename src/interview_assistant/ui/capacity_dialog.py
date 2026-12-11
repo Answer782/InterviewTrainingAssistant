@@ -153,8 +153,8 @@ class CapacityDialog(WorkAreaDialog):
 
         details = [f"最大界面心跳间隔 {self._worst_gap * 1000:.0f} 毫秒"]
         details.append("截图大小随屏幕、窗口和画面内容变化。1 MiB = 1,048,576 字节，1,000 毫秒 = 1 秒。")
-        details.append("推荐档须重复通过，实测批次不超过档位上限的 75%，单次截图不超过 1.5 秒，"
-                       "采样空闲内存至少 768 MiB，最大界面心跳间隔不超过 500 毫秒。")
+        details.append("推荐档须重复通过。实测批次不超过上限的 75%，按实测最大单张估算也能放满一批。"
+                       "单次截图不超过 1.5 秒，采样空闲内存至少 768 MiB，界面最长停顿不超过 500 毫秒。")
         if report.highest_passed:
             details.append(f"最高重复通过档位  {_limit_text(report.highest_passed)}")
         for trial in report.trials:
@@ -164,11 +164,13 @@ class CapacityDialog(WorkAreaDialog):
                 f"截图 {trial.captured_images} / {profile.image_count} 张 · "
                 f"总量 {trial.captured_bytes / MIB:.2f} / {profile.image_bytes // MIB} MiB · "
                 f"最长 {trial.max_capture_seconds * 1000:.0f} 毫秒\n"
-                f"实测单张 {trial.smallest_image_bytes / MIB:.3f}–{trial.largest_image_bytes / MIB:.3f} MiB\n"
+                f"实测单张 {trial.smallest_image_bytes / MIB:.3f}–{trial.largest_image_bytes / MIB:.3f} MiB · "
+                f"按最大单张估算满批 {trial.largest_image_bytes * profile.image_count / MIB:.2f} MiB\n"
                 f"本地序列化试载 {trial.tested_payload_bytes / MIB:.1f} MiB · "
                 f"模拟转写 {trial.transcript_records:,} 条／{trial.transcript_bytes / MIB:.1f} MiB\n"
                 f"采样峰值内存 {trial.sampled_peak_working_set_bytes / MIB:.0f} MiB · "
-                f"最低空闲 {trial.min_available_bytes / MIB:.0f} MiB · 清空 {trial.clear_seconds * 1000:.0f} 毫秒")
+                f"最低空闲 {trial.min_available_bytes / MIB:.0f} MiB · "
+                f"读取上下文 {trial.context_seconds * 1000:.0f} 毫秒 · 清空 {trial.clear_seconds * 1000:.0f} 毫秒")
         self.details.setPlainText("\n".join(details))
         self.details_button.setVisible(bool(report.trials or report.highest_passed))
         self.fit_content_height()

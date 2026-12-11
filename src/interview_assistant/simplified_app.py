@@ -4,7 +4,6 @@ from __future__ import annotations
 import multiprocessing
 import os
 import sys
-from hashlib import sha256
 from pathlib import Path
 
 
@@ -141,11 +140,11 @@ def _project_pointer_diagnostic(stop_event, connection, exit_event, pointer):
 def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=None,
              candidate_mute_intent=None):
     from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QApplication, QMessageBox
+    from PySide6.QtWidgets import QApplication
 
     from .application.session_desktop_runtime import SessionDesktopRuntime
     from .application.session_diagnostics import running_build_identity
-    from .config import CONSENT_STATEMENT, SettingsLoadState, SettingsStore
+    from .config import SettingsLoadState, SettingsStore
     from .knowledge.project_registry import ProjectPackRegistry
     from .ui.qt_language import install_chinese_qt
     from .ui.session_desktop import SessionDesktop
@@ -175,7 +174,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
         startup_error = startup_error or "START-CONFIG-INVALID"
     elif first_run:
         # Defaults for the editable first-install draft. START still needs
-        # saved project and consent, and cloud calls still need local keys.
+        # saved project, and cloud calls still need local keys.
         settings.deepseek_external_enabled = True
         settings.mobile_web_enabled = True
         settings.phone_start_mode = "auto"
@@ -203,15 +202,8 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     window.unavailable_projects = unavailable
     window.settings_repair_hash = repair_hash
 
-    def confirm_consent() -> bool:
-        buttons = QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        response = QMessageBox.question(window, "确认使用场景", CONSENT_STATEMENT, buttons,
-                                        QMessageBox.StandardButton.No)
-        return response == QMessageBox.StandardButton.Yes
-
     runtime = SessionDesktopRuntime(window, runtime_paths, store, connection, exit_event,
                                     guardian_stop_event=stop_event, on_closed=app.quit,
-                                    confirm_consent=confirm_consent if runtime_paths.portable else None,
                                     diagnostic_build=diagnostic_build, session_ended=session_ended,
                                     candidate_mute_intent=candidate_mute_intent)
     timer = QTimer()
@@ -227,6 +219,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     timer.timeout.connect(tick)
     timer.start()
     window.show()
+    runtime.start_qwen_warmup()
     runtime.start_application_phone()
     if startup_error == "START-PORTABLE-PROJECT-REQUIRED":
         window.apply_event({"kind": "error", "code": startup_error})
@@ -237,6 +230,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     try:
         qt_result = app.exec()
     finally:
+        runtime.stop_qwen_warmup()
         runtime.stop_application_phone()
     result = _desktop_exit_code(qt_result, exit_event.is_set(), runtime.lifecycle,
                                 local_data_cleanup=runtime.local_data_cleanup,
@@ -252,15 +246,25 @@ def _default_blas_threads() -> str:
     return "1" if available_logical_cpus() <= 2 else "2"
 
 
-def main() -> int:
-    # A short local query does not need one BLAS worker per available CPU.
-    if "OPENBLAS_NUM_THREADS" not in os.environ:
-        os.environ["OPENBLAS_NUM_THREADS"] = _default_blas_threads()
-    multiprocessing.freeze_support()
+def _show_already_running() -> None:
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from . import APP_DISPLAY_NAME
+    from .ui.qt_language import install_chinese_qt
+
+    app = QApplication([])
+    install_chinese_qt(app)
+    dialog = QMessageBox()
+    dialog.setWindowTitle(APP_DISPLAY_NAME)
+    dialog.setText("面试助手已在运行。请切回已打开的窗口，或从系统托盘打开它。")
+    dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
+    dialog.exec()
+
+
+def _run_desktop_launch() -> int:
     from .application.gui_guardian import run_gui_guardian, write_user_exit_report
     from .config import SettingsStore
     from .paths import PORTABLE_MARKER_NAME, ProjectPackPointerError, RuntimePaths
-    from .session.windows_mutex import DIRECT_V200_MUTEX_NAME, WindowsSingleInstance
 
     portable_root = None
     if getattr(sys, "frozen", False):
@@ -268,46 +272,36 @@ def main() -> int:
         bundled_assets = Path(getattr(sys, "_MEIPASS", bundle_root))
         if any((root / PORTABLE_MARKER_NAME).is_file() for root in (bundle_root, bundled_assets)):
             portable_root = bundle_root
-    mutex_name = DIRECT_V200_MUTEX_NAME
-    invalid_pointer = None
-    if portable_root is not None:
-        try:
-            paths = RuntimePaths.default(portable_root=portable_root)
-            runtime_root = paths.root
-        except ProjectPackPointerError as exc:
-            invalid_pointer = exc.path
-            runtime_root = invalid_pointer.parent.parent
-        identity = os.path.normcase(str(runtime_root.resolve())).encode("utf-8")
-        mutex_name += ".Portable." + sha256(identity).hexdigest()
-
-    instance = WindowsSingleInstance(mutex_name)
-    if not instance.acquire():
-        return 0
     try:
-        if invalid_pointer is not None:
-            result = run_gui_guardian(_project_pointer_diagnostic, invalid_pointer)
-        else:
-            paths = paths if portable_root is not None else RuntimePaths.default()
-            guardian_settings = SettingsStore(paths).load()
-            # This intent belongs to one app launch, including desktop replacements.
-            # A forced child cannot leave a lock held across its successor's first tick.
-            context = multiprocessing.get_context("spawn")
-            session_ended = context.RawValue("b", False)
-            candidate_mute_intent = context.RawValue("b", False)
-            result = run_gui_guardian(_desktop, paths, session_ended, candidate_mute_intent,
-                                      on_user_exit=lambda result, stop: write_user_exit_report(paths.logs, result, stop),
-                                      reports_service_cleanup=True, diagnostic_logs=paths.logs,
-                                      max_reopens=guardian_settings.guardian_max_reopens)
-    except BaseException as failure:
-        try:
-            instance.release()
-        except BaseException as cleanup:
-            failure.add_note(f"MUTEX-CLEANUP: {type(cleanup).__name__}")
-            for note in getattr(cleanup, "__notes__", ()):
-                failure.add_note(note)
-        raise
-    instance.release()
-    return result
+        paths = RuntimePaths.default(portable_root=portable_root) if portable_root is not None else RuntimePaths.default()
+    except ProjectPackPointerError as exc:
+        if portable_root is None:
+            raise
+        return run_gui_guardian(_project_pointer_diagnostic, exc.path)
+    guardian_settings = SettingsStore(paths).load()
+    # This intent belongs to one app launch, including desktop replacements.
+    # A forced child cannot leave a lock held across its successor's first tick.
+    context = multiprocessing.get_context("spawn")
+    session_ended = context.RawValue("b", False)
+    candidate_mute_intent = context.RawValue("b", False)
+    return run_gui_guardian(_desktop, paths, session_ended, candidate_mute_intent,
+                            on_user_exit=lambda result, stop: write_user_exit_report(paths.logs, result, stop),
+                            reports_service_cleanup=True, diagnostic_logs=paths.logs,
+                            max_reopens=guardian_settings.guardian_max_reopens)
+
+
+def main() -> int:
+    # A short local query does not need one BLAS worker per available CPU.
+    if "OPENBLAS_NUM_THREADS" not in os.environ:
+        os.environ["OPENBLAS_NUM_THREADS"] = _default_blas_threads()
+    multiprocessing.freeze_support()
+    from .session.windows_mutex import hold_desktop_launch
+
+    with hold_desktop_launch() as admitted:
+        if admitted:
+            return _run_desktop_launch()
+    _show_already_running()
+    return 0
 
 
 if __name__ == "__main__":

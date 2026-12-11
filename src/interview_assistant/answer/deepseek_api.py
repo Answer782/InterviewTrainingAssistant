@@ -30,7 +30,13 @@ import httpx
 from ..domain import ResponseByteLimit
 from ..native_http_budget import flush_response_usage, observe_response_usage
 from ..security import DeepSeekKeyStoreError
+from .native_compatible_routes import native_chat_route
+from .openai_ultrafast_route import openai_ultrafast_route
 from .service_profile import normalize_answer_endpoint
+
+
+def native_answer_route(base_url: str, path: str, payload: dict[str, object]):
+    return native_chat_route(base_url, path, payload) or openai_ultrafast_route(base_url, path, payload)
 
 DEEPSEEK_API_KEY_ENV = "DEEPSEEK_API_KEY"
 DEEPSEEK_API_BASE_URL = "https://api.deepseek.com"
@@ -991,6 +997,7 @@ class DeepSeekApiClient:
             first_content_timeout_seconds=first_content_timeout_seconds,
         )
         task_affine = _task_affine_transport(client)
+        route = native_answer_route(self.base_url, path, payload) if self._compatible else None
         response_handle: _ManagedResponse | None = None
         chunks: AsyncIterator[bytes] | None = None
         body = bytearray()
@@ -1003,8 +1010,10 @@ class DeepSeekApiClient:
                     # response context. It marks attempted dispatch, not
                     # server receipt or billing.
                     _notify(on_request_dispatch)
+                    url, body_payload, headers = (route.wire_request(payload, key) if route else
+                                                   (self._url(path), payload, self._headers(key)))
                     response_handle = await _enter_response(
-                        client, self._url(path), payload, self._headers(key), budget,
+                        client, url, body_payload, headers, budget,
                         cleanup_timeout_seconds=self.cleanup_timeout_seconds,
                         cleanup_task_registry=self._cleanup_tasks,
                         on_native_request_dispatch=self._on_native_request_dispatch,
@@ -1055,6 +1064,8 @@ class DeepSeekApiClient:
                             primary_error = outcome.caller_cancelled
                     try:
                         result = _require_object(json.loads(body))
+                        if route:
+                            result = route.response(result)
                         observe_response_usage(response, result)
                     except (ValueError, RecursionError) as exc:
                         raise DeepSeekApiUnavailable(
@@ -1255,14 +1266,25 @@ class DeepSeekApiClient:
             _notify(on_native_request_dispatch)
             _notify(self._on_native_request_dispatch)
 
+        route = native_answer_route(self.base_url, path, payload) if self._compatible else None
+        translator = route.stream() if route else None
+
+        def decode_event(data):
+            if data == "[DONE]":
+                return None, translator is None
+            event = _parse_sse_event(data)
+            return translator.receive(event) if translator else (event, False)
+
         try:
             try:
                 # Never keep asyncio.timeout active across a yield: it would
                 # cancel the consumer while that task is doing unrelated work.
                 await _run_dispatch_gate(before_request_dispatch)
                 _notify(on_request_dispatch)
+                url, body_payload, headers = (route.wire_request(payload, key) if route else
+                                               (self._url(path), payload, self._headers(key)))
                 response_handle = await _enter_response(
-                    client, self._url(path), payload, self._headers(key), budget,
+                    client, url, body_payload, headers, budget,
                     read_timeout_seconds=(
                         first_content_timeout_seconds if use_first_content_read_timeout else None
                     ),
@@ -1311,7 +1333,17 @@ class DeepSeekApiClient:
                         event_data.clear()
                         if not data:
                             continue
-                        if data == "[DONE]":
+                        event, terminal = decode_event(data)
+                        if event is not None:
+                            observe_response_usage(response, event)
+                            if observe_event(event):
+                                budget.content_received()
+                                if not first_content:
+                                    first_content = True
+                                    _notify(on_first_content)
+                            emitted = True
+                            yield event
+                        if terminal:
                             done = True
                             _notify(on_done)
                             if task_affine:
@@ -1336,30 +1368,21 @@ class DeepSeekApiClient:
                             # after the surrounding try, silently reporting a
                             # successful stream with an uncertain lease.
                             break
-                        event = _parse_sse_event(data)
-                        observe_response_usage(response, event)
-                        if observe_event(event):
-                            budget.content_received()
-                            if not first_content:
-                                first_content = True
-                                _notify(on_first_content)
-                        emitted = True
-                        yield event
-                    if event_data:
+                    if event_data and not done:
                         data = "\n".join(event_data).strip()
-                        if data and data != "[DONE]":
-                            event = _parse_sse_event(data)
-                            observe_response_usage(response, event)
-                            if observe_event(event):
-                                budget.content_received()
-                                if not first_content:
-                                    first_content = True
-                                    _notify(on_first_content)
-                            emitted = True
-                            yield event
-                        elif data == "[DONE]":
-                            done = True
-                            _notify(on_done)
+                        if data:
+                            event, done = decode_event(data)
+                            if event is not None:
+                                observe_response_usage(response, event)
+                                if observe_event(event):
+                                    budget.content_received()
+                                    if not first_content:
+                                        first_content = True
+                                        _notify(on_first_content)
+                                emitted = True
+                                yield event
+                            if done:
+                                _notify(on_done)
                 finally:
                     outcome = await _close_async_resource(
                         lines,

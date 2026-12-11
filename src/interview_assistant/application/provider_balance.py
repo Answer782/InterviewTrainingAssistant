@@ -95,7 +95,7 @@ async def _close_owned_check(close, on_cleanup_failure) -> bool:
     return closed
 
 
-DEEPSEEK_MODEL_PROBE_READY = "DeepSeek 当前模型已返回结果"
+DEEPSEEK_MODEL_PROBE_READY = "当前模型可用"
 
 
 async def probe_deepseek_model(key: str, model: str, *, client_factory=DeepSeekApiClient,

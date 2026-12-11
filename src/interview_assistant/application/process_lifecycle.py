@@ -1,7 +1,7 @@
 """One desktop-owned session process; END and EXIT share one stop path.
 
-The desktop calls ``tick`` from its event loop. No cloud completion, database
-acknowledgement or mobile reader can extend the two-second stop deadline.
+The desktop calls ``tick`` from its event loop. Normal END can use a longer
+grace period for established services. No worker operation can extend the deadline.
 The process adapter must include its children and listening ports in
 ``released``; a cleared screen alone is never evidence of released resources.
 """
@@ -43,6 +43,8 @@ class WorkerFault(str, Enum):
 
 RECENT_ASR_PROGRESS_SECONDS = 15.0
 PROCESS_STOP_GRACE_SECONDS = 2.0
+# The established ASR socket has a five-second close handshake budget.
+ESTABLISHED_SESSION_STOP_GRACE_SECONDS = 6.0
 PROCESS_RELEASE_CHECK_SECONDS = 1.0
 
 
@@ -97,6 +99,31 @@ class WorkerCleanupFailure(IntFlag):
     PROVIDER = 8
     IPC = 16
     CAPTURE = 32
+
+
+class WorkerStopStage(IntFlag):
+    """Operations still running in the original worker at the stop deadline."""
+
+    PHONE = WorkerCleanupFailure.PHONE
+    AUDIO = WorkerCleanupFailure.AUDIO
+    ANSWER = WorkerCleanupFailure.ANSWER
+    PROVIDER = WorkerCleanupFailure.PROVIDER
+    IPC = WorkerCleanupFailure.IPC
+    CAPTURE = WorkerCleanupFailure.CAPTURE
+    PREPARING = 1 << 6
+    STARTUP = 1 << 7
+    COMMANDS = 1 << 8
+    SEMANTIC = 1 << 9
+    TEARDOWN = 1 << 10
+    OBSERVED = 1 << 15
+
+
+def read_worker_stop_stages(slot) -> tuple[str, ...] | None:
+    value = slot.value if slot is not None else 0
+    if not value & WorkerStopStage.OBSERVED or value & ~sum(WorkerStopStage):
+        return None
+    return tuple(stage.name.lower() for stage in WorkerStopStage
+                 if stage != WorkerStopStage.OBSERVED and value & stage)
 
 
 # Keep typed worker failures distinguishable from ordinary Python crashes and
@@ -404,6 +431,7 @@ class StopReceipt:
     answer_request_code: str | None = None
     retired_after_fault: bool = False
     worker_failure: WorkerFailure | None = None
+    cleanup_pending_at_force: tuple[str, ...] | None = None
 
 
 class SessionProcessLifecycle:
@@ -438,6 +466,7 @@ class SessionProcessLifecycle:
         self._release_deadline: float | None = None
         self._stop_started = 0.0
         self._force_attempted = False
+        self._cleanup_pending_at_force: tuple[str, ...] | None = None
         self.forced = False
         self.last_stop: StopReceipt | None = None
 
@@ -451,6 +480,7 @@ class SessionProcessLifecycle:
             return False
         self.state = ProcessState.STARTING
         self.error_code = ""
+        self._cleanup_pending_at_force = None
         self.forced = False
         try:
             reports_cleanup = self._reports_service_cleanup
@@ -483,11 +513,11 @@ class SessionProcessLifecycle:
         self.state = ProcessState.RUNNING
         return True
 
-    def end_session(self) -> None:
+    def end_session(self, *, stop_grace_seconds: float = PROCESS_STOP_GRACE_SECONDS) -> None:
         """Revoke this session and signal STOP. The owner observes release on tick."""
         self._fault_retiring = False
         self._reopen_at = None
-        self._stop()
+        self._stop(stop_grace_seconds=stop_grace_seconds)
 
     def recover(self, worker: SessionProcess, *, delay: float | None = 0.0) -> bool:
         """Retire an observed fault, with an optional provisional reopen."""
@@ -506,6 +536,12 @@ class SessionProcessLifecycle:
         self.exit_requested = True
         self._fault_retiring = False
         self._reopen_at = None
+        if self.state is ProcessState.STOPPING and not self._force_attempted and self._deadline is not None:
+            # EXIT must fit the desktop guardian's own shorter stop window.
+            exit_deadline = self._clock() + stop_grace_seconds
+            if exit_deadline < self._deadline:
+                self._deadline = exit_deadline
+                self._release_deadline = exit_deadline + PROCESS_RELEASE_CHECK_SECONDS
         self._stop(stop_grace_seconds=stop_grace_seconds)
 
     def _stop(self, *, stop_grace_seconds: float = PROCESS_STOP_GRACE_SECONDS) -> None:
@@ -574,6 +610,7 @@ class SessionProcessLifecycle:
             if not self._force_attempted:
                 self._force_attempted = True
                 self.forced = True
+                pending_at_force = read_worker_stop_stages(getattr(worker, "cleanup_progress_slot", None))
                 try:
                     worker.terminate()
                 except Exception:
@@ -581,6 +618,7 @@ class SessionProcessLifecycle:
                     self._stop_failed("PROCESS-STOP-FORCE")
                     return
                 self._force_result = "sent"
+                self._cleanup_pending_at_force = pending_at_force
                 # Windows termination is asynchronous. Only this accepted
                 # force starts a release window, even if the first tick was late.
                 self._release_deadline = self._clock() + PROCESS_RELEASE_CHECK_SECONDS
@@ -663,6 +701,7 @@ class SessionProcessLifecycle:
             answer_request_code=answer_request_code,
             retired_after_fault=self._fault_retiring,
             worker_failure=worker_failure,
+            cleanup_pending_at_force=self._cleanup_pending_at_force,
         )
 
     def _stop_failed(self, code: str) -> None:

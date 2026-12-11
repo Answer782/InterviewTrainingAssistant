@@ -56,6 +56,7 @@ from .local_capacity import CAPACITY_PROFILES, profile_for
 from .process_lifecycle import (
     WorkerCleanupError,
     WorkerCleanupFailure,
+    WorkerStopStage,
     is_answer_terminal_failure,
     observe_answer_refusal_before_release,
     remember_answer_worker_failure,
@@ -210,7 +211,7 @@ def _make_session_answer_provider(settings, paths, **transport_options) -> DeepS
         settings.deepseek_model,
         client=compatible_client(text_profile, "answer") if text_profile else official_client(),
         answer_thinking_mode=settings.deepseek_answer_thinking_mode,
-        screenshot_highest_reasoning=settings.screenshot_highest_reasoning,
+        **settings.screenshot_wire_options,
         history_turns=settings.deepseek_context_history_turns,
         context_window_tokens=settings.deepseek_context_window_tokens,
         context_trigger_ratio=settings.deepseek_context_trigger_ratio,
@@ -223,9 +224,11 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                         previous_scope: tuple[str, str, str, tuple[str, ...]] | None = None, required_audio_endpoint=None,
                         lane_recovery_used=None, require_network_stability=False,
                         paused_interviewer_endpoint=None, *, startup_failure_slot=None,
-                        lost_audio_endpoint=None, answer_failure_slot=None, candidate_muted=False,
-                        candidate_mute_intent=None, answer_preference_slot=None, application_phone=False) -> None:
-    """Spawn target; the desktop enforces the outer two-second stop deadline."""
+                        lost_audio_endpoint=None, answer_failure_slot=None, cleanup_progress_slot=None,
+                        candidate_muted=False,
+                        candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
+                        qwen_endpoint=None, qwen_app_managed=False) -> None:
+    """Spawn target; the desktop owns the bounded STOP deadline."""
     try:
         asyncio.run(_run_session(stop_event, connection, paths, settings, previous_scope=previous_scope,
                                  required_audio_endpoint=required_audio_endpoint,
@@ -233,9 +236,11 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                                  require_network_stability=require_network_stability,
                                  paused_interviewer_endpoint=paused_interviewer_endpoint,
                                  startup_failure_slot=startup_failure_slot, lost_audio_endpoint=lost_audio_endpoint,
-                                 answer_failure_slot=answer_failure_slot, candidate_muted=candidate_muted,
+                                 answer_failure_slot=answer_failure_slot, cleanup_progress_slot=cleanup_progress_slot,
+                                 candidate_muted=candidate_muted,
                                  candidate_mute_intent=candidate_mute_intent,
-                                 answer_preference_slot=answer_preference_slot, application_phone=application_phone))
+                                 answer_preference_slot=answer_preference_slot, application_phone=application_phone,
+                                 qwen_endpoint=qwen_endpoint, qwen_app_managed=qwen_app_managed))
     except WorkerCleanupError as error:
         # STOP discards business IPC. The native exit can report startup and
         # service-close outcomes independently to the original desktop owner.
@@ -1121,8 +1126,10 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                        phone_probe=None,
                        previous_scope=None, required_audio_endpoint=None, lane_recovery_used=None,
                        require_network_stability=False, paused_interviewer_endpoint=None, startup_failure_slot=None,
-                       lost_audio_endpoint=None, answer_failure_slot=None, candidate_muted=False,
-                       candidate_mute_intent=None, answer_preference_slot=None, application_phone=False):
+                       lost_audio_endpoint=None, answer_failure_slot=None, cleanup_progress_slot=None,
+                       candidate_muted=False,
+                       candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
+                       qwen_endpoint=None, qwen_app_managed=False):
     """Inject local factories in tests; production keeps one provider client."""
     def candidate_mute_requested():
         return candidate_mute_intent is not None and bool(candidate_mute_intent.value)
@@ -1207,8 +1214,10 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                     return
         # Indexing the local pack can be CPU intensive. Readiness and STOP
         # still depend on this task, but the worker heartbeat must keep ticking.
+        qwen_options = (dict(qwen_endpoint=qwen_endpoint, qwen_app_managed=True) if qwen_app_managed else {})
         requests = await asyncio.to_thread(
             SessionRequestFactory, prepared, effective_settings, provider=host.provider, passage_model_root=paths.models,
+            **qwen_options,
         )
         if stop_event.is_set():
             return
@@ -1301,9 +1310,24 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 host._publish_phone_off()
 
     controller = asyncio.current_task()
+    pending_cleanup = WorkerStopStage.OBSERVED
+
+    def mark_cleanup(*, begin=WorkerStopStage(0), complete=WorkerStopStage(0)):
+        nonlocal pending_cleanup
+        if cleanup_progress_slot is not None:
+            pending_cleanup = (pending_cleanup | begin) & ~complete
+            cleanup_progress_slot.value = int(pending_cleanup)
+
+    def track_cleanup(stage, task):
+        if cleanup_progress_slot is not None and not task.done():
+            mark_cleanup(begin=stage)
+            task.add_done_callback(lambda _: mark_cleanup(complete=stage))
+        return task
+
     async def observe_stop():
         while not stop_event.is_set():
             await asyncio.sleep(0.02)
+        mark_cleanup(begin=WorkerStopStage.PREPARING)
         host.ready = False
         host.images.clear()
         if host.engine is not None:
@@ -1442,6 +1466,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
             raise
         host.error(stage, error)
     finally:
+        mark_cleanup(begin=WorkerStopStage.PREPARING)
         stop_watch.cancel()
         host.ready = False
         host.images.clear()
@@ -1458,13 +1483,12 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 if isinstance(error, Exception):
                     startup_error = error
         startup.cancel()
-        operations = [startup]
-        if command is not None:
-            command.cancel()
-            operations.append(command)
-        for task in phone_commands:
+        operations = [track_cleanup(WorkerStopStage.STARTUP, startup)]
+        commands = tuple(phone_commands) if command is None else (command, *phone_commands)
+        for task in commands:
             task.cancel()
-            operations.append(task)
+        if commands:
+            operations.append(track_cleanup(WorkerStopStage.COMMANDS, asyncio.gather(*commands, return_exceptions=True)))
         closes = {}
         if not application_phone:
             closes[WorkerCleanupFailure.PHONE] = asyncio.create_task(host._stop_phone(closing_session=True))
@@ -1478,8 +1502,10 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         close_semantic = (asyncio.create_task(semantic_requests.close_semantic_model())
                           if semantic_requests is not None else None)
         if close_semantic is not None:
-            operations.append(close_semantic)
-        await asyncio.gather(*operations, *closes.values(), return_exceptions=True)
+            operations.append(track_cleanup(WorkerStopStage.SEMANTIC, close_semantic))
+        operations.extend(track_cleanup(WorkerStopStage(step.value), task) for step, task in closes.items())
+        mark_cleanup(complete=WorkerStopStage.PREPARING)
+        await asyncio.gather(*operations, return_exceptions=True)
         failures = WorkerCleanupFailure(0)
         if close_semantic is not None and (close_semantic.cancelled() or close_semantic.exception() is not None):
             failures |= WorkerCleanupFailure.ANSWER
@@ -1492,19 +1518,26 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         # The answer owner closes the shared provider. Retry only after that
         # owner has exited, or when startup never constructed it.
         if host.provider is not None and (host.engine is None or failures & WorkerCleanupFailure.ANSWER):
+            mark_cleanup(begin=WorkerStopStage.PROVIDER)
             try:
                 await host.provider.aclose()
             except (Exception, asyncio.CancelledError) as error:
                 failures |= WorkerCleanupFailure.PROVIDER
                 if not stop_event.is_set():
                     host.error("SESSION-CLOSE", error, fatal=False)
+            finally:
+                mark_cleanup(complete=WorkerStopStage.PROVIDER)
+        mark_cleanup(begin=WorkerStopStage.TEARDOWN)
         pulse.cancel()
         await asyncio.gather(pulse, stop_watch, return_exceptions=True)
         drain = not stop_event.is_set()
+        mark_cleanup(begin=WorkerStopStage.IPC, complete=WorkerStopStage.TEARDOWN)
         try:
             await asyncio.to_thread(outbox.close, drain=drain)
         except Exception:
             failures |= WorkerCleanupFailure.IPC
+        finally:
+            mark_cleanup(begin=WorkerStopStage.TEARDOWN, complete=WorkerStopStage.IPC)
         # A prior send failure has its own runtime outcome. During STOP, pending
         # events are intentionally discarded and do not imply incomplete close.
         if drain and not stop_event.is_set() and not outbox.delivery_complete and outbox.failure is None:

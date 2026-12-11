@@ -28,6 +28,7 @@ from ..diagnostic_events import (
     DiagnosticState,
 )
 from .dialog_geometry import WorkAreaFileDialog
+from .theme import refresh_widget_property
 
 LOG = logging.getLogger(__name__)
 WDA_NONE = 0
@@ -524,6 +525,8 @@ class _CaptureStatusLabel(QLabel):
         super().__init__(parent)
         self._manager = manager
         self._compact = compact
+        if compact:
+            self.setObjectName("captureProtectionStatus")
         self.setWordWrap(True)
         manager.statusChanged.connect(self.refresh_status)
         self.refresh_status(manager.status_text)
@@ -534,10 +537,14 @@ class _CaptureStatusLabel(QLabel):
         self.setToolTip(text)
         # Unknown/failed readback must never look like verified protection.
         if self._manager.needs_retry or "等待原生窗口" in text:
-            color = "#9A6700"
+            state = "warning"
         else:
-            color = "#237A45" if self._manager.enabled else "#B42318"
-        self.setStyleSheet(f"color: {color}; font-weight: bold;")
+            state = "success" if self._manager.enabled else "danger"
+        if self._compact:
+            refresh_widget_property(self, "state", state)
+        else:
+            color = {"warning": "#9A6700", "success": "#237A45", "danger": "#B42318"}[state]
+            self.setStyleSheet(f"color: {color}; font-weight: bold;")
 
 
 def add_capture_protection_controls(dialog, layout=None, *, compact=False):

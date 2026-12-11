@@ -3,7 +3,7 @@
 import re
 
 DEFAULT_WINDOW_SHORTCUTS = {"transfer": "", "submit": "Return", "latest": "F9"}
-WINDOW_SHORTCUT_HINT = "快捷键仅在主窗口内生效。支持回车、F1–F12、Ctrl+回车、Ctrl+Shift 加字母或数字。留空可关闭。"
+WINDOW_SHORTCUT_HINT = "快捷键仅在主窗口内生效。支持回车、F1–F12、Ctrl+回车、Ctrl+Shift 加字母或数字。提交手动问题留空时，仍可在输入框按 Enter 发送。其他快捷键留空即关闭。"
 _KEY_PATTERN = re.compile(r"F(?:[1-9]|1[0-2])|Ctrl\+(?:Enter|Return)|Ctrl\+Shift\+[A-Z0-9]")
 _EDITING_KEYS = {"Ctrl+Shift+A", "Ctrl+Shift+C", "Ctrl+Shift+V", "Ctrl+Shift+Z"}
 

@@ -549,6 +549,8 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
         local.setattr(session_desktop_runtime, "SessionDesktopRuntime",
                       lambda *args, **kwargs: SimpleNamespace(
                           lifecycle=None,
+                          start_qwen_warmup=lambda: observed.append("start Qwen owner"),
+                          stop_qwen_warmup=lambda: observed.append("stop Qwen owner"),
                           start_application_phone=lambda: observed.append("start phone owner"),
                           stop_application_phone=lambda: observed.append("stop phone owner"),
                           local_data_cleanup="not_requested",
@@ -557,8 +559,8 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
                       ))
         simplified_app._desktop(Event(), None, Event(), paths)
 
-    assert observed == ["locale", "window", "start phone owner", "START-PORTABLE-PROJECT-REQUIRED",
-                        "event loop", "stop phone owner"]
+    assert observed == ["locale", "window", "start Qwen owner", "start phone owner",
+                        "START-PORTABLE-PROJECT-REQUIRED", "event loop", "stop Qwen owner", "stop phone owner"]
     assert paths.config.is_dir() and paths.projects.is_dir()
     assert not paths.settings_file.exists()
     assert not (paths.logs / "automatic-diagnostics").exists()

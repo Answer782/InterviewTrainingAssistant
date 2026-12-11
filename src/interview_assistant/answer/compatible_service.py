@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import secrets
 import struct
 import zlib
 from dataclasses import dataclass, replace
 from hashlib import sha256
 
+from ..native_http_budget import LedgerInvalid, atomic_json
 from ..security import DeepSeekKeyStoreError
 from ..storage.dpapi import SecretProtectionError, UserSecretFile
 from .deepseek_api import (
@@ -19,6 +21,7 @@ from .deepseek_api import (
     DeepSeekTransportCleanupError,
     safe_deepseek_failure_code,
 )
+from .service_presets import ANSWER_SERVICE_PRESETS, find_answer_preset
 from .service_profile import compatible_payload, normalize_answer_endpoint, normalize_answer_profile
 
 
@@ -30,21 +33,42 @@ def _compatible_key(value: str) -> str:
 
 
 class CompatibleAnswerKeyStore:
-    """Protect each credential for one selected endpoint and answer role."""
+    """Keep credentials on their exact endpoint, with sharing for preset providers."""
 
     def __init__(self, paths, endpoint: str, *, slot: str = "answer", secret_file_factory=UserSecretFile):
         if slot not in ("answer", "screenshot"):
             raise ValueError("ANSWER-SERVICE-ROLE")
-        digest = sha256(normalize_answer_endpoint(endpoint).encode("utf-8")).hexdigest()
+        endpoint = normalize_answer_endpoint(endpoint)
+        digest = sha256(endpoint.encode("utf-8")).hexdigest()
         self.path = paths.config / f"{slot}-{digest}.dpapi"
         self._file = secret_file_factory(self.path)
+        self._sources = ((self.path, self._file),)
+        if any(preset.matches_endpoint(endpoint) for preset in ANSWER_SERVICE_PRESETS):
+            other = "screenshot" if slot == "answer" else "answer"
+            fallback = paths.config / f"{other}-{digest}.dpapi"
+            self._sources += ((fallback, secret_file_factory(fallback)),)
 
     def read(self) -> str:
         try:
-            raw = self._file.load()
-            return raw.decode("utf-8") if raw is not None else ""
+            for _, secret in self._sources:
+                raw = secret.load()
+                if raw is not None:
+                    return raw.decode("utf-8")
+            return ""
         except (OSError, SecretProtectionError, UnicodeError):
             raise DeepSeekKeyStoreError("已保存的答题服务密钥无法读取。") from None
+
+    def credential_version(self) -> tuple[str, int, int] | None:
+        """Identify the protected file used by this role, without loading its contents."""
+        for path, _ in self._sources:
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                continue
+            except OSError:
+                return None
+            return path.name, info.st_mtime_ns, info.st_ino
+        return None
 
     def write(self, key: str) -> None:
         key = _compatible_key(key)
@@ -69,6 +93,81 @@ class CompatibleAnswerProbe:
     reasoning_effort: str = ""
     reasoning_reported: bool = False
     error_code: str = ""
+    speed_requested: str = ""
+    speed_verified: bool = False
+
+
+class AnswerServiceChecks:
+    """Retain safe local outcomes for a particular request and protected key revision."""
+
+    _LIMIT = 64
+    _MAX_BYTES = 24 * 1024
+
+    def __init__(self, paths):
+        config = getattr(paths, "config", None)
+        self._path = config / "answer-service-checks.json" if config is not None else None
+        self._saved = self._load()
+        self._reports = {}
+
+    @staticmethod
+    def _prefix(slot, image):
+        return f"{slot}:{'image' if image else 'text'}:"
+
+    def _id(self, profile, slot, image):
+        payload = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return self._prefix(slot, image) + sha256(payload).hexdigest()
+
+    def _load(self):
+        if self._path is None:
+            return {}
+        try:
+            with self._path.open("rb") as handle:
+                raw = handle.read(self._MAX_BYTES + 1)
+            records = json.loads(raw) if len(raw) <= self._MAX_BYTES else None
+        except (OSError, ValueError, RecursionError):
+            return {}
+        if not isinstance(records, dict) or len(records) > self._LIMIT:
+            return {}
+        return {
+            key: (tuple(value[0]), value[1], value[2])
+            for key, value in records.items()
+            if len(key) <= 100 and isinstance(value, list) and len(value) == 3
+            and isinstance(value[0], list) and len(value[0]) == 3
+            and isinstance(value[0][0], str) and len(value[0][0]) <= 100
+            and all(type(part) is int for part in value[0][1:])
+            and isinstance(value[1], str) and len(value[1]) <= 19
+            and type(value[2]) is bool
+        }
+
+    def has_checks(self, *, slot, image):
+        return any(key.startswith(self._prefix(slot, image)) for key in self._saved)
+
+    def lookup(self, profile, version, *, slot, image):
+        key = self._id(profile, slot, image)
+        saved = self._saved.get(key)
+        if saved is None or saved[0] != version:
+            return None
+        _, checked, succeeded = saved
+        report = self._reports.get(key)
+        if report is None:
+            report = CompatibleAnswerProbe(profile["model"], "image" if image else "text", succeeded=succeeded)
+        return checked, report
+
+    def record(self, profile, version, checked, report, *, slot, image):
+        key = self._id(profile, slot, image)
+        self._saved.pop(key, None)
+        self._saved[key] = version, checked, report.succeeded
+        self._reports[key] = report
+        if len(self._saved) > self._LIMIT:
+            oldest = next(iter(self._saved))
+            del self._saved[oldest]
+            self._reports.pop(oldest, None)
+        if self._path is not None:
+            try:
+                # Keep only identity and status. Provider response details stay in memory.
+                atomic_json(self._path, self._saved, max_bytes=self._MAX_BYTES)
+            except (OSError, LedgerInvalid):
+                pass
 
 
 def make_compatible_client(profile, key_getter, *, client_factory=DeepSeekApiClient, **options):
@@ -133,7 +232,7 @@ async def probe_compatible_answer(
         expected, content = "ok", "Reply with the single word OK."
     payload = compatible_payload(profile, {
         "messages": [{"role": "user", "content": content}], "stream": False,
-        "max_tokens": 1024 if profile["reasoning_effort"] else 32,
+        "max_tokens": 1024 if profile["reasoning_effort"] or find_answer_preset(profile) else 32,
     })
     client = make_compatible_client(profile, lambda: key, timeout_seconds=20, client_factory=client_factory)
     response = {}
@@ -172,8 +271,23 @@ async def probe_compatible_answer(
     output = message.get("content") if isinstance(message, dict) else None
     valid = (isinstance(output, str) and output.strip().rstrip(".!。！").lower() == expected
              and choice.get("finish_reason") == "stop")
+    reported_model = _reported_model(response, key)
+    speed_requested = ""
+    speed_verified = False
+    if valid:
+        preset = find_answer_preset(profile)
+        if preset and payload["model"] == "kimi-k3.1-pro-highspeed":
+            speed_requested = "高速版"
+            speed_verified = reported_model == payload["model"]
+        elif preset and payload.get("speed") == "fast":
+            speed_requested = "Fast"
+            speed_verified = response.get("speed") == "fast"
+        elif preset and (service_tier := payload.get("service_tier")) in ("priority", "ultrafast"):
+            speed_requested = "Ultrafast" if service_tier == "ultrafast" else "Fast"
+            speed_verified = response.get("service_tier") == service_tier
     return replace(
-        report, succeeded=valid, reported_model=_reported_model(response, key),
+        report, succeeded=valid, reported_model=reported_model,
+        speed_requested=speed_requested, speed_verified=speed_verified,
         reasoning_reported=bool(valid and report.reasoning_effort
                                 and response.get("reasoning_effort") == report.reasoning_effort),
         error_code="" if valid else "probe_bad_ack",

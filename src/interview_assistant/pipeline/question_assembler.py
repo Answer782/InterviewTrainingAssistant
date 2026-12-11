@@ -73,6 +73,7 @@ class RawAsrSegment:
     capture_end_ns: int | None = None
     # A same-source correction can withdraw a phrase while retaining its raw revision.
     feedback_only: bool = False
+    transcript_source_key: tuple[str, str, int, str] | None = None
 
     @property
     def key(self) -> tuple[str, str]:

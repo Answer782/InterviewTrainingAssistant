@@ -296,7 +296,9 @@ def benchmark_capacity(
                 if all(
                     trial.min_available_bytes >= _RECOMMENDED_FREE_RAM
                     and trial.max_capture_seconds <= 1.5
-                    and trial.captured_bytes <= profile.image_bytes * 3 // 4 for trial in group
+                    and trial.captured_bytes <= profile.image_bytes * 3 // 4
+                    and trial.largest_image_bytes * profile.image_count <= profile.image_bytes
+                    for trial in group
                 ):
                     eligible.append(name)
         recommended = "standard" if "standard" in eligible else (eligible[0] if eligible else None)

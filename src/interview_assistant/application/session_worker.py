@@ -35,7 +35,13 @@ from ..pipeline.question_assembler import (
     RawAsrSegment,
 )
 from ..session.conversation import ConversationCoordinator
-from ..session.speaker_transcripts import MAX_JOIN_WAIT_NS, ConfirmedTranscript, TranscriptSpeaker
+from ..session.speaker_transcripts import (
+    MAX_JOIN_WAIT_NS,
+    RECENT_INTERVIEWER_SOURCE_LIMIT,
+    SUMMARY_INTERVIEWER_SOURCE_LIMIT,
+    ConfirmedTranscript,
+    TranscriptSpeaker,
+)
 from ..session.topic_router import TopicAdmission, TopicRouter, TopicScope
 from ..storage.session_memory import InMemorySessionStore, SessionCapacityError, SpokenSummaryPlan
 from .local_capacity import CAPACITY_PROFILES, CapacityProfile
@@ -89,6 +95,7 @@ class SessionWorker:
         self.conversation = ConversationCoordinator(
             backfill_recent_turns=self._backfill_recent_turns,
             topic_replay_usable=self._topic_replay_usable,
+            omit_replayed_spoken_context=True,
         )
         self.conversation.activate(self.scope.project_id, self.scope.pack_epoch, self.scope.session_id)
         self.assembler = QuestionAssembler(AssemblyScope(
@@ -420,7 +427,8 @@ class SessionWorker:
         self.emit({"kind": "transcript", "speaker": record.speaker.value,
                    "raw_text": record.raw_text, "source_key": record.source_key,
                    "revision": record.segment_revision, "utterance_id": record.utterance_id,
-                   "display_turn": display_turn})
+                   "display_turn": display_turn, "capture_start_ns": record.start_ns,
+                   "capture_end_ns": record.end_ns})
         if not self._accepts_work():
             return True  # The transcript was already admitted before STOP.
         if record.speaker is TranscriptSpeaker.CANDIDATE:
@@ -560,7 +568,8 @@ class SessionWorker:
             record.segment_revision, "loopback", "INTERVIEWER", record.raw_text,
             record.start_ns // 1_000_000, record.end_ns // 1_000_000,
             confidence=None, endpoint=AsrEndpoint.CLOUD_SENTENCE_CONFIRMED,
-            capture_start_ns=record.start_ns, capture_end_ns=record.end_ns)
+            capture_start_ns=record.start_ns, capture_end_ns=record.end_ns,
+            transcript_source_key=record.source_key)
 
     def _voice_question_for_source(self, segment: RawAsrSegment) -> LogicalQuestion | None:
         return next((item for item in reversed(self._voice_questions.values())
@@ -959,6 +968,9 @@ class SessionWorker:
                 candidate_allowed = include_candidate
                 interviewer_only_summary = False
                 interviewer_speech = None
+                interviewer_limit = (SUMMARY_INTERVIEWER_SOURCE_LIMIT if self._summarize_earlier_speech
+                                     else RECENT_INTERVIEWER_SOURCE_LIMIT)
+                current_sources = self._question_transcript_sources(logical)
 
                 async def freeze_spoken_context() -> tuple[tuple[ConfirmedTranscript, ...], str]:
                     nonlocal candidate_allowed, interviewer_only_summary, interviewer_speech
@@ -975,6 +987,9 @@ class SessionWorker:
                         candidate_receipt_deadline_ns=deadline,
                         candidate_onset_deadline_ns=onset_deadline,
                         include_summary=self._summarize_earlier_speech,
+                        interviewer_limit=interviewer_limit,
+                        interviewer_onset_deadline_ns=onset_deadline,
+                        excluded_interviewer_sources=current_sources,
                     )
                     interviewer_only_summary = spoken.interviewer_only_summary
                     if spoken.interviewer_recent is not None:
@@ -1252,6 +1267,11 @@ class SessionWorker:
                 raise DeepSeekProviderCleanupError(failure, close_error) from failure
             raise failure
 
+    @staticmethod
+    def _question_transcript_sources(logical: LogicalQuestion | None) -> frozenset[tuple[str, str, int, str]]:
+        return frozenset(segment.transcript_source_key for segment in logical.segments
+                         if segment.transcript_source_key is not None) if logical is not None else frozenset()
+
     def _schedule_summary(self) -> None:
         if (not self._summarize_earlier_speech or not self._accepts_work() or self.provider is None
                 or (self._summary is not None and not self._summary.done())
@@ -1263,6 +1283,8 @@ class SessionWorker:
         batch = []
         with self.memory.spoken_summary_candidates(
             self.scope, include_candidate=self._uses_candidate_context,
+            interviewer_limit=SUMMARY_INTERVIEWER_SOURCE_LIMIT,
+            excluded_interviewer_sources=self._question_transcript_sources(self._live_logical),
         ) as (plan, records):
             if plan is None:
                 return

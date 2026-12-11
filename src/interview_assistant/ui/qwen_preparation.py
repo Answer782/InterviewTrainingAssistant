@@ -1,0 +1,259 @@
+"""Controls for preparing and timing the local Qwen material index."""
+from dataclasses import replace
+
+from PySide6.QtCore import QThreadPool, QTimer, Signal
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QLabel
+
+from ..config import (
+    DEFAULT_QWEN_RECOMMENDATION_SECONDS,
+    DEFAULT_QWEN_WAIT_SECONDS,
+    QWEN_QUERY_CHARACTER_LIMITS,
+)
+from .index_setup_controls import (
+    IndexResultLabel,
+    IndexSetupPanel,
+    SecondsSpinBox,
+    preparation_label,
+)
+from ..knowledge.qwen_passage_ranker import qwen_query_profile
+from .personal_materials_dialog import _LocalOperation
+
+
+class QwenSetup(IndexSetupPanel):
+    measured = Signal(object, str)
+    timing_sample = Signal(str, int)
+
+    def __init__(self, dialog, window, combo_type):
+        super().__init__(dialog)
+        self.dialog, self.window = dialog, window
+        self.service = getattr(window, "qwen_preparation", None)
+        self.testing = False
+        self.timing_settings = None
+        self.calibration_settings = None
+        self.calibration_profiles = ()
+        self.calibration_ceiling = 0
+        self.calibration_minimum = 0
+        self.calibration_best = None
+        self.use_gpu = QCheckBox("优先使用 GPU")
+        self.use_gpu.setChecked(window.settings.qwen_use_gpu)
+        self.keep_indexes = QCheckBox("长期保留资料索引")
+        self.keep_indexes.setChecked(window.settings.qwen_keep_project_indexes)
+        self.keep_indexes.setToolTip("切换项目时保留索引。取消勾选后，完全退出时回收旧项目索引。")
+        self.limit = combo_type()
+        self.limit.setAccessibleName("Qwen 选材字数上限")
+        for value in QWEN_QUERY_CHARACTER_LIMITS:
+            self.limit.addItem(f"{value:,} 字", value)
+        self.limit.setCurrentIndex(self.limit.findData(window.settings.qwen_query_character_limit))
+        self.recommendation_seconds = SecondsSpinBox("建议平均耗时", window.settings.qwen_recommendation_seconds)
+        self.wait_seconds = SecondsSpinBox("等待 Qwen 上限", window.settings.qwen_wait_seconds)
+        self.note = QLabel("超过上限时，Qwen 用末尾文字选材。答题仍使用完整原题。")
+        self.note.setWordWrap(True)
+        self.note.setProperty("muted", True)
+        self.warning = QLabel("CPU 选材可能较慢。请在本机测试，或选择 GTE。")
+        self.warning.setWordWrap(True)
+        self.warning.setProperty("muted", True)
+        self.warning.setVisible(not self.use_gpu.isChecked())
+        self.use_gpu.toggled.connect(lambda enabled: self.warning.setVisible(not enabled))
+        self.state_text = IndexResultLabel()
+        self.result_text = IndexResultLabel()
+        self.progress = self.progress_bar("Qwen 准备进度")
+        layout = self.layout_column
+        form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        form.addRow("运行设备", self.use_gpu)
+        form.addRow("字数上限", self.limit)
+        layout.addLayout(form)
+        layout.addWidget(self.warning)
+        layout.addWidget(self.note)
+        self.reset_timing = self.add_timing_fields(self._action, self.recommendation_seconds, self.wait_seconds)
+        self.test_button, self.recommend_button = self.add_index_actions(self._action, self.keep_indexes)
+        layout.addWidget(self.progress)
+        layout.addWidget(self.state_text)
+        layout.addWidget(self.result_text)
+        self.measured.connect(self._show_timing)
+        self.timing_sample.connect(self._show_sample)
+        self.timer = QTimer(self)
+        self.timer.setInterval(250)
+        self.timer.timeout.connect(self.refresh)
+        self.timer.start()
+        dialog.semantic_retrieval_model.currentIndexChanged.connect(self._selection_changed)
+        dialog.project.currentIndexChanged.connect(self._selection_changed)
+        self.refresh()
+
+    def _selection_changed(self, *_args):
+        if not self.testing:
+            self.result_text.clear()
+        self.refresh()
+
+    def proposed(self):
+        return replace(self.window.settings, semantic_retrieval_model=self.dialog.semantic_retrieval_model.currentData(),
+                       active_project_id=self.dialog.project.currentData() or "",
+                       qwen_use_gpu=self.use_gpu.isChecked(), qwen_query_character_limit=self.limit.currentData(),
+                       qwen_recommendation_seconds=self.recommendation_seconds.value(), qwen_wait_seconds=self.wait_seconds.value(),
+                       qwen_keep_project_indexes=self.keep_indexes.isChecked())
+
+    def _action(self, action):
+        if action == "reset":
+            self._restore_timing_defaults()
+        elif action == "all":
+            self.service.prepare_all(self.proposed(), (project for project, _ in self.window.project_options))
+            self.refresh()
+        elif action == "cancel":
+            self.service.cancel_indexing()
+            self.refresh()
+        else:
+            self._test(action == "recommend")
+
+    def _restore_timing_defaults(self):
+        self.recommendation_seconds.setValue(DEFAULT_QWEN_RECOMMENDATION_SECONDS)
+        self.wait_seconds.setValue(DEFAULT_QWEN_WAIT_SECONDS)
+
+    def _test(self, recommend):
+        if self.testing:
+            return
+        self.testing = True
+        self.timing_settings = self.proposed()
+        if recommend:
+            owner = self.service.ready_owner()
+            if owner is None:
+                self._show_timing(None, "当前项目索引尚未就绪")
+                return
+            self.calibration_ceiling = owner.query_profile[0]
+            self.calibration_profiles = tuple(dict.fromkeys(
+                qwen_query_profile(size)[0] for size in QWEN_QUERY_CHARACTER_LIMITS
+                if size > self.calibration_ceiling
+            ))
+            self.calibration_minimum = QWEN_QUERY_CHARACTER_LIMITS[0]
+            self.calibration_best = None
+            self._run_timing(True)
+        else:
+            self._run_timing(False)
+        self.refresh()
+
+    def _next_calibration_profile(self):
+        self.calibration_minimum = self.calibration_ceiling + QWEN_QUERY_CHARACTER_LIMITS[0]
+        self.calibration_ceiling, *remaining = self.calibration_profiles
+        self.calibration_profiles = tuple(remaining)
+        self.calibration_settings = replace(self.timing_settings, qwen_query_character_limit=self.calibration_ceiling)
+        self.result_text.setText(f"正在准备 {self.calibration_minimum:,}–{self.calibration_ceiling:,} 字测速。")
+        self.service.sync(self.calibration_settings)
+
+    def _show_sample(self, backend, size):
+        if self.testing:
+            device = "GPU" if backend == "gpu" else "CPU"
+            self.result_text.setText(f"正在用 {device} 测试 {size:,} 字。")
+
+    def _run_timing(self, recommend):
+        settings = self.timing_settings
+        minimum = self.calibration_minimum if recommend else QWEN_QUERY_CHARACTER_LIMITS[0]
+        previous = self.calibration_best[1:3] if self.calibration_best is not None else None
+        self.result_text.setText("正在本机测试。")
+        QThreadPool.globalInstance().start(_LocalOperation(
+            lambda: self.service.measure(settings, recommend=recommend, minimum=minimum, previous=previous,
+                                         on_sample=self.timing_sample.emit),
+            self.measured,
+        ))
+
+    def _show_timing(self, result, error):
+        if self.calibration_ceiling:
+            if self.timing_settings == self.proposed() and not error and result[1] is not None:
+                target = self.timing_settings.qwen_recommendation_seconds
+                wait = self.timing_settings.qwen_wait_seconds
+                best = self.calibration_best
+                if best is None or abs(result[2] - target) < abs(best[2] - target):
+                    self.calibration_best = result
+                low = round(min(target, wait) * 0.9, 3)
+                if result[1] == self.calibration_ceiling and result[2] < low and self.calibration_profiles:
+                    self._next_calibration_profile()
+                    self.refresh()
+                    return
+            if self.calibration_best is not None:
+                result, error = self.calibration_best, ""
+            self.calibration_ceiling = 0
+            self.calibration_profiles = ()
+            self.calibration_best = None
+        self.testing = False
+        if self.timing_settings != self.proposed():
+            self.result_text.setText("设置已变更，请重新测试。")
+        elif error:
+            self.result_text.setText("未能完成测速。请确认当前项目的索引已就绪，再重试。", state="danger")
+        else:
+            backend, limit, seconds, recommend = result
+            device = "GPU" if backend == "gpu" else "CPU"
+            elapsed = (f"{seconds:.2f} 秒" if seconds is not None
+                       else f"超过 {self.timing_settings.qwen_wait_seconds:.1f} 秒" if recommend else "测试超时")
+            target = self.timing_settings.qwen_recommendation_seconds
+            if limit is None:
+                self.result_text.setText(
+                    f"{device} 的 {QWEN_QUERY_CHARACTER_LIMITS[0]} 字测试耗时 {elapsed}。建议使用 GTE。",
+                    state="danger",
+                )
+            else:
+                if recommend:
+                    self.limit.setCurrentIndex(self.limit.findData(limit))
+                    message = f"{device} 推荐 {limit:,} 字，实测 {elapsed}，目标 {target:.1f} 秒。保存后生效"
+                    if seconds < round(target * 0.9, 3):
+                        message += "。这是目前最接近目标的可用档位"
+                elif seconds is None:
+                    message = f"{device} 的 {limit:,} 字测试超时"
+                else:
+                    message = f"{device} 处理 {limit:,} 字平均耗时 {elapsed}"
+                self.result_text.show_timing(message, seconds, target,
+                                             can_increase=not recommend and limit < QWEN_QUERY_CHARACTER_LIMITS[-1])
+        self.refresh()
+
+    def refresh(self, *_args):
+        visible = self.dialog.semantic_retrieval_model.currentData() == "qwen4b"
+        self.setVisible(visible)
+        if not visible:
+            return
+        service = self.service
+        state, done, total, remaining = service.preparation_progress() if service else ("idle", 0, 0, None)
+        if self.calibration_settings is not None:
+            if state == "ready" and service.matches(self.calibration_settings):
+                self.calibration_settings = None
+                self._run_timing(True)
+            elif state == "failed":
+                self.calibration_settings = None
+                self._show_timing(None, "长题测速准备失败")
+        active, complete, count, failed, batch = (
+            service.batch_progress() if service else ("", 0, 0, 0, None)
+        )
+        project = self.dialog.project.currentData()
+        aligned = service is not None and service.matches(self.proposed())
+        idle = getattr(self.window, "_phase", "stopped") == "stopped"
+        can_prepare = service is not None and idle and bool(project) and not self.testing
+        indexing, cancelled = service.indexing_status() if service else (False, False)
+        stopping = cancelled and bool(active)
+        self.set_index_action(indexing=indexing, stopping=stopping,
+                              can_prepare=can_prepare and bool(self.window.project_options),
+                              can_cancel=not self.testing)
+        can_test = idle and aligned and state == "ready" and not indexing and not self.testing
+        self.test_button.setEnabled(can_test and not stopping)
+        self.recommend_button.setEnabled(can_test and not stopping)
+        status = preparation_label(state, remaining, done, total) if aligned else "索引就绪后即可测试。"
+        tone = "success" if aligned and state == "ready" else "danger" if aligned and state == "failed" else None
+        owner = service.ready_owner() if aligned and state == "ready" else None
+        if owner is not None and owner.backend == "cpu" and self.use_gpu.isChecked():
+            status += "，本次使用 CPU。建议先测试耗时。"
+            tone = "warning"
+        if stopping:
+            status = "正在终止建立索引。"
+            tone = None
+        elif cancelled:
+            status = "已终止建立索引，已完成的索引可继续使用。"
+            tone = None
+        elif active:
+            stage, done, total, remaining = batch
+            name = dict(self.window.project_options).get(active, active)
+            detail = preparation_label(stage, remaining, done, total)
+            status = f"其余项目 {complete + 1}/{count} · {name}\n{detail}"
+            tone = None
+        elif count and complete == count:
+            status += f"。其余项目完成 {complete - failed}/{count} 个"
+            if failed and tone != "danger":
+                tone = "warning"
+        self.state_text.setText(status, state=tone)
+        self.progress.setRange(0, total)
+        self.progress.setValue(done)
+        self.progress.setVisible(indexing and (aligned or bool(active)))

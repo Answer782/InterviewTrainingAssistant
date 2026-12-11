@@ -31,6 +31,10 @@ _REQUEST = re.compile(
     r"introduce|explain|compare|describe|define|discuss|summarize)\b",
     re.IGNORECASE,
 )
+_REQUEST_NEAR_END = re.compile(
+    r"[?？]|如何|怎么|什么|哪些|哪[个种一版]|为什么|\b(?:how|why|what|which|explain)\b",
+    re.I,
+)
 _FOLLOWUP = re.compile(
     r"^(?:并且|并|以及|还(?:想|要|请)|另外|然后|再|接着|最后|其次|第二(?:问|个|项)?|"
     r"\b(?:also|then|second|next|separately|in addition)\b)[，,:：\s]*", re.IGNORECASE,
@@ -147,6 +151,16 @@ def asks_for_personal_intro(question: str, parts: tuple[str, ...]) -> bool:
     visible = _QUOTED_WORDS.sub(lambda match: "\0" * len(match[0]), question)
     return any(_OPENING.search(clause) and not _NEGATION.match(clause.lstrip())
                for sentence in _SENTENCE.split(visible) for clause in _CLAUSE.split(sentence))
+
+
+def late_unpunctuated_retrieval_view(question: str) -> str:
+    """Return a late view for supplementing an existing same-pack selection."""
+    if len(question) < 260:
+        return ""
+    head, tail = question[:-192], question[-192:].strip()
+    if "?" in head or "？" in head or _REQUEST.search(question[:92]):
+        return ""
+    return tail if _REQUEST_NEAR_END.search(tail) or _REQUEST.search(tail) else ""
 
 
 def is_personal_intro_title(title: str) -> bool:

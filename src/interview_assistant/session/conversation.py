@@ -160,10 +160,12 @@ class ConversationCoordinator:
     def __init__(
         self, *, backfill_recent_turns: Callable[[], tuple[CompletedConversationTurn, ...]] | None = None,
         topic_replay_usable: Callable[[tuple[str, str, int]], bool] | None = None,
+        omit_replayed_spoken_context: bool = False,
     ) -> None:
         self._scope = ('', '', '')
         self._backfill_recent_turns = backfill_recent_turns
         self._topic_replay_usable = topic_replay_usable
+        self._omit_replayed_spoken_context = omit_replayed_spoken_context
         self._recent_turns: OrderedDict[str, CompletedConversationTurn] = OrderedDict()
         self._summary_pending: list[CompletedConversationTurn] = []
         # This is a bounded in-memory remote-context queue, not a durable
@@ -583,8 +585,12 @@ class ConversationCoordinator:
             turn.question_id for turn in self._recent_turns.values() if self._omit_topic_replay(turn))
 
     def prompt_user_message(self, turn: CompletedConversationTurn) -> str:
-        """Keep the exact user message while its automatic context is usable."""
+        """Build the completed question projection without changing its sent snapshot."""
         message = turn.final_outbound_user_message
+        if self._omit_replayed_spoken_context and turn.spoken_context_start is not None:
+            if not 0 < turn.spoken_context_start < len(message):
+                return completed_turn_message(turn.raw_asr)
+            message = message[:turn.spoken_context_start]
         if not self._omit_topic_replay(turn):
             return message
         if turn.topic_replay_span is None:
@@ -599,7 +605,7 @@ class ConversationCoordinator:
             return self.prompt_user_message(turn), turn.final_answer
         # An answer can repeat input from an earlier spoken or answer turn.
         # Retain its verified question, without parsing opaque model text.
-        if self._omit_topic_replay(turn):
+        if self._omit_replayed_spoken_context or self._omit_topic_replay(turn):
             return completed_turn_message(turn.raw_asr), None
         return turn.candidate_free_user_message or completed_turn_message(turn.raw_asr), None
 

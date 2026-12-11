@@ -6,9 +6,13 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from .context_window import DEFAULT_MATERIAL_CHARACTERS
+from .service_presets import find_answer_preset
+
+_KIMI_TIER_MODELS = {"standard": "kimi-k3.1-pro", "highspeed": "kimi-k3.1-pro-highspeed"}
 
 
 DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
+DEEPSEEK_REASONING_EFFORTS = ("low", "high", "max")
 _RETIRED_DEEPSEEK_FLASH_NAMES = ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp")
 ANSWER_PROFILE_LIMITS = {
     "context_window_tokens": (4_096, 2_097_152),
@@ -47,9 +51,16 @@ def normalize_answer_endpoint(value: str) -> str:
     return urlunsplit(("https", netloc, path, "", ""))
 
 
+def normalize_service_option(value: object, *, code: str) -> str:
+    if not isinstance(value, str) or value and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", value):
+        raise ValueError(code)
+    return value
+
+
 def normalize_answer_profile(value: object) -> dict[str, str]:
     """Validate YAML profile fields independently of credentials and capability checks."""
-    if type(value) is not dict or value.keys() - ({"endpoint", "model", "reasoning_effort", "reasoning_efforts"} | ANSWER_PROFILE_LIMITS.keys()):
+    allowed = {"endpoint", "model", "reasoning_effort", "reasoning_efforts", "service_tier"} | ANSWER_PROFILE_LIMITS.keys()
+    if type(value) is not dict or value.keys() - allowed:
         raise ValueError("ANSWER-SERVICE-PROFILE")
     if not value:
         return {}
@@ -57,10 +68,11 @@ def normalize_answer_profile(value: object) -> dict[str, str]:
     model = value.get("model")
     if type(model) is not str or not 1 <= len(model.strip()) <= 160 or not model.strip().isprintable():
         raise ValueError("ANSWER-SERVICE-MODEL")
-    effort = value.get("reasoning_effort", "")
-    if type(effort) is not str or effort and not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", effort):
-        raise ValueError("ANSWER-SERVICE-EFFORT")
+    effort = normalize_service_option(value.get("reasoning_effort", ""), code="ANSWER-SERVICE-EFFORT")
+    tier = normalize_service_option(value.get("service_tier", ""), code="ANSWER-SERVICE-TIER")
     profile = {"endpoint": endpoint, "model": model.strip(), "reasoning_effort": effort}
+    if tier:
+        profile["service_tier"] = tier
     raw_efforts = value.get("reasoning_efforts", "")
     if type(raw_efforts) is not str or len(raw_efforts) > 320:
         raise ValueError("ANSWER-SERVICE-EFFORT")
@@ -86,23 +98,73 @@ def normalize_answer_profile(value: object) -> dict[str, str]:
     return profile
 
 
-def screenshot_reasoning_profile(profile: dict[str, str], highest: bool) -> dict[str, str]:
-    """Resolve the highest declared value without guessing provider-specific names."""
-    efforts = profile.get("reasoning_efforts")
-    if highest and efforts:
-        return {**profile, "reasoning_effort": efforts.rsplit(",", 1)[-1]}
-    return profile
+def screenshot_reasoning_profile(
+    profile: dict[str, str], answer_profile: dict[str, str], *, answer_thinking_mode: str,
+    screenshot_reasoning_effort: str | None = None, screenshot_service_tier: str | None = None,
+) -> dict[str, str]:
+    """Keep the image endpoint and model while projecting the selected request options."""
+    preset = find_answer_preset(profile)
+    if screenshot_reasoning_effort is None:
+        screenshot_reasoning_effort = (answer_profile.get("reasoning_effort", "") if answer_profile
+                                       else answer_thinking_mode if preset else
+                                       "" if answer_thinking_mode == "none" else answer_thinking_mode)
+        if preset and screenshot_reasoning_effort not in preset.reasoning_efforts:
+            screenshot_reasoning_effort = ""
+    if screenshot_service_tier is None:
+        screenshot_service_tier = answer_profile.get("service_tier", "")
+        source_preset = find_answer_preset(answer_profile)
+        if preset:
+            if preset.model in _KIMI_TIER_MODELS.values():
+                if source_preset and source_preset.model in _KIMI_TIER_MODELS.values():
+                    if not screenshot_service_tier:
+                        screenshot_service_tier = ("highspeed" if source_preset.model.endswith("-highspeed")
+                                                   else "standard")
+                elif screenshot_service_tier in _KIMI_TIER_MODELS:
+                    screenshot_service_tier = ""
+            screenshot_service_tier = _preset_tier(preset, screenshot_service_tier, source_preset)
+    selected = {**profile, "reasoning_effort": screenshot_reasoning_effort}
+    selected.pop("service_tier", None)
+    if screenshot_service_tier:
+        selected["service_tier"] = screenshot_service_tier
+    return selected
+
+
+def _preset_tier(preset, tier: str, source_preset=None) -> str:
+    if source_preset and source_preset.endpoint != preset.endpoint:
+        return ""
+    supported = {value for _, value in preset.service_tiers}
+    if tier == "fast" and "priority" in supported:
+        tier = "priority"
+    return tier if tier in supported else ""
 
 
 def compatible_payload(
     profile: dict[str, str], payload: dict[str, object], *, include_effort: bool = True,
 ) -> dict[str, object]:
-    """Build the portable request and include only the explicitly selected effort."""
+    """Include explicitly selected options for foreground answers and model self-checks."""
     result = {name: payload[name] for name in ("messages", "stream")}
     result["model"] = profile["model"]
     token_field = ("max_completion_tokens" if urlsplit(profile["endpoint"]).hostname == "api.openai.com"
                    else "max_tokens")
     result[token_field] = payload["max_tokens"]
-    if include_effort and profile["reasoning_effort"]:
-        result["reasoning_effort"] = profile["reasoning_effort"]
+    if not include_effort:
+        return result
+    effort, tier = profile.get("reasoning_effort", ""), profile.get("service_tier", "")
+    preset = find_answer_preset(profile)
+    if preset:
+        effort = effort if effort in preset.reasoning_efforts else ""
+        tier = _preset_tier(preset, tier)
+        if preset.model == "qwen4-max" and effort:
+            result["enable_thinking"] = effort == "enabled"
+            effort = ""
+        if preset.model in _KIMI_TIER_MODELS.values() and tier:
+            result["model"] = _KIMI_TIER_MODELS[tier]
+            tier = ""
+        if preset.model.startswith("claude-") and tier:
+            result["speed"] = tier
+            tier = ""
+    if effort:
+        result["reasoning_effort"] = effort
+    if tier:
+        result["service_tier"] = tier
     return result
