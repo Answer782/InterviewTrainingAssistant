@@ -43,6 +43,7 @@ from ..knowledge.material_import_cache import ImportCacheCloseError, ImportCache
 from ..knowledge.material_versions import confirm_import_cleanup, preview_import_cleanup
 from .capture_protection import choose_sensitive_path, read_sensitive_selection
 from .dialog_geometry import ActionRows, FittedTextView, WorkAreaDialog, WorkAreaInputDialog, scroll_dialog_body
+from .settings_controls import settings_note
 
 
 def _size(value: int) -> str:
@@ -159,6 +160,7 @@ class DataManagementDialog(WorkAreaDialog):
         self.preferences = QCheckBox("备份普通偏好")
         self.preferences.toggled.connect(self._invalidate)
         layout.addWidget(self.preferences)
+        layout.addWidget(settings_note("备份排除密钥、令牌、日志和本场内容。", self))
         self.projects_label = QLabel("正在读取可备份项目…")
         layout.addWidget(self.projects_label)
         self.projects = QListWidget()
@@ -170,7 +172,7 @@ class DataManagementDialog(WorkAreaDialog):
         self.projects.hide()
         self.details = FittedTextView(self, collapse_empty=True)
         layout.addWidget(self.details)
-        self.status = QLabel("备份排除密钥、令牌、日志和本场内容。")
+        self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
@@ -292,7 +294,7 @@ class DataManagementDialog(WorkAreaDialog):
             rows_height = sum(self.projects.sizeHintForRow(row) for row in range(self.projects.count()))
             self.projects.setFixedHeight(rows_height + 2 * self.projects.frameWidth())
             self.projects.show()
-        self.status.setText("备份排除密钥、令牌、日志和本场内容。")
+        self.status.clear()
 
     def _inventory(self):
         self._invalidate()

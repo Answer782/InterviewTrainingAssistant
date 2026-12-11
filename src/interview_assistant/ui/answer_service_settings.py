@@ -28,7 +28,7 @@ from ..answer.service_profile import (
 )
 from ..security import DeepSeekKeyStoreError
 from .dialog_geometry import FittedTextView
-from .settings_controls import SettingsComboBox
+from .settings_controls import SettingsComboBox, settings_note
 from .theme import refresh_widget_property
 
 _PROFILE_ERRORS = {
@@ -169,7 +169,7 @@ class _ProfileEditor(QGroupBox):
         if slot == "answer":
             form.addRow("本地资料字符上限", self.material_characters)
         form.addRow("服务密钥", key_row)
-        form.addRow(QLabel("服务密钥只保存在本机。"))
+        form.addRow(settings_note("服务密钥只保存在本机。"))
         self.key_label = form.labelForField(key_row)
         self.key_label.setBuddy(self.key)
         form.addRow(tests)
@@ -347,10 +347,9 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
     )
     text.enabled.setToolTip("勾选后，普通文字题使用你填写的 AI 接口。留空使用内置 DeepSeek。")
     vision.enabled.setToolTip("勾选后，截图题使用单独配置的看图接口。留空与普通题共用模型。")
-    note = QLabel("默认用 DeepSeek 回答普通题和截图题。换了普通题模型后，如果它看不了图，再单独设置看图接口。\n"
-                  "需要查询公开资料时，搜索仍由 DeepSeek 提供。")
-    note.setWordWrap(True)
-    note.setProperty("muted", True)
+    note = settings_note(
+        "默认用 DeepSeek 回答普通题和截图题。如果换用的普通题模型无法看图，可单独设置截图题接口。\n"
+        "需要查询公开资料时，搜索仍由 DeepSeek 提供。")
     save = QPushButton("保存答题服务配置")
     save.setObjectName("saveAnswerServiceProfiles")
     status = QLabel()

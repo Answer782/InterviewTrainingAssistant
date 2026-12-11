@@ -767,31 +767,34 @@ class ContextPackRetriever:
         )
 
     async def retrieve_half_pack(self, query: str, leading: tuple[Evidence, ...],
-                                 alternate_order: tuple[Evidence, ...] = ()) -> tuple[Evidence, ...]:
-        """Expand an admitted question to approximately half of the pack's text."""
+                                 alternate_order: tuple[Evidence, ...] = (), *,
+                                 minimum_leading: int | None = None) -> tuple[Evidence, ...]:
+        """Keep the ordinary count prefix, expanding toward half of the pack's text."""
         if not leading:
             return ()
-        return await _run_retrieval(self._select_half_pack, query, leading, alternate_order)
+        return await _run_retrieval(self._select_half_pack, query, leading, alternate_order, minimum_leading)
 
     def _half_pack_order(self, query: str) -> Iterable[Evidence]:
         for _, item in self._rank(query):
             yield item
 
     def _select_half_pack(self, query: str, leading: tuple[Evidence, ...],
-                          alternate_order: tuple[Evidence, ...] = ()) -> tuple[Evidence, ...]:
+                          alternate_order: tuple[Evidence, ...] = (),
+                          minimum_leading: int | None = None) -> tuple[Evidence, ...]:
         target = (len(self.pack.text) + 1) // 2
+        leading_floor = len(leading) if minimum_leading is None else min(len(leading), minimum_leading)
         selected: list[Evidence] = []
         seen = set()
         body_characters = 0
-        for item in chain(leading, alternate_order or self._half_pack_order(query), self._chunks):
+        for index, item in enumerate(chain(leading, alternate_order or self._half_pack_order(query), self._chunks), 1):
             _check_retrieval_cancelled()
             fact = self._fact_keys.get(item.evidence_id)
-            if fact is None or fact in seen:
-                continue
-            selected.append(item)
-            seen.add(fact)
-            body_characters += len(item.text)
-            if body_characters >= target:
+            if fact is not None and fact not in seen:
+                selected.append(item)
+                seen.add(fact)
+                body_characters += len(item.text)
+            # On small packs the common leading evidence may already exceed half.
+            if index >= leading_floor and body_characters >= target:
                 break
         return tuple(selected)
 

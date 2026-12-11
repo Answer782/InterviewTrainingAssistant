@@ -8,6 +8,7 @@ from PySide6.QtWidgets import QGridLayout, QLabel, QProgressBar, QPushButton, QV
 
 from ..application.audio_probe import SAMPLE_SECONDS
 from ..session.speaker_transcripts import TranscriptSpeaker
+from .settings_controls import settings_note
 from .theme import refresh_widget_property
 
 
@@ -23,15 +24,12 @@ class AudioProbePanel(QWidget):
         self._initial_speaker = initial_speaker
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
-        note = QLabel(f"默认使用已保存的设置查看本机电平。点击某一路的云试音后，只将该路接下来的最多 {SAMPLE_SECONDS} 秒音频"
-                      "发给已配置的云语音服务，可能产生费用。请使用不含个人信息的短句。")
-        note.setWordWrap(True)
-        body.addWidget(note)
+        body.addWidget(settings_note(
+            "默认使用已保存的设置查看本机电平。"
+            f"点击某一路的云试音后，只将该路接下来的最多 {SAMPLE_SECONDS} 秒音频"
+            "发给已配置的云语音服务，可能产生费用。请使用不含个人信息的短句。", self))
         if terms:
-            examples = QLabel("试读参考 · " + "、".join(terms))
-            examples.setTextFormat(Qt.TextFormat.PlainText)
-            examples.setWordWrap(True)
-            body.addWidget(examples)
+            body.addWidget(settings_note("试读参考 · " + "、".join(terms), self))
         grid = QGridLayout()
         grid.setColumnStretch(1, 2)
         for row, (speaker, title) in enumerate(((TranscriptSpeaker.CANDIDATE, "我"),

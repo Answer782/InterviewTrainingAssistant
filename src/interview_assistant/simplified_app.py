@@ -227,6 +227,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     timer.timeout.connect(tick)
     timer.start()
     window.show()
+    runtime.start_qwen_warmup()
     runtime.start_application_phone()
     if startup_error == "START-PORTABLE-PROJECT-REQUIRED":
         window.apply_event({"kind": "error", "code": startup_error})
@@ -237,6 +238,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     try:
         qt_result = app.exec()
     finally:
+        runtime.stop_qwen_warmup()
         runtime.stop_application_phone()
     result = _desktop_exit_code(qt_result, exit_event.is_set(), runtime.lifecycle,
                                 local_data_cleanup=runtime.local_data_cleanup,

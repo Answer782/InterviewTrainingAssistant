@@ -2,7 +2,16 @@
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QWheelEvent
-from PySide6.QtWidgets import QComboBox
+from PySide6.QtWidgets import QComboBox, QLabel, QWidget
+
+
+def settings_note(text: str, parent: QWidget | None = None) -> QLabel:
+    """Build explanatory copy with the desktop theme's annotation style."""
+    label = QLabel(text, parent)
+    label.setTextFormat(Qt.TextFormat.PlainText)
+    label.setWordWrap(True)
+    label.setProperty("settingsNote", True)
+    return label
 
 
 class SettingsComboBox(QComboBox):

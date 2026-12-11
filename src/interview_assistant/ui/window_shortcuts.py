@@ -5,6 +5,7 @@ from PySide6.QtGui import QKeySequence, QShortcut
 from PySide6.QtWidgets import QFormLayout, QKeySequenceEdit, QLabel, QLineEdit, QWidget
 
 from ..window_shortcut_preferences import WINDOW_SHORTCUT_HINT, normalize_window_shortcuts
+from .settings_controls import settings_note
 
 _LABELS = {
     "transfer": "转填最后确认的面试官转写",
@@ -37,9 +38,7 @@ class WindowShortcutEditor(QWidget):
         layout = QFormLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
-        hint = QLabel(WINDOW_SHORTCUT_HINT, self)
-        hint.setWordWrap(True)
-        layout.addRow(hint)
+        layout.addRow(settings_note(WINDOW_SHORTCUT_HINT, self))
         self.fields = {}
         for name, key in normalize_window_shortcuts(value).items():
             if name == "submit" and key == "Off":

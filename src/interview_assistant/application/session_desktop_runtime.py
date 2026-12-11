@@ -32,6 +32,7 @@ from ..config import (
     PHONE_READER_FIELDS,
     SETTINGS_WRITE_LOCK_SECONDS,
     PhoneReaderPreferences,
+    SettingsLoadState,
     SettingsStore,
 )
 from ..screen_capture.windows import WINDOW_CAPTURE_ERRORS
@@ -39,6 +40,7 @@ from ..session.process_owner import ProcessSpawnRollbackPending, spawn_process
 from ..session.speaker_transcripts import TranscriptSpeaker
 from ..web.session_phone_server import RECEIPT_COMMANDS, RECENT_ANSWERS_LIMIT
 from .audio_probe import run_audio_probe_process
+from .gte_preparation import GteIndexPreparation
 from .gui_guardian import GUI_FIRST_PROGRESS_SECONDS, GUI_STEADY_PROGRESS_SECONDS, GuiProgressWatchdog, valid_progress_time
 from .process_lifecycle import (
     ASR_TRANSPORT_FAULT_CODES,
@@ -56,6 +58,7 @@ from .process_lifecycle import (
     safe_audio_probe_failure,
     worker_reopen_delay,
 )
+from .qwen_warmup import QwenWarmup
 from .session_audio import find_capture_endpoint
 from .session_diagnostics import (
     ACTION_LABELS,
@@ -307,6 +310,12 @@ class SessionDesktopRuntime:
                  diagnostic_build=None, session_ended=None, candidate_mute_intent=None):
         self.window, self.paths, self.settings_store = window, paths, settings_store
         self.window.material_paths = paths
+        self._qwen_warmup = QwenWarmup(paths)
+        self.window.qwen_preparation = self._qwen_warmup
+        self._gte_indexing = self.window.gte_preparation = GteIndexPreparation(paths)
+        self.window.release_qwen_before_delete = self._qwen_warmup.stop
+        if signal := getattr(window, "qwen_assets_changed", None):
+            signal.connect(self._refresh_qwen_warmup)
         self.guardian_connection, self.exit_event = guardian_connection, exit_event
         self._session_ended = session_ended
         self._candidate_mute_intent = candidate_mute_intent
@@ -315,6 +324,7 @@ class SessionDesktopRuntime:
         self._on_closed = on_closed
         self._confirm_consent = confirm_consent
         self._start_admission = None
+        self._index_start_wait = None
         self._cloud_dialog = None
         self._cloud_page = None
         self._balance_results = queue.SimpleQueue()
@@ -486,12 +496,15 @@ class SessionDesktopRuntime:
         lost_audio_endpoint = context.RawArray("c", AUDIO_ENDPOINT_RECEIPT_BYTES)
         answer_failure_slot = context.RawValue("b", 0)
         answer_preference_slot = AnswerPreferenceSlot(context, AnswerExpressionPreferences.from_settings(settings))
+        self._qwen_warmup.sync(settings)
+        qwen_options = (dict(qwen_endpoint=self._qwen_warmup.endpoint, qwen_app_managed=True)
+                        if settings.semantic_retrieval_model == "qwen4b" else {})
         target = partial(run_session_process, startup_failure_slot=startup_failure_slot,
                          lost_audio_endpoint=lost_audio_endpoint, answer_failure_slot=answer_failure_slot,
                          candidate_muted=self._candidate_muted,
                          candidate_mute_intent=self._candidate_mute_intent,
                          answer_preference_slot=answer_preference_slot,
-                         application_phone=self._application_phone is not None)
+                         application_phone=self._application_phone is not None, **qwen_options)
         owner = self._spawn_worker(target, *args)
         owner.worker_failure_slot = startup_failure_slot
         owner.lost_audio_endpoint = lost_audio_endpoint
@@ -709,26 +722,42 @@ class SessionDesktopRuntime:
         return (self._start_admission is admission and self.lifecycle.state is ProcessState.IDLE
                 and not self.lifecycle.exit_requested and not self._shutdown_requested())
 
-    def _start(self, *, audio_probe: bool, automatic: bool = False) -> bool:
+    def _automatic_start_authorized(self, admission, loaded) -> bool:
+        current = self.settings_store.load_result()
+        if not self._start_current(admission):
+            return False
+        if (current.state is SettingsLoadState.VALID and current.settings is not None
+                and current.settings.auto_start_training is not True):
+            self._apply_loaded_settings(current.settings)
+            if self._start_current(admission):
+                self._event({"kind": "phase", "phase": "stopped"})
+            return False
+        if (current.state is not SettingsLoadState.VALID or current.settings != loaded.settings
+                or current.source_hash != loaded.source_hash or current.source_path != loaded.source_path):
+            self._event({"kind": "phase", "phase": "stopped"})
+            self._error("START-CONFIG-CHANGED")
+            return False
+        return True
+
+    def _start(self, *, audio_probe: bool, automatic: bool = False, indexed_project: tuple[str, str] | None = None) -> bool:
         pending = self._pending_settings_write
-        if self._start_admission is not None or (pending is not None and pending.future is not None):
+        if (self._start_admission is not None or self._index_start_wait is not None
+                or (pending is not None and pending.future is not None)):
             return False
         admission = self._start_admission = _StartAdmission(audio_probe)
         try:
             if not self._start_current(admission):
                 return False
             self._retire_settings_write()
-            return self._start_owned(admission, audio_probe=audio_probe, automatic=automatic)
+            return self._start_owned(admission, audio_probe=audio_probe, automatic=automatic, indexed_project=indexed_project)
         finally:
             if self._start_admission is admission:
                 self._start_admission = None
 
-    def _start_owned(self, admission, *, audio_probe: bool, automatic: bool) -> bool:
+    def _start_owned(self, admission, *, audio_probe: bool, automatic: bool, indexed_project: tuple[str, str] | None) -> bool:
         self._diagnostic_steps.clear()
         self._record_diagnostic({"kind": "diagnostic_action",
                                  "action": "audio_probe" if audio_probe else "start_session"})
-        from ..config import SettingsLoadState
-
         loaded = self.settings_store.load_result()
         if automatic and not self._start_current(admission):
             return False
@@ -791,6 +820,27 @@ class SessionDesktopRuntime:
         if not capture_ready:
             self._event({"kind": "phase", "phase": "stopped"})
             return False
+        settings = loaded.settings
+        model = settings.semantic_retrieval_model
+        if not audio_probe and indexed_project != (model, settings.active_project_id):
+            # Native capture checks can outlive automatic permission. Check
+            # again before starting index preparation on behalf of that request.
+            if automatic and not self._automatic_start_authorized(admission, loaded):
+                return False
+            projects = tuple(project for project, _ in getattr(self.window, "project_options", ()))
+            if model == "qwen4b":
+                self._qwen_warmup.prepare_all(settings, projects)
+            elif settings.active_project_id in projects:
+                self._gte_indexing.prepare_all(settings.active_project_id, projects)
+            progress = self._opening_index_progress(model)
+            if progress[0] == "failed":
+                self._show_index_failure(model)
+                return False
+            if progress[0] in {"loading", "indexing", "tail", "gte_indexing"}:
+                self._index_start_wait = (automatic, model, settings.active_project_id)
+                self._event({"kind": "phase", "phase": "preparing"})
+                self.window.show_qwen_preparation(*progress)
+                return True
         self._reopened = False
         self._scene_broad_after_capacity = False
         self._network_recheck_used = self._network_recheck_pending = False
@@ -812,23 +862,8 @@ class SessionDesktopRuntime:
         self._event({"kind": "phase", "phase": "preparing"})
         if not self._start_current(admission):
             return False
-        if automatic:
-            # The earlier read authorized preparation only. Consent and native
-            # capture checks can outlive a change to the settings on disk.
-            current = self.settings_store.load_result()
-            if not self._start_current(admission):
-                return False
-            if (current.state is SettingsLoadState.VALID and current.settings is not None
-                    and current.settings.auto_start_training is not True):
-                self._apply_loaded_settings(current.settings)
-                if self._start_current(admission):
-                    self._event({"kind": "phase", "phase": "stopped"})
-                return False
-            if (current.state is not SettingsLoadState.VALID or current.settings != loaded.settings
-                    or current.source_hash != loaded.source_hash or current.source_path != loaded.source_path):
-                self._event({"kind": "phase", "phase": "stopped"})
-                self._error("START-CONFIG-CHANGED")
-                return False
+        if automatic and not self._automatic_start_authorized(admission, loaded):
+            return False
         self._audio_probe = audio_probe
         if not (audio_probe or automatic) and self._candidate_mute_intent is not None:
             # Only an explicit new scene clears the guardian's privacy choice.
@@ -927,6 +962,11 @@ class SessionDesktopRuntime:
     def _stop_session(self, *, exiting: bool) -> None:
         self._retire_settings_write()
         self._start_admission = None
+        pending_index, self._index_start_wait = self._index_start_wait, None
+        if exiting or (pending_index is not None and pending_index[1] == "gte"):
+            self._gte_indexing.cancel_indexing()
+        if pending_index is not None and pending_index[1] == "qwen4b" and not exiting:
+            self._qwen_warmup.cancel_indexing()
         self._network_recheck_pending = False
         self._session_id = ""
         self._reset_audio_activity()
@@ -955,6 +995,7 @@ class SessionDesktopRuntime:
             self._record_diagnostic({"kind": "diagnostic_action", "action": "end_session"})
         self._clear_phone()
         if exiting:
+            self._qwen_warmup.request_close()
             self.stop_application_phone()
         self._close_audio_probe()
 
@@ -1165,6 +1206,7 @@ class SessionDesktopRuntime:
             self.window.set_settings_repair("", settings)
         else:
             self.window.apply_settings(settings)
+        self._qwen_warmup.sync(settings)
 
     def _show_settings_read_error(self, loaded, fallback: str) -> None:
         from ..config import SettingsLoadState
@@ -1417,7 +1459,7 @@ class SessionDesktopRuntime:
                 return False
             self._preference_undo.clear()
             self.window.settings_repair_hash = ""
-            self.window.apply_settings(settings)
+            self._apply_loaded_settings(settings)
             return True
 
         self._submit_settings_write("repair", attempt, complete)
@@ -1510,6 +1552,8 @@ class SessionDesktopRuntime:
         if answer_changed and not idle:
             self._publish_answer_preferences(updated)
         self.window.apply_settings(updated)
+        if idle:
+            self._qwen_warmup.sync(updated)
         if publish_phone:
             self._send_phone_reader_preferences(updated)
         return True
@@ -1631,6 +1675,8 @@ class SessionDesktopRuntime:
         if answer_changed and not idle:
             self._publish_answer_preferences(updated)
         self.window.apply_settings(updated)
+        if idle:
+            self._qwen_warmup.sync(updated)
         if publish_phone:
             self._send_phone_reader_preferences(self.window.settings)
         self._event({"kind": "settings_undo", "accepted": True})
@@ -1776,8 +1822,29 @@ class SessionDesktopRuntime:
             self._error(code)
         return not code
 
+    def _opening_index_progress(self, model):
+        if model == "qwen4b":
+            return self._qwen_warmup.preparation_progress()
+        return self._gte_indexing.preparation_progress()
+
+    def _show_index_failure(self, model):
+        remedy = "请在设置中重试或选择 GTE。" if model == "qwen4b" else "请在设置中检查资料包，再重试。"
+        self._event({"kind": "phase", "phase": "stopped", "detail": f"当前项目索引未能建立。{remedy}"})
+
     def tick(self) -> None:
         self._stop_if_shutdown_requested()
+        if self._index_start_wait is not None and not self.lifecycle.exit_requested:
+            automatic, model, project = self._index_start_wait
+            progress = self._opening_index_progress(model)
+            self.window.show_qwen_preparation(*progress)
+            if progress[0] in {"ready", "failed", "idle", "cancelled"}:
+                self._index_start_wait = None
+                if progress[0] == "ready":
+                    self._start(audio_probe=False, automatic=automatic, indexed_project=(model, project))
+                elif progress[0] == "cancelled":
+                    self._event({"kind": "phase", "phase": "stopped", "detail": "当前项目的索引准备已终止。"})
+                else:
+                    self._show_index_failure(model)
         self._poll_application_phone()
         self._retry_settings_write()
         self._expire_diagnostic_detail()
@@ -1965,6 +2032,14 @@ class SessionDesktopRuntime:
                 self.local_data_cleanup = local_data_stop_status()
             if (self._pending_settings_write is not None and self._pending_settings_write.future is not None):
                 if monotonic() < self._preflight_stop_deadline:
+                    return
+                self.local_data_cleanup = "unconfirmed"
+            if self._gte_indexing.status()[4]:
+                if self._preflight_stop_deadline is not None and monotonic() < self._preflight_stop_deadline:
+                    return
+                self.local_data_cleanup = "unconfirmed"
+            if not self._qwen_warmup.close(timeout=0.0):
+                if self._preflight_stop_deadline is not None and monotonic() < self._preflight_stop_deadline:
                     return
                 self.local_data_cleanup = "unconfirmed"
             if "pending" in {self.local_data_cleanup, self.phone_preflight_cleanup, self.preflight_cleanup}:
@@ -2511,6 +2586,18 @@ class SessionDesktopRuntime:
             self._application_phone = factory(self.paths, settings)
             self._application_phone_settings = settings.effective_phone_start_mode
 
+    def start_qwen_warmup(self) -> None:
+        if not self._shutdown_requested():
+            self._qwen_warmup.sync(self.window.settings)
+
+    def _refresh_qwen_warmup(self) -> None:
+        if not self._shutdown_requested():
+            self._qwen_warmup.sync(self.window.settings, refresh=True)
+
+    def stop_qwen_warmup(self) -> None:
+        if not self._qwen_warmup.close(timeout=2.0):
+            self.local_data_cleanup = "unconfirmed"
+
     def stop_application_phone(self) -> None:
         if self._application_phone is not None:
             self._application_phone.request_close()
@@ -3043,6 +3130,7 @@ class SessionDesktopRuntime:
         from ..asr.cloud_key_store import CloudAsrKeyStore, CloudCredentialError
         from ..security import DeepSeekKeyStore, DeepSeekKeyStoreError
         from ..ui.answer_service_settings import add_answer_service_settings
+        from ..ui.settings_controls import settings_note
         from ..ui.dialog_geometry import WorkAreaDialog, scroll_dialog_body
         from ..ui.theme import refresh_widget_property
         from .provider_balance import cloud_asr_balance, probe_deepseek_model, query_deepseek_balance
@@ -3112,10 +3200,7 @@ class SessionDesktopRuntime:
             body.setContentsMargins(0, 0, 0, 0)
 
         def add_note(text):
-            note = QLabel(text)
-            note.setTextFormat(Qt.TextFormat.PlainText)
-            note.setWordWrap(True)
-            body.addWidget(note)
+            body.addWidget(settings_note(text))
 
         answer_store = DeepSeekKeyStore(self.paths)
 
@@ -3215,10 +3300,8 @@ class SessionDesktopRuntime:
         checks_layout.setHorizontalSpacing(12)
         checks_layout.setVerticalSpacing(8)
         checks_layout.setColumnStretch(1, 1)
-        message = QLabel("此页会自动检查。启用内置 DeepSeek 并保存密钥后，会发送一条简短的模型测试消息。"
-                         "开场后，可用手机打开链接确认两端能连接。")
-        message.setWordWrap(True)
-        message.setProperty("muted", True)
+        message = settings_note("此页会自动检查。启用内置 DeepSeek 并保存密钥后，会发送一条简短的模型测试消息。"
+                                "开场后，可用手机打开链接确认两端能连接。")
         checks_layout.addWidget(message, 0, 0, 1, 3)
         rows = (("config", "本地设置"), ("project", "项目资料"), ("audio", "音频设备"),
                 ("phone_a", "手机 A"), ("phone_b", "手机 B"))
@@ -3241,9 +3324,7 @@ class SessionDesktopRuntime:
         key_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         key_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         body.addWidget(credentials)
-        privacy = QLabel("服务密钥只保存在本机。")
-        privacy.setWordWrap(True)
-        key_form.addRow(privacy)
+        key_form.addRow(settings_note("服务密钥只保存在本机。"))
         speech_store = CloudAsrKeyStore(self.paths.config)
         for name, store, object_name in (("DeepSeek", answer_store, "deepseekApiKey"),
                                          ("阿里云 ASR", speech_store, "cloudAsrApiKey")):

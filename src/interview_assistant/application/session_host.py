@@ -224,7 +224,8 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                         lane_recovery_used=None, require_network_stability=False,
                         paused_interviewer_endpoint=None, *, startup_failure_slot=None,
                         lost_audio_endpoint=None, answer_failure_slot=None, candidate_muted=False,
-                        candidate_mute_intent=None, answer_preference_slot=None, application_phone=False) -> None:
+                        candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
+                        qwen_endpoint=None, qwen_app_managed=False) -> None:
     """Spawn target; the desktop enforces the outer two-second stop deadline."""
     try:
         asyncio.run(_run_session(stop_event, connection, paths, settings, previous_scope=previous_scope,
@@ -235,7 +236,8 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                                  startup_failure_slot=startup_failure_slot, lost_audio_endpoint=lost_audio_endpoint,
                                  answer_failure_slot=answer_failure_slot, candidate_muted=candidate_muted,
                                  candidate_mute_intent=candidate_mute_intent,
-                                 answer_preference_slot=answer_preference_slot, application_phone=application_phone))
+                                 answer_preference_slot=answer_preference_slot, application_phone=application_phone,
+                                 qwen_endpoint=qwen_endpoint, qwen_app_managed=qwen_app_managed))
     except WorkerCleanupError as error:
         # STOP discards business IPC. The native exit can report startup and
         # service-close outcomes independently to the original desktop owner.
@@ -1122,7 +1124,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                        previous_scope=None, required_audio_endpoint=None, lane_recovery_used=None,
                        require_network_stability=False, paused_interviewer_endpoint=None, startup_failure_slot=None,
                        lost_audio_endpoint=None, answer_failure_slot=None, candidate_muted=False,
-                       candidate_mute_intent=None, answer_preference_slot=None, application_phone=False):
+                       candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
+                       qwen_endpoint=None, qwen_app_managed=False):
     """Inject local factories in tests; production keeps one provider client."""
     def candidate_mute_requested():
         return candidate_mute_intent is not None and bool(candidate_mute_intent.value)
@@ -1207,8 +1210,10 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                     return
         # Indexing the local pack can be CPU intensive. Readiness and STOP
         # still depend on this task, but the worker heartbeat must keep ticking.
+        qwen_options = (dict(qwen_endpoint=qwen_endpoint, qwen_app_managed=True) if qwen_app_managed else {})
         requests = await asyncio.to_thread(
             SessionRequestFactory, prepared, effective_settings, provider=host.provider, passage_model_root=paths.models,
+            **qwen_options,
         )
         if stop_event.is_set():
             return

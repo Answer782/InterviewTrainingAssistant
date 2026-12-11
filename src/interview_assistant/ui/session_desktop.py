@@ -57,6 +57,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -114,7 +115,7 @@ from .dialog_geometry import (
     work_area_client_limit,
 )
 from .personal_materials_dialog import AnswerSourcesDialog
-from .settings_controls import SettingsComboBox
+from .settings_controls import SettingsComboBox, settings_note
 from .settings_drafts import SettingsDrafts
 from .settings_overview import PreflightChecks, PreflightOverview, audio_selection_label
 from .theme import DESKTOP_PALETTES, desktop_stylesheet
@@ -263,6 +264,8 @@ class _TranscriptView(QPlainTextEdit):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setReadOnly(True)
+        # Reserve the gutter so the first transcript wraps at the final width.
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self.setMaximumBlockCount(1000)
         self._wheel_remainder = 0
 
@@ -614,6 +617,7 @@ class SessionDesktop(QMainWindow):
     settings_repair_requested = Signal(AppSettings, str)
     settings_write_cancelled = Signal()
     local_error = Signal(str)
+    qwen_assets_changed = Signal()
     _pack_rechecked = Signal(object, str)
     _qwen_install_finished = Signal(object, str)
 
@@ -630,6 +634,7 @@ class SessionDesktop(QMainWindow):
         self._project_read: Future[tuple[object, Exception | None]] | None = None
         self._pack_rechecked.connect(self._finish_project_save, Qt.ConnectionType.QueuedConnection)
         self._qwen_install = None
+        self.release_qwen_before_delete = None
         self._qwen_install_finished.connect(self._finish_qwen_install, Qt.ConnectionType.QueuedConnection)
         self._devices = {"microphone": (), "loopback": ()}
         self._audio_inventory = None
@@ -669,6 +674,8 @@ class SessionDesktop(QMainWindow):
         self._data_dialog_refused = False
         self._materials_dialog = None
         self._local_data_stop_requested = Event()
+        self._gte_operation: Future | None = None
+        self.gte_preparation = None
         self._initial_geometry_pending = True
         self._work_area = None
         self._compact_window = False
@@ -759,6 +766,12 @@ class SessionDesktop(QMainWindow):
         header.addWidget(diagnostics_button)
         header.addWidget(settings_button)
         outer.insertLayout(0, header)
+        self.qwen_opening_progress = QProgressBar()
+        self.qwen_opening_progress.setAccessibleName("开场索引进度")
+        self.qwen_opening_progress.setProperty("qwenPreparation", True)
+        self.qwen_opening_progress.setTextVisible(False)
+        self.qwen_opening_progress.hide()
+        outer.insertWidget(1, self.qwen_opening_progress)
         usage = QHBoxLayout()
         self.cloud_usage = QLabel()
         self.cloud_usage.setWordWrap(True)
@@ -1044,23 +1057,46 @@ class SessionDesktop(QMainWindow):
                     self.resize(fitted)
                     return
             self._layout_session_window(event.size())
-            keep_window_in_work_area(self, self._work_area)
+            # On restore, Windows reports the new size before applying the saved position.
+            QTimer.singleShot(0, self, lambda: keep_window_in_work_area(self, self._work_area))
         self._layout_topic_buttons()
 
     def _layout_session_window(self, size: QSize) -> None:
-        compact = size.height() < 500 or size.width() < 620
-        if compact != self._compact_window:
+        compact = size.height() < 600 or size.width() < 620
+        compact_changed = compact != self._compact_window
+        if compact_changed:
             self._compact_window = compact
             self._set_compact_window(compact)
         pin_inputs = compact and size.width() >= 620 and size.height() >= 380
-        if pin_inputs != self._inputs_pinned:
+        pin_changed = pin_inputs != self._inputs_pinned
+        if pin_changed:
             self._inputs_pinned = pin_inputs
+            outer, body = self._window_layout, self._content_layout
             if pin_inputs:
-                self._window_layout.insertWidget(self._window_layout.indexOf(self._question_panel), self._question_inputs)
+                outer.insertWidget(outer.indexOf(self._question_panel), self._question_inputs)
+                outer.insertWidget(outer.indexOf(self.transcript_view), self._answer_navigation)
             else:
-                self._content_layout.insertWidget(self._content_layout.indexOf(self.manual_question_source),
-                                                  self._question_inputs)
+                body.insertWidget(body.indexOf(self.manual_question_source), self._question_inputs)
+                anchor = self.image_voice_notice if compact else self._question_panel
+                body.insertWidget(body.indexOf(anchor) + 1, self._answer_navigation)
             self._question_inputs.show()
+        if compact_changed or pin_changed:
+            # A short, wide window can keep frequently used reading controls visible.
+            history_in_controls = compact and not pin_inputs
+            target = self._history_row if history_in_controls else self._question_row
+            for widget in (self.history_label, self.history_combo):
+                if target.indexOf(widget) < 0:
+                    visible = not widget.isHidden()
+                    target.addWidget(widget)
+                    widget.setVisible(visible)
+            self._update_answer_navigation_visibility()
+            captions = {"开始本场": "开始", "取消回答（Esc）": "Esc", "待发截图": "待发", "完全退出": "退出"}
+            for label, caption in captions.items():
+                button = self.buttons[label]
+                button.setText(caption if history_in_controls else label)
+                if not button.toolTip():
+                    button.setToolTip(label)
+            self._update_end_caption()
         short_transcript = size.height() < 330
         if short_transcript != self._short_transcript:
             self._short_transcript = short_transcript
@@ -1093,22 +1129,16 @@ class SessionDesktop(QMainWindow):
                 body.removeWidget(widget)
                 outer.insertWidget(outer.indexOf(self._session_scroll) + 1 + index, widget,
                                    1 if widget is self.answer_view else 0)
-            for widget in (self.history_label, self.history_combo):
-                self._question_row.removeWidget(widget)
-                self._history_row.addWidget(widget)
             body.removeWidget(self.return_to_latest_transcript)
             self._question_row.addWidget(self.return_to_latest_transcript)
             self._session_header.removeWidget(self.deepseek_balance)
             self._audio_controls.addWidget(self.deepseek_balance)
         else:
-            position = body.indexOf(self._answer_navigation)
+            position = body.indexOf(self.image_voice_notice) + 1
             for index, widget in enumerate(widgets):
                 outer.removeWidget(widget)
                 body.insertWidget(position if index == 0 else body.count(), widget,
                                   1 if widget is self.answer_view else 0)
-            for widget in (self.history_label, self.history_combo):
-                self._history_row.removeWidget(widget)
-                self._question_row.addWidget(widget)
             self._question_row.removeWidget(self.return_to_latest_transcript)
             body.insertWidget(body.count() - 1, self.return_to_latest_transcript,
                               alignment=Qt.AlignmentFlag.AlignRight)
@@ -1134,14 +1164,7 @@ class SessionDesktop(QMainWindow):
         self.centralWidget().setStyleSheet(
             "QTextBrowser#sessionAnswer, QPlainTextEdit#sessionTranscript { padding: 1px 5px; }" if compact else "")
         self._fit_transcript()
-        captions = {"开始本场": "开始", "取消回答（Esc）": "Esc", "待发截图": "待发", "完全退出": "退出"}
-        for label, caption in captions.items():
-            button = self.buttons[label]
-            button.setText(caption if compact else label)
-            if not button.toolTip():
-                button.setToolTip(label)
         self._show_phone_caption(self.buttons["手机连接"].accessibleName())
-        self._update_end_caption()
         for button in (*self.buttons.values(), self._compact_controls, self.deepseek_balance,
                        self.copy_last_question):
             button.setStyleSheet("min-height: 26px; padding: 2px;" if compact else "")
@@ -1178,7 +1201,7 @@ class SessionDesktop(QMainWindow):
         button = self.buttons["结束并清空"]
         label, short = ("复查清场", "复查") if button.property("cleanupRetry") else ("结束并清空", "结束")
         button.setAccessibleName(label)
-        button.setText(short if self._compact_window else label)
+        button.setText(short if self._compact_window and not self._inputs_pinned else label)
 
     def _show_phase_text(self, text: str, *, available_width: int | None = None) -> None:
         self._phase_text = text
@@ -1195,6 +1218,17 @@ class SessionDesktop(QMainWindow):
                 self.phase_label.text())
             text = self.phase_label.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, max(0, width - chrome))
         self.phase_label.setText(text)
+
+    def show_qwen_preparation(self, phase, done, total, remaining) -> None:
+        from .qwen_preparation import preparation_label
+
+        self.qwen_opening_progress.setVisible(phase in {"loading", "indexing", "tail", "gte_indexing"})
+        self.qwen_opening_progress.setRange(0, total)
+        self.qwen_opening_progress.setValue(done)
+        status = preparation_label(phase, remaining)
+        if phase in {"indexing", "gte_indexing"} and total:
+            status += f" · {round(done / total * 100)}%"
+        self._show_phase_text(status)
 
     def _fit_transcript(self) -> None:
         self.transcript_view.fit_lines(1 if self._short_transcript else self.settings.transcript_lines)
@@ -1480,6 +1514,8 @@ class SessionDesktop(QMainWindow):
             elif previous_phase == "audio_probe":
                 labels[phase] = "会前试音已中断"
         self._show_phase_text(labels.get(phase, phase))
+        if phase != "preparing":
+            self.qwen_opening_progress.hide()
         self._refresh_audio_activity()
         self._update_controls()
         self._refresh_preflight_overview()
@@ -2068,6 +2104,8 @@ class SessionDesktop(QMainWindow):
             dialog.report = QPlainTextEdit(dialog)
             dialog.report.setReadOnly(True)
             body.addWidget(dialog.scope)
+            body.addWidget(settings_note("自动生成的报告只保存在本机。导出包含故障与运行信息，"
+                                         "不写入音频、截图、题答、密钥或配对链接。", dialog))
             body.addWidget(dialog.report, 1)
             actions = ActionRows()
             dialog.detail = QPushButton(dialog)
@@ -2100,8 +2138,7 @@ class SessionDesktop(QMainWindow):
         remaining = event["detail_seconds_remaining"]
         status = (f"本场详细记录已开启，预览时约剩余 {remaining} 秒。"
                   if detailed else "当前使用默认诊断范围。")
-        scope = ["导出将包含", *(f"• {category}" for category in event["categories"]), status,
-                 "报告仅保存安全元数据。音频、截图、题答、密钥和配对链接不会写入。"]
+        scope = ["导出将包含", *(f"• {category}" for category in event["categories"]), status]
         dialog.scope.setText("\n".join(scope))
         dialog.report.setPlainText("\n\n".join(filter(None, (event.get("overview"), event["reproduction"]))))
         recent = dialog.recent.menu()
@@ -2325,7 +2362,7 @@ class SessionDesktop(QMainWindow):
             self.answer_view.verticalScrollBar().setValue(0)
 
     def _update_answer_navigation_visibility(self) -> None:
-        history = self._compact_window and not self.history_combo.isHidden()
+        history = self._compact_window and not self._inputs_pinned and not self.history_combo.isHidden()
         sources = any(not widget.isHidden() for widget in (self.fixed_card_status, self.answer_outline,
                                                             self.answer_sources))
         self._answer_navigation.setVisible(history or sources)
@@ -2983,7 +3020,7 @@ class SessionDesktop(QMainWindow):
         close_window.setToolTip("关闭此选项时，点主窗口的 × 会收起到系统托盘。")
         controls["close_window_exits"] = close_window
         desktop.addRow(close_window)
-        desktop.addRow(self._settings_help("默认点击 × 收起到任务栏通知区域，软件继续运行。", dialog))
+        desktop.addRow(settings_note("默认点击 × 收起到系统托盘，软件继续运行。", dialog))
         add_size(desktop, "reading_font_size", "答案字号", DESKTOP_ANSWER_FONT_SIZES)
         for field, label, choices in (
             ("reading_line_height", "行距", ((120, "标准"), (150, "宽松"), (180, "更宽松"))),
@@ -2994,11 +3031,12 @@ class SessionDesktop(QMainWindow):
                                       ("top", "置顶"), ("answer", "只看答案"))),
         ):
             add_combo(desktop, field, label, choices)
-        desktop.addRow(self._settings_help(
-            "普通：显示完整工作区。\n"
-            "紧凑阅读：缩小区域间距，给内容留出空间。\n"
-            "置顶：完整窗口保持在其他窗口上方。\n"
-            "只看答案：收起原文和操作区，专注阅读答案。", dialog))
+        desktop.addRow(self._settings_explanations(dialog, "readingLayoutHelp", (
+            ("普通", "显示完整工作区。"),
+            ("紧凑阅读", "缩小区域间距，给内容留出空间。"),
+            ("置顶", "完整窗口保持在其他窗口上方。"),
+            ("只看答案", "收起原文和操作区。"),
+        )))
         scheme = controls["desktop_color_scheme"]
         scheme.setObjectName("desktop_color_scheme")
         for index in range(scheme.count()):
@@ -3040,9 +3078,8 @@ class SessionDesktop(QMainWindow):
         for sample in (chinese_sample, english_sample):
             font_samples.columns.addWidget(sample, 1)
         desktop.addRow(font_samples)
-        fonts_note = QLabel("字号保存后生效。字体重开后应用。")
+        fonts_note = settings_note("字号保存后生效。字体重开后应用。", dialog)
         fonts_note.setToolTip("配色和行距可直接预览。所选字体未安装时，会使用本机可用字体。")
-        fonts_note.setWordWrap(True)
         desktop.addRow(fonts_note)
 
         def update_preview() -> None:
@@ -3226,6 +3263,12 @@ class SessionDesktop(QMainWindow):
             form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
             form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
         project_body.addLayout(project)
+        dialog.project = SettingsComboBox()
+        dialog.project.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        dialog.project.setMinimumContentsLength(8)
+        dialog.project.currentTextChanged.connect(dialog.project.setToolTip)
+        self._fill_project_combo(dialog.project, self.settings.active_project_id)
+        project.addRow("项目", dialog.project)
         cloud_page = QVBoxLayout(pages.widget(dialog.cloud_index))
         cloud_page.setContentsMargins(0, 0, 0, 0)
         cloud_body = QVBoxLayout(scroll_dialog_body(cloud_page))
@@ -3234,7 +3277,7 @@ class SessionDesktop(QMainWindow):
         dialog.cloud_panel = QWidget(dialog)
 
         navigation.currentRowChanged.connect(self._mount_cloud_page)
-        dialog.core_controls = [dialog.cloud_panel]
+        dialog.core_controls = [dialog.cloud_panel, dialog.project]
         dialog.answer_controls = []
         dialog.undo_applied = False
         dialog.material_review = None
@@ -3258,8 +3301,7 @@ class SessionDesktop(QMainWindow):
             ("全包选材", "发送完整资料，覆盖最广，耗时和费用可能增加。容量不足时，本场改用宽泛选材。"),
         )))
         self._add_semantic_model_settings(dialog, answer)
-        choices = (("project", "项目", self.project_options, self.settings.active_project_id),
-                   ("microphone", "本人麦克风", self._devices["microphone"], self.settings.microphone_device_id),
+        choices = (("microphone", "本人麦克风", self._devices["microphone"], self.settings.microphone_device_id),
                    ("loopback", "面试官回环", self._devices["loopback"], self.settings.loopback_device_id),
                    ("candidate_context_mode", "本人发言",
                     (("participate", "参与后续答题"), ("transcript_only", "只转写显示"),
@@ -3281,7 +3323,7 @@ class SessionDesktop(QMainWindow):
                    ("answer_oral_duration", "普通题口述时长",
                     (("auto", "自动"), ("30s", "约 30 秒"), ("60s", "约 60 秒"),
                      ("detailed", "详细展开")), self.settings.answer_oral_duration))
-        forms = {"project": project, "microphone": audio_form, "loopback": audio_form,
+        forms = {"microphone": audio_form, "loopback": audio_form,
                  "candidate_context_mode": audio_form, "phone_start_mode": phone}
         for field, label, options, value in choices:
             form = forms.get(field, answer)
@@ -3289,10 +3331,7 @@ class SessionDesktop(QMainWindow):
             combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
             combo.setMinimumContentsLength(8)
             combo.currentTextChanged.connect(combo.setToolTip)
-            if field == "project":
-                self._fill_project_combo(combo, value)
-            else:
-                self._fill_combo(combo, options, value, automatic=field in {"microphone", "loopback"})
+            self._fill_combo(combo, options, value, automatic=field in {"microphone", "loopback"})
             setattr(dialog, field, combo)
             if field.startswith("answer_"):
                 dialog.answer_controls.append(combo)
@@ -3325,12 +3364,13 @@ class SessionDesktop(QMainWindow):
         dialog.audio_inventory_label = QLabel("正在读取 Windows 音频设备…", dialog)
         dialog.audio_inventory_label.setTextFormat(Qt.TextFormat.PlainText)
         dialog.audio_inventory_label.setWordWrap(True)
-        audio_form.addRow(self._settings_help(
-            "参与后续答题：转写本人发言，需要时用来帮助回答。\n"
-            "只转写显示：仍由语音服务转写，答题时不附本人发言。\n"
-            "关闭本人收音：不采集本人这一路。", dialog))
+        audio_form.addRow(self._settings_explanations(dialog, "audioParticipationHelp", (
+            ("参与后续答题", "转写本人发言，需要时用来帮助回答。"),
+            ("只转写显示", "仍由语音服务转写，答题时不附本人发言。"),
+            ("关闭本人收音", "不采集本人这一路。"),
+        )))
         audio_form.addRow(dialog.audio_inventory_label)
-        audio_form.addRow(self._settings_help(
+        audio_form.addRow(settings_note(
             "建议手动选定本人麦克风和面试官回环设备，避免 Windows 更换默认设备后收错声音。"
             "选好后可用会前试音确认。", dialog))
         dialog.microphone.currentIndexChanged.connect(self._show_audio_inventory)
@@ -3368,18 +3408,17 @@ class SessionDesktop(QMainWindow):
         refresh = QPushButton("读取显示器和窗口")
         refresh.clicked.connect(lambda: self._refresh_displays(dialog))
         dialog.core_controls.extend((dialog.screen_capture_display_id, refresh))
-        phone.addRow(self._settings_help(
-            "应用启动时开启：进软件就可以连接，结束本场后仍能连接。\n"
-            "本次手动开启：需要时在「手机连接」里开启。\n"
-            "始终关闭：应用不提供手机连接。", dialog))
+        phone.addRow(self._settings_explanations(dialog, "phoneServiceHelp", (
+            ("应用启动时开启", "打开软件就可以连接，结束本场后仍能连接。"),
+            ("本次手动开启", "需要时在「手机连接」里开启。"),
+            ("始终关闭", "应用不提供手机连接。"),
+        )))
         phone.addRow("截图来源", dialog.screen_capture_display_id)
-        screenshot_help = QLabel(
-            "默认全屏取主屏。双屏可以指定显示器，也可以只截 Edge、会议软件等指定窗口。"
-            "试截会显示清晰度、文件大小和耗时。截显示器时可试用 Windows 截屏（GDI）和 Qt 截屏；"
-            "截单个窗口时，软件会自动使用 Windows 的窗口捕获方式。"
-            "试截图只在本机预览。待发截图保留在本机，点击「发送这批」后才发给截图题服务。", dialog)
-        screenshot_help.setWordWrap(True)
-        phone_body.addWidget(screenshot_help)
+        phone_body.addWidget(self._settings_explanations(dialog, "screenshotSourceHelp", (
+            ("截图范围", "默认截主屏全屏，也可以指定显示器或 Edge、会议软件等单个窗口。"),
+            ("试截对比", "可看清晰度、大小和耗时。截屏幕可试 GDI 和 Qt，截窗口自动用 Windows 窗口捕获。"),
+            ("发送时机", "试截只在本机预览。待发图片也留在本机，点击「发送这批」后才交给截图题服务。"),
+        )))
         test_capture = QPushButton("试截所选来源")
         test_capture.clicked.connect(lambda: self._test_capture_source(dialog))
         capacity = QPushButton("检测本机容量")
@@ -3400,11 +3439,9 @@ class SessionDesktop(QMainWindow):
         dialog.capacity_profile.setToolTip(dialog.capacity_profile.currentText())
         capacity_fields.addRow("下场容量", dialog.capacity_profile)
         phone_body.addLayout(capacity_fields)
-        capacity_help = QLabel(
-            "每档显示待发截图的张数和合计大小上限，也会限制本场转写。单张可用空间取决于本批剩余容量。"
-            "日常可用标准档。需要知道这台电脑适合哪档时，点「检测本机容量」。", dialog)
-        capacity_help.setWordWrap(True)
-        phone_body.addWidget(capacity_help)
+        phone_body.addWidget(settings_note(
+            "每档限制待发截图的张数和合计大小，也会限制本场转写。单张可用空间取决于本批剩余容量。"
+            "日常可用标准档，也可点「检测本机容量」查看推荐。", dialog))
         dialog.core_controls.append(dialog.capacity_profile)
         audio = QPushButton("会前试音和语音自测")
         audio.clicked.connect(lambda: self._command("audio_probe"))
@@ -3432,6 +3469,12 @@ class SessionDesktop(QMainWindow):
             prepare_project=prepare_project, open_guide=open_guide,
             test_audio=lambda speaker: self._command("audio_probe", speaker=speaker),
         )
+        auto_start = dialog.auto_start_training = QCheckBox("启动时自动开场", dialog)
+        auto_start.setObjectName("auto_start_training")
+        auto_start.setChecked(self.settings.auto_start_training)
+        dialog.core_controls.append(auto_start)
+        project.addRow(auto_start)
+        project.addRow(settings_note("默认关闭。开启后，下次打开软件时会尝试开场，检查通过后开始收音。", dialog))
         project_body.addWidget(dialog.preflight_overview)
         project_body.addLayout(project_hotwords)
         if self.material_paths is not None:
@@ -3464,7 +3507,7 @@ class SessionDesktop(QMainWindow):
             setattr(dialog, field, option)
             dialog.core_controls.append(option)
             cloud_body.addWidget(option)
-        reasoning_help = self._settings_help(
+        reasoning_help = settings_note(
             "DeepSeek Flash 可自动使用最高档。使用其他 API 时，在服务配置中按从低到高填写支持的档位。"
             "留空时沿用常用档，或由服务决定。关闭此项会使用常用档。", dialog)
         cloud_body.addWidget(reasoning_help)
@@ -3473,29 +3516,25 @@ class SessionDesktop(QMainWindow):
         cloud_body.addWidget(flow, alignment=Qt.AlignmentFlag.AlignLeft)
         cloud_body.addStretch(1)
         recovery_text = {
-            "standard": "适合大多数面试。遇到可恢复的收音、识别或后台故障，软件会尝试恢复。"
-                        "如果一道题可以重试，软件会再答一次。",
+            "standard": "适合大多数面试。尝试恢复收音、识别和后台故障，可重试的题会再答一次。",
             "prompt_only": "收音、识别、回答或本场后台出错时，你会看到提示。由你决定何时重试。",
             "try_more": "和标准恢复一样。语音服务提示请求太多时，也会先等至少 5 秒，再尝试连接一次。",
         }
-        dialog.recovery_help = QLabel(dialog)
-        dialog.recovery_help.setObjectName("settingsRecoveryHelp")
-        dialog.recovery_help.setWordWrap(True)
-        dialog.recovery_help.setProperty("muted", True)
-        dialog.recovery_help.setText("\n\n".join(
-            f"{dialog.recovery_mode.itemText(index)}：{recovery_text[dialog.recovery_mode.itemData(index)]}"
-            for index in range(dialog.recovery_mode.count())))
+        recovery_entries = [
+            (dialog.recovery_mode.itemText(index), recovery_text[dialog.recovery_mode.itemData(index)])
+            for index in range(dialog.recovery_mode.count())
+        ]
+        recovery_entries.append(("需要你处理", "密钥无效、设置有误或设备被拔掉时，请修正后再试。"))
+        dialog.recovery_help = self._settings_explanations(dialog, "settingsRecoveryHelp", recovery_entries)
         recovery_form.addRow("故障恢复", dialog.recovery_mode)
         recovery_form.addRow(dialog.recovery_help)
-        recovery_form.addRow("需要你处理", self._settings_help(
-            "密钥无效、设置有误或设备被拔掉时，请修正后再试。", dialog))
         dialog.guardian_max_reopens = SettingsComboBox(dialog)
         self._fill_combo(dialog.guardian_max_reopens, tuple(
             (count, f"最多 {count} 次" if count else "关闭自动重开") for count in range(6)),
             self.settings.guardian_max_reopens)
         dialog.core_controls.append(dialog.guardian_max_reopens)
         recovery_form.addRow("界面自动重开", dialog.guardian_max_reopens)
-        recovery_form.addRow(self._settings_help(
+        recovery_form.addRow(settings_note(
             "界面卡住或意外退出时，软件会在清理旧进程后尝试重开。次数从下次启动软件起生效。", dialog))
         dialog.diagnostic_report_retention = SettingsComboBox(dialog)
         self._fill_combo(dialog.diagnostic_report_retention, (("latest_10", "保留最近 10 份"),
@@ -3503,7 +3542,7 @@ class SessionDesktop(QMainWindow):
                          self.settings.diagnostic_report_retention)
         dialog.core_controls.append(dialog.diagnostic_report_retention)
         recovery_form.addRow("自动诊断报告", dialog.diagnostic_report_retention)
-        recovery_form.addRow(self._settings_help(
+        recovery_form.addRow(settings_note(
             "遇到运行错误时，软件会自动留下报告。报告只保存在本机，在主窗口点「诊断」查看。", dialog))
         dialog.deepseek_context_history_turns = SettingsComboBox(dialog)
         history_choices = tuple((number, f"最近 {number} 道" if number else "不携带")
@@ -3517,8 +3556,9 @@ class SessionDesktop(QMainWindow):
                          self.settings.deepseek_spoken_summary_enabled)
         answer.addRow("发言上下文", dialog.deepseek_spoken_summary_enabled)
         dialog.core_controls.extend((dialog.deepseek_context_history_turns, dialog.deepseek_spoken_summary_enabled))
-        answer.addRow(self._settings_help("这些设置从下一场生效。「不携带」会省去过去的题答及其摘要。"
-                                         "选择只参考近期发言时，软件会省去较早发言的摘要。", dialog))
+        answer.addRow(settings_note(
+            "这些设置从下一场生效。「不携带」会省去过去的题答及其摘要。"
+            "选择只参考近期发言时，软件会省去较早发言的摘要。", dialog))
         dialog.message = _SettingsFeedback(
             "会中可调的回答偏好从下一道新题生效。主要选材方法及其他会前设置从下一场生效。")
         footer = QWidget(dialog)
@@ -3588,6 +3628,8 @@ class SessionDesktop(QMainWindow):
 
     def _add_semantic_model_settings(self, dialog, form) -> None:
         from ..knowledge.qwen_model_files import qwen_component, qwen_runtime
+        from .gte_preparation import GteSetup
+        from .qwen_preparation import QwenSetup
 
         models = getattr(self.material_paths, "models", None)
         dialog.qwen_has_model_root = models is not None
@@ -3628,9 +3670,27 @@ class SessionDesktop(QMainWindow):
         row.addWidget(install)
         row.addStretch(1)
         form.addRow(row)
+        setup = dialog.qwen_setup = QwenSetup(dialog, self, SettingsComboBox)
+        dialog.qwen_use_gpu = setup.use_gpu
+        dialog.qwen_query_character_limit = setup.limit
+        dialog.qwen_recommendation_seconds = setup.recommendation_seconds
+        dialog.qwen_wait_seconds = setup.wait_seconds
+        dialog.qwen_keep_project_indexes = setup.keep_indexes
+        dialog.core_controls.extend((setup.use_gpu, setup.limit, setup.recommendation_seconds,
+                                     setup.wait_seconds, setup.reset_timing, setup.keep_indexes))
+        form.addRow(settings_note(
+            "建立索引是必要的准备步骤，请在索引就绪后再测速或检测推荐值。"
+            "未建立索引时需要现场处理资料，项目较大时可能很慢。复用索引能大幅缩短准备时间。每道题仍需分析题面，耗时也受设备、模型和题长影响。", dialog,
+        ))
+        form.addRow(setup)
+        gte_setup = dialog.gte_setup = GteSetup(dialog, self, SettingsComboBox)
+        dialog.gte_query_character_limit = gte_setup.limit
+        dialog.gte_recommendation_seconds = gte_setup.target
+        dialog.core_controls.extend((gte_setup.limit, gte_setup.target, gte_setup.reset_timing))
+        form.addRow(gte_setup)
         form.addRow(self._settings_explanations(dialog, "semanticModelHelp", (
-            ("GTE Multilingual Base", "启动和检索较快，占用内存较少，适合大多数面试和普通电脑。"),
-            ("Qwen3-Embedding-4B + GTE", "复杂问法更容易找齐资料，准备更慢且更占内存。加载期间先用 GTE。"),
+            ("GTE Multilingual Base", "启动和检索较快，占用内存较少。开场会优先准备当前项目的索引。"),
+            ("Qwen3-Embedding-4B + GTE", "启动软件会准备当前项目。开场时其余项目也会在后台建立索引。"),
         )))
 
     def _choose_qwen_install(self, dialog, models) -> None:
@@ -3657,13 +3717,15 @@ class SessionDesktop(QMainWindow):
 
     def _finish_qwen_install(self, _value, error: str) -> None:
         self._qwen_install = None
+        if not error and not self._exit_pending:
+            self.qwen_assets_changed.emit()
         dialog = self._dialog
         if dialog is None or self._exit_pending:
             return
         if error:
             dialog.qwen_status.setText("4B 安装未完成。请检查安装包是否匹配以及磁盘剩余空间。")
         else:
-            dialog.qwen_status.setText("4B 已安装。选择「Qwen3-Embedding-4B + GTE Multilingual Base」并保存后，下场可用。")
+            dialog.qwen_status.setText("4B 已安装。选择「Qwen3-Embedding-4B + GTE Multilingual Base」并保存后开始预热。")
             choice = dialog.semantic_retrieval_model
             choice.set_item_enabled(choice.findData("qwen4b"), True)
             dialog.qwen_present = True
@@ -3692,6 +3754,9 @@ class SessionDesktop(QMainWindow):
                     or self._phase != "stopped" or self._exit_pending
                     or self._local_data_stop_requested.is_set()):
                 return
+            if self.release_qwen_before_delete is not None and not self.release_qwen_before_delete():
+                dialog.message.setText("正在释放 4B 模型，请稍候再删除。")
+                return
             try:
                 delete_qwen_component(models)
             except (OSError, ValueError):
@@ -3718,11 +3783,14 @@ class SessionDesktop(QMainWindow):
     def _track_settings_drafts(self, dialog) -> None:
         drafts = dialog.drafts = SettingsDrafts(dialog, self.admit_sensitive_popup)
         fields = (
-            ("project",),
+            ("project", "auto_start_training"),
             ("microphone", "loopback", "candidate_context_mode"),
             ("answer_detail_level", "answer_tone", "answer_structure", "answer_language_preference",
              "answer_oral_duration", "strict_unverified_personal_facts", "answer_material_strategy",
-             "semantic_retrieval_model", "deepseek_context_history_turns", "deepseek_spoken_summary_enabled"),
+             "semantic_retrieval_model", "qwen_use_gpu", "qwen_query_character_limit", "qwen_keep_project_indexes",
+             "qwen_recommendation_seconds", "qwen_wait_seconds",
+             "gte_query_character_limit", "gte_recommendation_seconds",
+             "deepseek_context_history_turns", "deepseek_spoken_summary_enabled"),
             (),
             ("phone_start_mode", "screen_capture_display_id"),
             ("cloud_asr_endpoint", "deepseek_external_enabled", "web_research_enabled",
@@ -3847,18 +3915,8 @@ class SessionDesktop(QMainWindow):
         rows.setContentsMargins(10, 7, 10, 7)
         rows.setSpacing(8)
         for title, description in entries:
-            text = QLabel(f"{title}　{description}", box)
-            text.setTextFormat(Qt.TextFormat.PlainText)
-            text.setWordWrap(True)
-            rows.addWidget(text)
+            rows.addWidget(settings_note(f"{title}　{description}", box))
         return box
-
-    @staticmethod
-    def _settings_help(text: str, parent: QWidget) -> QLabel:
-        label = QLabel(text, parent)
-        label.setWordWrap(True)
-        label.setProperty("muted", True)
-        return label
 
     @staticmethod
     def _settings_form(page: QWidget) -> QFormLayout:
@@ -3876,6 +3934,8 @@ class SessionDesktop(QMainWindow):
         own_save = self._settings_save_dialog is dialog
         self._dialog = None
         self._settings_save_dialog = None
+        if qwen := getattr(self, "qwen_preparation", None):
+            qwen.sync(self.settings)
         if self._capacity_dialog is not None and self._capacity_dialog.isVisible():
             self._capacity_dialog.request_stop()
         if self._settings_write_wait:
@@ -3964,6 +4024,7 @@ class SessionDesktop(QMainWindow):
         window_mode = capture_id.startswith("window:")
         settings = replace(self._cloud_settings_candidate(dialog), active_project_id=project_id,
                            microphone_device_id=dialog.microphone.currentData(), loopback_device_id=dialog.loopback.currentData(),
+                           auto_start_training=dialog.auto_start_training.isChecked(),
                            recovery_mode=dialog.recovery_mode.currentData(),
                            guardian_max_reopens=dialog.guardian_max_reopens.currentData(),
                            deepseek_context_history_turns=dialog.deepseek_context_history_turns.currentData(),
@@ -4047,6 +4108,10 @@ class SessionDesktop(QMainWindow):
             "cloud_asr_endpoint": "云 ASR 地址", "cloud_asr_project_vocabulary": "项目热词",
             "answer_detail_level": "详略", "answer_tone": "表达方式", "answer_structure": "答题结构",
             "answer_material_strategy": "主要选材方法", "semantic_retrieval_model": "语义模型",
+            "qwen_use_gpu": "千问优先使用 GPU", "qwen_query_character_limit": "千问选材字数上限",
+            "qwen_keep_project_indexes": "长期保留资料索引",
+            "qwen_recommendation_seconds": "千问建议平均耗时", "qwen_wait_seconds": "等待千问上限",
+            "gte_query_character_limit": "GTE 选材字数上限", "gte_recommendation_seconds": "GTE 建议平均耗时",
             "answer_language_preference": "回答语言", "answer_project_code_languages": "项目优先代码语言",
             "answer_oral_duration": "回答时长", "answer_project_overrides": "项目答题偏好",
             "strict_unverified_personal_facts": "个人事实核对",
@@ -4054,6 +4119,7 @@ class SessionDesktop(QMainWindow):
             "screenshot_highest_reasoning": "截图题使用最高推理强度",
             "deepseek_context_history_turns": "普通题参考已完成题答",
             "deepseek_spoken_summary_enabled": "发言上下文",
+            "auto_start_training": "启动时自动开场",
             "guardian_max_reopens": "界面自动重开次数",
             "screen_capture_display_id": "截图显示器",
             "screen_capture_window_id": "截图窗口",
@@ -4067,14 +4133,18 @@ class SessionDesktop(QMainWindow):
         names.update(dict.fromkeys(PHONE_READER_FIELDS, "手机 A 阅读"))
         names.update(dict.fromkeys(("transcript_lines", "transcript_hold_when_scrolled",
                                    "show_candidate_transcript"), "原文显示"))
-        changes = [[], [], []]
+        changes = [[], [], [], []]
         for field, label in names.items():
             if getattr(proposed, field) != getattr(self.settings, field):
-                group = (0 if field in LIVE_DISPLAY_SETTINGS else 1 if field in LIVE_ANSWER_SETTINGS else 2)
-                changes[group].append(label)
+                if field in {"auto_start_training", "guardian_max_reopens"}:
+                    changes[3].append(label)
+                else:
+                    group = (0 if field in LIVE_DISPLAY_SETTINGS else 1 if field in LIVE_ANSWER_SETTINGS else 2)
+                    changes[group].append(label)
+        captions = ("阅读与外观", "下一道新题生效", "下次开场生效", "下次打开软件生效")
         messages = [
             f"{caption}：{'、'.join(dict.fromkeys(fields))}"
-            for fields, caption in zip(changes, ("阅读与外观", "下一道新题生效", "下次开场生效"), strict=True)
+            for fields, caption in zip(changes, captions, strict=True)
             if fields
         ]
         dialog.message.setText("；".join(messages) or "没有待保存的变更。")
@@ -4337,7 +4407,14 @@ class SessionDesktop(QMainWindow):
                        web_research_enabled=dialog.web_research_enabled.isChecked(),
                        screenshot_highest_reasoning=dialog.screenshot_highest_reasoning.isChecked(),
                        answer_material_strategy=dialog.answer_material_strategy.currentData(),
-                       semantic_retrieval_model=dialog.semantic_retrieval_model.currentData())
+                       semantic_retrieval_model=dialog.semantic_retrieval_model.currentData(),
+                       gte_query_character_limit=dialog.gte_query_character_limit.currentData(),
+                       gte_recommendation_seconds=dialog.gte_recommendation_seconds.value(),
+                       qwen_use_gpu=dialog.qwen_use_gpu.isChecked(),
+                       qwen_query_character_limit=dialog.qwen_query_character_limit.currentData(),
+                       qwen_recommendation_seconds=dialog.qwen_recommendation_seconds.value(),
+                       qwen_wait_seconds=dialog.qwen_wait_seconds.value(),
+                       qwen_keep_project_indexes=dialog.qwen_keep_project_indexes.isChecked())
 
     def _preview_cloud_data(self, parent) -> None:
         from ..application.cloud_data_flow import cloud_data_flow
@@ -4385,6 +4462,8 @@ class SessionDesktop(QMainWindow):
             if saved and saved not in dict(options) and saved not in unavailable:
                 unavailable = (*unavailable, saved)
             self.project_options, self.unavailable_projects = options, unavailable
+            if self.gte_preparation is not None:
+                self.gte_preparation.invalidate(project_id)
             if project_id == saved:
                 self.preflight_checks.invalidate("project", "asr_candidate", "asr_interviewer")
             else:
@@ -4396,6 +4475,8 @@ class SessionDesktop(QMainWindow):
                 return
             self._fill_project_combo(parent.project, project_id)
             parent.reviewed_pack = (project_id, hotwords_for_project(project_id)), dialog.preview[1]
+            if project_id == saved:
+                self.qwen_assets_changed.emit()
             code = self.error_label.property("errorCode")
             if code in {"START-PORTABLE-PROJECT-REQUIRED", "START-PROJECT-UNAVAILABLE"}:
                 if not self.settings.active_project_id:
@@ -4584,6 +4665,8 @@ class SessionDesktop(QMainWindow):
             statuses.append(self._capture_preview_status())
             if self._project_read is not None:
                 statuses.append("closed" if self._project_read.done() else "pending")
+            if self._gte_operation is not None:
+                statuses.append("closed" if self._gte_operation.done() else "pending")
             if self._qwen_install is not None:
                 statuses.append("closed" if self._qwen_install.done() else "pending")
             if self._source_read is not None:

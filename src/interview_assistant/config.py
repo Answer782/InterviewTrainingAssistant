@@ -58,6 +58,11 @@ _SETTINGS_REPAIR_CHUNK_BYTES = 64 * 1024
 RECOVERY_MODES = ("standard", "prompt_only", "try_more")
 PHONE_START_MODES = ("auto", "manual", "disabled")
 CANDIDATE_CONTEXT_MODES = ("participate", "transcript_only", "off")
+SEMANTIC_QUERY_CHARACTER_LIMITS = tuple(range(500, 6001, 500))
+QWEN_QUERY_CHARACTER_LIMITS = SEMANTIC_QUERY_CHARACTER_LIMITS
+DEFAULT_GTE_RECOMMENDATION_SECONDS = 1.2
+DEFAULT_QWEN_RECOMMENDATION_SECONDS = 1.2
+DEFAULT_QWEN_WAIT_SECONDS = 1.5
 MAX_CLOUD_USAGE_LIMIT = 2**31 - 1
 
 
@@ -478,6 +483,13 @@ class AppSettings:
     answer_detail_level: str = "standard"
     answer_material_strategy: str = "broad"
     semantic_retrieval_model: str = "gte"
+    gte_query_character_limit: int = 0
+    gte_recommendation_seconds: float = DEFAULT_GTE_RECOMMENDATION_SECONDS
+    qwen_use_gpu: bool = True
+    qwen_query_character_limit: int = 500
+    qwen_recommendation_seconds: float = DEFAULT_QWEN_RECOMMENDATION_SECONDS
+    qwen_wait_seconds: float = DEFAULT_QWEN_WAIT_SECONDS
+    qwen_keep_project_indexes: bool = False
     answer_tone: str = "natural"
     answer_structure: str = "outline_then_explain"
     strict_unverified_personal_facts: bool = False
@@ -576,7 +588,7 @@ class AppSettings:
     # After the startup health gates pass, open the configured training session
     # automatically. An explicit “结束本场” still ends only that session; a
     # later full restart creates a fresh configured session.
-    auto_start_training: bool = True
+    auto_start_training: bool = False
     recovery_mode: str = "standard"
     guardian_max_reopens: int = 1
     heartbeat_interval_seconds: float = 1.0
@@ -1883,6 +1895,8 @@ class SettingsStore:
             "answer_oral_duration": ANSWER_ORAL_DURATIONS,
             "answer_material_strategy": ("local", "broad", "full_pack"),
             "semantic_retrieval_model": ("gte", "qwen4b"),
+            "gte_query_character_limit": (0, *SEMANTIC_QUERY_CHARACTER_LIMITS),
+            "qwen_query_character_limit": QWEN_QUERY_CHARACTER_LIMITS,
             "transcript_lines": (2, 4),
             "capacity_profile": ("large", "standard", "balanced", "compact"),
             "diagnostic_report_retention": ("latest_10", "days_30"),
@@ -1917,6 +1931,9 @@ class SettingsStore:
             "heartbeat_miss_limit": (1, 100),
             "qwen_failure_confirm_seconds": (0.05, 300.0),
             "qwen_recovery_grace_seconds": (0.05, 300.0),
+            "gte_recommendation_seconds": (0.1, 60.0),
+            "qwen_recommendation_seconds": (0.1, 60.0),
+            "qwen_wait_seconds": (0.1, 60.0),
             "asr_switch_deadline_seconds": (0.05, 300.0),
         }
         for name, default in ((name, getattr(defaults, name)) for name in AppSettings.__dataclass_fields__):
@@ -2109,6 +2126,13 @@ class SettingsStore:
                 "answer_detail_level": settings.answer_detail_level,
                 "answer_material_strategy": settings.answer_material_strategy,
                 "semantic_retrieval_model": settings.semantic_retrieval_model,
+                "gte_query_character_limit": settings.gte_query_character_limit,
+                "gte_recommendation_seconds": settings.gte_recommendation_seconds,
+                "qwen_use_gpu": settings.qwen_use_gpu,
+                "qwen_query_character_limit": settings.qwen_query_character_limit,
+                "qwen_recommendation_seconds": settings.qwen_recommendation_seconds,
+                "qwen_wait_seconds": settings.qwen_wait_seconds,
+                "qwen_keep_project_indexes": settings.qwen_keep_project_indexes,
                 "answer_tone": settings.answer_tone,
                 "answer_structure": settings.answer_structure,
                 "strict_unverified_personal_facts": settings.strict_unverified_personal_facts,

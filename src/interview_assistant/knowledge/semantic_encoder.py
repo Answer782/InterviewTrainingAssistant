@@ -192,11 +192,19 @@ class LocalSemanticEncoder:
         self._session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"], **options)
         self._input_names = frozenset(item.name for item in self._session.get_inputs())
 
-    def encode(self, texts: Sequence[str], *, check_cancelled=None) -> np.ndarray:
+    def encode(self, texts: Sequence[str], *, check_cancelled=None, keep_tail: bool = False) -> np.ndarray:
         if not texts or len(texts) > 32 or any(len(t.encode('utf-8')) > 65536 for t in texts):
             raise ValueError('Local encoding batch exceeds bounds')
         with self._lock:
-            encoded = self._tokenizer.encode_batch(list(texts))
+            if keep_tail:
+                truncation = self._tokenizer.truncation
+                self._tokenizer.enable_truncation(**dict(truncation, direction="left"))
+                try:
+                    encoded = self._tokenizer.encode_batch(list(texts))
+                finally:
+                    self._tokenizer.enable_truncation(**truncation)
+            else:
+                encoded = self._tokenizer.encode_batch(list(texts))
             all_inputs = {
                 'input_ids': np.asarray([item.ids for item in encoded], dtype=np.int64),
                 'attention_mask': np.asarray([item.attention_mask for item in encoded], dtype=np.int64),

@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 
 from ..session.speaker_transcripts import TranscriptSpeaker
 from .dialog_geometry import ActionRows, ReadableColumn, show_with_short_feedback
+from .settings_controls import settings_note
 
 @dataclass(frozen=True)
 class _Check:
@@ -149,10 +150,8 @@ class PreflightOverview(QGroupBox):
             "用「管理本地资料包」导入成品，选中项目后点「保存」。",
             "到「云服务与密钥」保存配置，试音后点「开始本场」。手机可稍后连接。",
         )
-        steps = QLabel("\n".join(f"{index}. {text}" for index, text in enumerate(instructions, 1)), self)
+        steps = settings_note("\n".join(f"{index}. {text}" for index, text in enumerate(instructions, 1)), self)
         steps.setObjectName("preflightWalkthrough")
-        steps.setTextFormat(Qt.TextFormat.PlainText)
-        steps.setWordWrap(True)
         steps.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
         steps.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
         show_steps = not dict(projects()).get(settings().active_project_id)

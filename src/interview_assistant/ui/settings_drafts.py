@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics
-from PySide6.QtWidgets import QCheckBox, QComboBox, QLabel, QLineEdit, QMessageBox, QSpinBox, QStyleOptionViewItem
+from PySide6.QtWidgets import (
+    QCheckBox, QComboBox, QDoubleSpinBox, QLabel, QLineEdit, QMessageBox, QSpinBox, QStyleOptionViewItem,
+)
 
 from .theme import DESKTOP_COLORS, DESKTOP_PALETTES, refresh_widget_property
 
@@ -46,7 +48,7 @@ class SettingsDrafts:
                 self.watch(row, widget.currentData, widget.currentIndexChanged, field=field, widgets=(widget,))
             elif isinstance(widget, QCheckBox):
                 self.watch(row, widget.isChecked, widget.toggled, field=field, widgets=(widget,))
-            elif isinstance(widget, QSpinBox):
+            elif isinstance(widget, (QSpinBox, QDoubleSpinBox)):
                 self.watch(row, widget.value, widget.valueChanged, field=field, widgets=(widget,))
             elif isinstance(widget, QLineEdit):
                 self.watch(row, lambda widget=widget: widget.text().strip(), widget.textChanged,

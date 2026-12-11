@@ -32,7 +32,7 @@ from .passage_index import (
 from .passage_nomination import _REQUEST, PRESERVED_NOMINATION_PREFIX, nominate, nomination_views
 from .question_intents import (
     _NEGATION, _PAST_QUESTION_REPORT, _QUOTED_WORDS,
-    is_personal_intro_title, requests_personal_intro_material,
+    is_personal_intro_title, late_unpunctuated_retrieval_view, requests_personal_intro_material,
 )
 
 PASSAGE_MODE = "PASSAGE"
@@ -74,6 +74,7 @@ _CONTEXTUAL_TAIL = re.compile(
 )
 _SENTENCE_END = re.compile(r"[。!！\n]|\.(?=\s)")
 _PRECEDING_SENTENCE_END = re.compile(r"[。！!？?；;\n]|\.(?=\s|$)")
+_OPENING_PREMISE = re.compile(r"^\s*(?:假设|假如|已知|给定|assume\b|suppose\b|given\b)", re.I)
 _EXPLICIT_CANDIDATE_OWNER = re.compile(r"候选人(?:本人|自己|自身|个人|的)")
 _LOG = logging.getLogger(__name__)
 
@@ -116,6 +117,16 @@ def _contextual_late_request(focus: str, late: str) -> str:
     if 4 <= len(head[start:].strip()) <= 140:
         return focus[start:].strip()
     return late
+
+
+def _keep_trailing_tokens(views: tuple[str, ...]) -> bool:
+    long_views = tuple(view for view in views if len(view) >= _LATE_QUESTION_MIN_CHARS)
+    return bool(long_views) and not any(
+        _PRECEDING_SENTENCE_END.search(view[:_LATE_QUESTION_MIN_CHARS])
+        or _QUESTION_PIVOT.search(view)
+        or _OPENING_PREMISE.match(view)
+        for view in long_views
+    )
 
 
 @dataclass
@@ -187,14 +198,46 @@ class PassageRetriever(ContextPackRetriever):
             PassageLexicalField((passage_title(item) for item in self._chunks), length_weight=0.25),
         )
 
-    async def with_lexical_sources(self, question, parts, evidence, limit):
-        """Check narrow lexical candidates after semantic selection admits the question."""
+    async def with_supplemental_sources(self, question, parts, evidence, limit):
+        """Supplement an admitted question before ordinary and wide selection diverge."""
         if evidence.retrieval_mode != PASSAGE_MODE or not evidence.hits or self._is_hard_negative(question):
             return evidence
         views = tuple(dict.fromkeys(part for part in (parts or (question,)) if 6 <= len(part) <= 500))[:4]
-        if not views:
-            return evidence
-        return await _run_retrieval(self._with_lexical_sources, views, evidence, limit)
+        if views:
+            evidence = await _run_retrieval(self._with_lexical_sources, views, evidence, limit)
+        tail = late_unpunctuated_retrieval_view(_spoken_query_focus(question))
+        return await self._with_late_question_sources(tail, evidence, limit) if tail else evidence
+
+    async def _with_late_question_sources(self, tail, evidence, limit):
+        short = (await self.retrieve_many(tail[-60:], limit=4)).hits[:3]
+        long = (await self.retrieve_many(tail[-108:], limit=4)).hits[:3]
+        short_order = tuple(self._fact_keys[hit.evidence_id] for hit in short)
+        long_order = tuple(self._fact_keys[hit.evidence_id] for hit in long)
+        short_ranks = {fact: short_order.index(fact) for fact in short_order}
+        long_ranks = {fact: long_order.index(fact) for fact in long_order}
+        common = tuple(hit for hit in short if self._fact_keys[hit.evidence_id] in long_ranks)
+        known = {self._fact_keys[hit.evidence_id] for hit in evidence.hits}
+        additions = []
+        for hit in (*common, *long, *short):
+            key = self._fact_keys[hit.evidence_id]
+            if key not in known:
+                additions.append(hit)
+                known.add(key)
+                if len(additions) == 2:
+                    break
+        hits = evidence.hits
+        if additions:
+            hits = (*hits[:16], *additions, *hits[16:])[:limit]
+        admitted = {self._fact_keys[hit.evidence_id]: hit for hit in hits}
+        preferred = min(short_ranks.keys() & long_ranks.keys() & admitted.keys(),
+                        key=lambda fact: (short_ranks[fact] + long_ranks[fact], long_ranks[fact]),
+                        default=None)
+        if preferred is not None:
+            lead = admitted[preferred]
+            # Reuse the admitted excerpt, since the two views may match
+            # different excerpts that express the same fact.
+            hits = (lead, *(hit for hit in hits if hit is not lead))
+        return replace(evidence, hits=hits) if hits != evidence.hits else evidence
 
     def _with_lexical_sources(self, views, evidence, limit):
         body_index, title_index = self._lexical_fields
@@ -392,7 +435,9 @@ class PassageRetriever(ContextPackRetriever):
 
     def _score_forms(self, views):
         _check_retrieval_cancelled()
-        body, title, heading = self.passage_index.score_components(self.encoder.encode(views))
+        embeddings = (self.encoder.encode(views, keep_tail=True) if _keep_trailing_tokens(views)
+                      else self.encoder.encode(views))
+        body, title, heading = self.passage_index.score_components(embeddings)
         _check_retrieval_cancelled()
         semantic = 0.65 * body + 0.35 * heading
         lexical = np.vstack([self._specific_terms(view) for view in views])

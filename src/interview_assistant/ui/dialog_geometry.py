@@ -3,14 +3,14 @@
 from math import ceil
 
 from PySide6.QtCore import QDir, QPropertyAnimation, QRect, QSize, QStandardPaths, Qt, QUrl
-from PySide6.QtGui import QTextOption
+from PySide6.QtGui import QFontDatabase, QTextOption
 from PySide6.QtWidgets import (
-    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
     QGraphicsOpacityEffect,
+    QHeaderView,
     QInputDialog,
     QLabel,
     QLayout,
@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyledItemDelegate,
     QTextEdit,
+    QTreeView,
     QVBoxLayout,
     QWidget,
 )
@@ -236,6 +237,7 @@ class WorkAreaFileDialog(QFileDialog):
             paths.setdefault(drive.filePath(), (None, None))
         self.setSidebarUrls([QUrl.fromLocalFile(path) for path in paths])
         sidebar = self.findChild(QListView, "sidebar")
+        sidebar.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         sidebar.setItemDelegate(_FileSidebarDelegate(self, paths, sidebar))
         model = sidebar.model()
         for row, (label, icon) in enumerate(paths.values()):
@@ -244,7 +246,8 @@ class WorkAreaFileDialog(QFileDialog):
                 model.setData(index, label, Qt.ItemDataRole.DisplayRole)
             if icon is not None and not icon.isNull():
                 model.setData(index, icon, Qt.ItemDataRole.DecorationRole)
-        font = QApplication.font()
+        font = QFontDatabase.systemFont(QFontDatabase.SystemFont.GeneralFont)
+        self.setFont(font)
         self.setStyleSheet(f"""
         QFileDialog, QFileDialog QWidget {{
             color: #1e2935; background-color: #ffffff;
@@ -261,10 +264,15 @@ class WorkAreaFileDialog(QFileDialog):
         }}
         QFileDialog QWidget:disabled {{ color: #677483; }}
         """)
+        header = self.findChild(QTreeView, "treeView").header()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setResizeContentsPrecision(80)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
         owner = self.parentWidget() or self
-        fit_window_to_work_area(self, owner.screen().availableGeometry(), (720, 520))
+        fit_window_to_work_area(self, owner.screen().availableGeometry(), (820, 520))
         splitter = self.findChild(QSplitter, "splitter")
         if splitter is not None:
             sidebar_width = min(self.width() // 3, max(150, self.fontMetrics().horizontalAdvance("桌面") + 56))
