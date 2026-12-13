@@ -21,6 +21,7 @@ from ..paths import PRIORITY_SOURCE_DIRECTORY, RuntimePaths, priority_source_rel
 from .project_registry import (
     ProjectPackRegistry,
     formal_project_ids,
+    manifest_employer_names,
     manifest_long_candidate_ids,
     manifest_topics,
 )
@@ -101,6 +102,7 @@ class ContextPack:
     # compatibility for callers that construct an in-memory pack directly.
     priority_sources: tuple[PrioritySource, ...] | None = None
     priority_index_offset: int = -1
+    employer_names: frozenset[str] = frozenset()
 
 
 class ContextPackError(ValueError):
@@ -332,7 +334,7 @@ def load_context_pack(
         path, _CONTEXT_PACK_MAX_BYTES, description="本场资料包"
     )
     if not text.strip():
-        raise ContextPackError("本场资料包为空，请由 Codex 重新整理。")
+        raise ContextPackError("本场资料包为空，请补充内容后重新导入。")
     if enforce_section_length:
         # Check authored Markdown before appending separate priority sources.
         from .context_retriever import _markdown_sections
@@ -498,6 +500,7 @@ def load_context_pack(
         priority_source_ids=tuple(source.source_id for source in priority_sources),
         priority_sources=priority_sources,
         priority_index_offset=priority_index_offset,
+        employer_names=manifest_employer_names(manifest) if isinstance(manifest, dict) else frozenset(),
         topic_anchors=topic_anchors,
         retrieval_hard_negatives=retrieval_hard_negatives,
         asr_aliases=asr_aliases,

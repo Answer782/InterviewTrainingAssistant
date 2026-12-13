@@ -69,6 +69,9 @@ class AudioFrame:
     # None means at least one part has no verified hardware capture time.
     capture_qpc_bounds_ns: tuple[int, int] | None = None
     native_capture_gap: NativeCaptureGap | None = None
+    # False only when the entire block was synthesized during driver idle.
+    # A hardware packet flagged SILENT is still evidence of capture.
+    has_device_pcm: bool = True
 
 
 @dataclass(frozen=True, slots=True)

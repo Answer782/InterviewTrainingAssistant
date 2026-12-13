@@ -32,6 +32,7 @@ class SessionOutbox:
         self._accept_diagnostics = True
         self._sending = False
         self._sending_ports = False
+        self._sending_archive = False
         self._discarded_on_stop = False
         self._failure = None
         self._closed = False
@@ -91,6 +92,12 @@ class SessionOutbox:
     @staticmethod
     def _port_registration(value):
         return isinstance(value, dict) and value.get("kind") == "phone_ports"
+
+    @staticmethod
+    def _archive_record(value):
+        # Only worker-numbered confirmed speech belongs to an opted-in export.
+        return (isinstance(value, dict) and value.get("kind") == "transcript"
+                and type(value.get("archive_sequence")) is int and value["archive_sequence"] > 0)
 
     def _discard_pending_diagnostic(self):
         for index, item in enumerate(self._queue):
@@ -200,10 +207,10 @@ class SessionOutbox:
                     self._previews_on_wire[preview_key[0]] = preview_key
                 self._sending = True
                 self._sending_ports = self._port_registration(value)
+                self._sending_archive = self._archive_record(value)
             try:
-                if not self._sending_ports and self._stop_requested():
-                    # The worker can still be closing its services. During
-                    # that interval only its listener registration may leave.
+                if not self._sending_ports and self._stop_requested() and not self._archive_record(value):
+                    # Draining an opt-in archive never restarts business IPC.
                     with self._condition:
                         self._discarded_on_stop = True
                     continue
@@ -217,6 +224,7 @@ class SessionOutbox:
                 with self._condition:
                     self._sending = False
                     self._sending_ports = False
+                    self._sending_archive = False
                     self._condition.notify_all()
 
     def close(self, *, drain=True):
@@ -235,15 +243,17 @@ class SessionOutbox:
             ports_pending = False
             discarded = False
             if not drain and not self._closed and not self._stopping:
-                ports = deque(item for item in self._queue if self._port_registration(item))
-                discarded = len(ports) != len(self._queue) or self._progress is not None
-                self._queue = ports
+                retained = deque(item for item in self._queue
+                                 if self._port_registration(item) or self._archive_record(item))
+                discarded = len(retained) != len(self._queue) or self._progress is not None
+                self._queue = retained
                 self._progress = None
-                ports_pending = bool(ports or self._sending_ports)
-            if (drain or ports_pending) and not self._closed and not self._stopping:
+                ports_pending = self._sending_ports or any(map(self._port_registration, retained))
+            archive_pending = self._sending_archive or any(map(self._archive_record, self._queue))
+            if (drain or ports_pending or archive_pending) and not self._closed and not self._stopping:
                 self._condition.wait_for(
                     lambda: self._failure is not None or not (self._queue or self._progress or self._sending),
-                    timeout=0.1,
+                    timeout=0.4 if archive_pending else 0.1,
                 )
             ports_unconfirmed = (self._sending_ports or any(self._port_registration(item) for item in self._queue)
                                  or (ports_pending and self._failure is not None))

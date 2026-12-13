@@ -98,9 +98,37 @@ def imported_index_path(prepared) -> Path | None:
     return version / IMPORTED_PASSAGE_INDEX
 
 
+def verify_cached_passages(prepared, models: Path, check_cancelled) -> bool:
+    """Check an existing index without opening a second native inference session."""
+    from .context_retriever import ContextPackRetriever
+    from .semantic_index import sha256_file
+
+    file = index_path(models, prepared.pack_epoch)
+    if not file.is_file():
+        file = imported_index_path(prepared)
+    if file is None or not file.is_file():
+        return False
+    assets = gte_asset_directory(models)
+    if assets is None:
+        return False
+    try:
+        ids = tuple(item.evidence_id for item in ContextPackRetriever(prepared.context)._chunks)
+        with file.open("rb") as stream:
+            index = PassageIndex.load(stream, epoch=prepared.pack_epoch, evidence_ids=ids)
+        if index.alias_layout != _CARD_HEADING_ALIAS_LAYOUT:
+            return False
+    except (OSError, ValueError, BadZipFile):
+        return False
+    for filename, digest in (("model_int8.onnx", GTE_MODEL_SHA256), ("tokenizer.json", GTE_TOKENIZER_SHA256)):
+        check_cancelled()
+        if sha256_file(assets / filename) != digest:
+            raise ValueError("GTE asset mismatch")
+    return True
+
+
 def compile_imported_passages(prepared, models: Path, destination: Path, *, check_cancelled,
-                              report_vectors=None) -> None:
-    """Prepare a derived index inside the caller's disposable import copy."""
+                              report_vectors=None) -> LocalSemanticEncoder | None:
+    """Build a derived index and let the caller retain its encoder through verification."""
     from .context_retriever import ContextPackRetriever
 
     assets = gte_asset_directory(models)
@@ -125,11 +153,13 @@ def compile_imported_passages(prepared, models: Path, destination: Path, *, chec
     aliases = aliases_for_passages(retriever, prepared.answer_library)
     if 2 * len(items) + len(aliases) > _IMPORT_VECTOR_LIMIT:
         return
-    index = PassageIndex.build(gte_encoder(assets), items, aliases, check_cancelled=check_cancelled,
+    encoder = gte_encoder(assets)
+    index = PassageIndex.build(encoder, items, aliases, check_cancelled=check_cancelled,
                                report_vectors=report_vectors)
     check_cancelled()
     with destination.open("xb") as stream:
         index.save(stream, epoch=prepared.pack_epoch, evidence_ids=ids)
+    return encoder
 
 
 @dataclass(frozen=True)

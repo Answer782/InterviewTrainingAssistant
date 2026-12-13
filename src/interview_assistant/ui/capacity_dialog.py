@@ -7,7 +7,7 @@ from threading import Event
 from time import perf_counter
 
 from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal, Slot
-from PySide6.QtWidgets import QDialogButtonBox, QLabel, QPushButton, QVBoxLayout
+from PySide6.QtWidgets import QCheckBox, QDialogButtonBox, QLabel, QPushButton, QVBoxLayout
 
 from ..application.local_capacity import (
     CAPACITY_LABELS,
@@ -54,6 +54,9 @@ class CapacityDialog(WorkAreaDialog):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         body.addWidget(self.status)
+        self.detailed = QCheckBox("逐档详细检测", self)
+        self.detailed.setToolTip("默认在两轮实测确认推荐档后结束。逐档检测会用同一来源测试所有档位，耗时较长。")
+        body.addWidget(self.detailed)
         self.result = FittedTextView(self)
         self.result.setPlainText(
             "先测一张当前来源的截图大小，再用本机模拟多图和长转写。"
@@ -100,6 +103,8 @@ class CapacityDialog(WorkAreaDialog):
             return
         self._report = None
         self.run_button.setEnabled(False)
+        self.detailed.setEnabled(False)
+        options = {"detailed": True} if self.detailed.isChecked() else {}
         self.apply_button.setEnabled(False)
         self.details_button.setChecked(False)
         self.details_button.hide()
@@ -109,7 +114,7 @@ class CapacityDialog(WorkAreaDialog):
         self._last_tick, self._worst_gap = perf_counter(), 0.0
         self._pulse.start()
         QThreadPool.globalInstance().start(_LocalOperation(
-            lambda: benchmark_capacity(self._capture, stop_requested=self._stopped),
+            lambda: benchmark_capacity(self._capture, stop_requested=self._stopped, **options),
             self._finished, completion=self._completion,
         ))
 
@@ -130,6 +135,7 @@ class CapacityDialog(WorkAreaDialog):
         self._pulse.stop()
         if self._stopped() or not self._current():
             return
+        self.detailed.setEnabled(True)
         if message or report is None:
             self.run_button.setEnabled(True)
             self.result.setPlainText("无法完成本机容量检测。请稍后重试。")
@@ -155,6 +161,8 @@ class CapacityDialog(WorkAreaDialog):
         details.append("截图大小随屏幕、窗口和画面内容变化。1 MiB = 1,048,576 字节，1,000 毫秒 = 1 秒。")
         details.append("推荐档须重复通过。实测批次不超过上限的 75%，按实测最大单张估算也能放满一批。"
                        "单次截图不超过 1.5 秒，采样空闲内存至少 768 MiB，界面最长停顿不超过 500 毫秒。")
+        if report.recommended == "standard" and report.trials and all(t.profile_id == "large" for t in report.trials):
+            details.append("大图档的两轮实测张数与标准档相同，且均符合标准档余量，已提前完成检测。")
         if report.highest_passed:
             details.append(f"最高重复通过档位  {_limit_text(report.highest_passed)}")
         for trial in report.trials:

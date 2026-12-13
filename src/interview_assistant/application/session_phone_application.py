@@ -256,7 +256,11 @@ class ApplicationPhone(_PhoneListenerOwner):
         finally:
             if task.done() and self._call_tasks.get(key) is task:
                 self._call_tasks.pop(key)
-        if result is None or result.get("session_id") != self._requested_scene:
+        # No IPC reply does not revoke a live scene. Only the desktop can
+        # withdraw it, including while this exact read was awaiting the worker.
+        if result is None and session == self._requested_scene:
+            return {"session_id": session, "error": "scene_busy"}
+        if session != self._requested_scene or result is None or result.get("session_id") != session:
             return {"session_id": "", "phase": "等待开始本场", "transcripts": ()}
         return result
 
@@ -271,4 +275,7 @@ class ApplicationPhone(_PhoneListenerOwner):
 
     async def _phone_command(self, payload):
         result = await self._call_scene(payload["session_id"], "command", payload, _COMMAND_SECONDS)
-        return result if result is not None else {"accepted": False, "error": "stale_session"}
+        if result is not None:
+            return result
+        error = "scene_busy" if self._requested_scene == payload["session_id"] else "stale_session"
+        return {"accepted": False, "error": error}

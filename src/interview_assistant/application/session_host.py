@@ -29,6 +29,7 @@ from ..asr.cloud_key_store import CloudAsrKeyStore, CloudCredentialError
 from ..asr.cloud_protocol import SAFE_ASR_CODES, CloudAsrError
 from ..config import AppSettings, PhoneReaderPreferences
 from ..domain import AnswerSection, ImageAttachment
+from ..knowledge.passage_retriever import prepared_passage_retriever
 from ..knowledge.project_registry import ForeignSemanticIndex, ProjectPackRegistry
 from ..paths import RuntimePaths
 from ..screen_capture.backends import GdiPrimaryScreenBackend
@@ -70,6 +71,7 @@ from .session_audio import (
     InterviewerTransitionTimeout,
     OriginalEndpointUnavailable,
     SessionAudio,
+    prepare_capture_devices,
 )
 from .session_cloud_usage import SessionCloudUsage
 from .session_outbox import SessionOutbox
@@ -101,8 +103,12 @@ _PHONE_PROBE_ADDRESS_LIMIT = 4
 _PHONE_PROBE_ADDRESS_SECONDS = 2.25
 _PHONE_PROBE_TOTAL_SECONDS = 6.0
 _PHONE_ROTATION_PREPARE_SECONDS = 15.0
+_STANDBY_RECHECK_SECONDS = 2.5
 _AUDIO_STARTUP_DETAILS = {
     AudioStartupStage.DEVICES_SELECTED: "已选定音频设备，正在准备云识别",
+    AudioStartupStage.CAPTURE_BUFFERING: "采音设备已打开，云识别连接中",
+    AudioStartupStage.FIRST_PCM: "已收到首帧，等待云识别连接",
+    AudioStartupStage.WAITING_PCM: "开场已超过 1 秒，设备已打开，仍在等待首帧和云识别连接",
     AudioStartupStage.VERIFYING_NETWORK: "正在核验云识别连接稳定性",
     AudioStartupStage.RECOGNITION_STARTED: "云识别任务已启动，正在打开采音设备",
     AudioStartupStage.CAPTURE_OPENED: "采音设备已打开",
@@ -209,6 +215,7 @@ def _make_session_answer_provider(settings, paths, **transport_options) -> DeepS
         )
     return DeepSeekAnswerProvider(
         settings.deepseek_model,
+        web_research_enabled=settings.web_research_enabled and settings.deepseek_external_enabled,
         client=compatible_client(text_profile, "answer") if text_profile else official_client(),
         answer_thinking_mode=settings.deepseek_answer_thinking_mode,
         **settings.screenshot_wire_options,
@@ -227,7 +234,7 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                         lost_audio_endpoint=None, answer_failure_slot=None, cleanup_progress_slot=None,
                         candidate_muted=False,
                         candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
-                        qwen_endpoint=None, qwen_app_managed=False) -> None:
+                        qwen_endpoint=None, qwen_app_managed=False, transcript_count=None, standby=None) -> None:
     """Spawn target; the desktop owns the bounded STOP deadline."""
     try:
         asyncio.run(_run_session(stop_event, connection, paths, settings, previous_scope=previous_scope,
@@ -240,7 +247,8 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                                  candidate_muted=candidate_muted,
                                  candidate_mute_intent=candidate_mute_intent,
                                  answer_preference_slot=answer_preference_slot, application_phone=application_phone,
-                                 qwen_endpoint=qwen_endpoint, qwen_app_managed=qwen_app_managed))
+                                 qwen_endpoint=qwen_endpoint, qwen_app_managed=qwen_app_managed,
+                                 transcript_count=transcript_count, standby=standby))
     except WorkerCleanupError as error:
         # STOP discards business IPC. The native exit can report startup and
         # service-close outcomes independently to the original desktop owner.
@@ -548,13 +556,14 @@ class _Host(_PhoneListenerOwner):
             self._phone_block_count = None
 
     def __init__(self, connection, settings, *, outbox=None, stop_requested=lambda: False,
-                 user_ended=None, answer_failure_slot=None, worker_failure_slot=None):
+                 user_ended=None, answer_failure_slot=None, worker_failure_slot=None, transcript_count=None):
         self.stop_requested = stop_requested
         self.user_ended = user_ended
         self.connection, self.settings = connection, settings
         self.capacity = profile_for(getattr(settings, "capacity_profile", "standard"))
         self.phone_reader_preferences = PhoneReaderPreferences.from_settings(settings)
         self.outbox = outbox
+        self._transcript_count = transcript_count if settings.save_session_transcript else None
         self._answer_failure_slot = answer_failure_slot
         self._worker_failure_slot = worker_failure_slot
         self.engine = self.provider = self.audio = None
@@ -577,7 +586,12 @@ class _Host(_PhoneListenerOwner):
         # Record a listener that finished opening just before STOP so its
         # original port can still be checked by the desktop lifecycle.
         is_port_registration = isinstance(value, dict) and value.get("kind") == "phone_ports"
-        if self.stop_requested() and not is_port_registration:
+        if self._transcript_count is not None and isinstance(value, dict) and value.get("kind") == "transcript":
+            # Publish before queueing. Even a broken pipe leaves the parent an
+            # independent final count to compare after this worker is gone.
+            self._transcript_count.value += 1
+            value = {**value, "archive_sequence": self._transcript_count.value}
+        elif self.stop_requested() and not is_port_registration:
             return
         try:
             if self.outbox is None:
@@ -647,7 +661,10 @@ class _Host(_PhoneListenerOwner):
     def _capture_identity(self, speaker: TranscriptSpeaker) -> dict[str, str]:
         identify = getattr(self.audio, "capture_id_for", None)
         capture_id = identify(speaker) if identify is not None else None
-        return {"capture_id": capture_id} if capture_id is not None else {}
+        identity = {"capture_id": capture_id} if capture_id is not None else {}
+        if identity and speaker is TranscriptSpeaker.INTERVIEWER and hasattr(self.audio, "loopback_route"):
+            identity.update(self.audio.loopback_route())
+        return identity
 
     def read_asr_key(self):
         try:
@@ -763,6 +780,8 @@ class _Host(_PhoneListenerOwner):
             self.reading_revision += 1
         else:
             result.update(selected)
+            result.pop("previous_answer_text", None)
+            result.pop("answer_updating", None)
         return result
 
     def _reader_snapshot(self, *, include_block_count=True):
@@ -891,8 +910,9 @@ class _Host(_PhoneListenerOwner):
             {"speaker": speaker, "text": content[:1536], "truncated": len(content) > 1536}
             for speaker, content in rows[-12:])}
 
-    def _publish_screenshots(self, engine, *, screenshot_backend=""):
+    def _publish_screenshots(self, engine, *, screenshot_backend="", submitted_image_ids=()):
         self.send({"kind": "screenshot_pending", "session_id": engine.scope.session_id,
+                   **({"submitted_image_ids": submitted_image_ids} if submitted_image_ids else {}),
                    **({"screenshot_backend": screenshot_backend} if screenshot_backend else {}),
                    **self._screenshot_snapshot()})
 
@@ -909,6 +929,8 @@ class _Host(_PhoneListenerOwner):
         if type(result.get("accepted")) is bool:
             status = "executed" if result["accepted"] else "refused"
             self._observe_phone_screenshot(engine, session_id, action, status)
+            if result["accepted"] and action == "screenshot_capture":
+                result = {**result, "screenshot_count": len(self.images)}
         return result
 
     def _observe_phone_screenshot(self, engine, session_id, action, status):
@@ -1093,7 +1115,9 @@ class _Host(_PhoneListenerOwner):
             if not queued:
                 return {"accepted": False, "error": "image_not_ready"}
             self.images.clear()
-            self._publish_screenshots(engine)
+            # Phone B has no desktop command receipt. Bind successful submission
+            # to the ordered queue update, distinct from clearing or removing.
+            self._publish_screenshots(engine, submitted_image_ids=tuple(item.image_id for item in batch))
         elif command in READING_COMMANDS:
             return self._navigate_phone(payload)
         elif command == "phone_connection":
@@ -1120,6 +1144,111 @@ class _Host(_PhoneListenerOwner):
             return {"accepted": False, "error": "unknown_command"}
         return {"accepted": True}
 
+
+def _standby_material_current(paths, project, version, prepared, *, full):
+    """Reopen the catalog so a version switch also revokes this worker."""
+    registry = ProjectPackRegistry(paths)
+    registry.require_current(project)
+    if registry._local_version(project) != version:
+        return False
+    if full:
+        # Metadata misses in-place changes with a restored mtime. Admission
+        # always compares the contents against the frozen pack's digest.
+        return not registry.has_material_change(project, prepared)
+    if version:
+        from ..knowledge.material_versions import version_registry
+
+        registry = version_registry(paths, project, version)
+    return registry._project_material_metadata_fingerprint(project) == prepared.material_stat_fingerprint
+
+
+def _standby_requests(paths, settings, prepared, endpoint):
+    # Load even for full-pack answers, which may need to downgrade at
+    # admission. Never let a standby worker spawn a second Qwen server.
+    retriever = prepared_passage_retriever(prepared, paths.models)
+    if retriever is None:
+        raise ValueError("standby_passage_index_unavailable")
+    return SessionRequestFactory(prepared, settings, retriever=retriever, passage_model_root=paths.models,
+                                 qwen_endpoint=endpoint, qwen_app_managed=True)
+
+
+async def _wait_for_start(stop_event, standby, paths, settings, endpoint):
+    """Hold local assets only until the desktop authorizes this exact worker."""
+    project = settings.active_project_id
+    requests = None
+    admitted = False
+    failure = -5
+    try:
+        if stop_event.is_set():
+            return
+        standby.stage.value = 1
+        failure = -1
+        registry = ProjectPackRegistry(paths)
+        prepared = await asyncio.to_thread(registry.prepare_current, project)
+        if prepared.context.project_id != project or not prepared.material_fingerprint:
+            raise ValueError("standby_pack_identity")
+        current = partial(_standby_material_current, paths, project, registry._local_version(project), prepared)
+        if stop_event.is_set():
+            return
+        standby.stage.value = 2
+        failure = -2
+        requests = await asyncio.to_thread(_standby_requests, paths, settings, prepared, endpoint)
+        if stop_event.is_set():
+            return
+        # STOP must cancel native preparation without retiring the
+        # app-owned endpoint or letting a late cache load enter the scene.
+        warming = asyncio.create_task(requests.prepare_standby())
+        try:
+            while not warming.done() and not stop_event.is_set():
+                await asyncio.wait((warming,), timeout=0.05)
+            if not stop_event.is_set():
+                await warming
+        finally:
+            if not warming.done():
+                warming.cancel()
+            await asyncio.gather(warming, return_exceptions=True)
+        if stop_event.is_set():
+            return
+        standby.stage.value = 3
+        failure = -3
+        devices = await prepare_capture_devices(settings, stop_requested=stop_event.is_set)
+        failure = -4
+        if stop_event.is_set() or not await asyncio.to_thread(current, full=True):
+            return
+        if stop_event.is_set():
+            return
+        standby.stage.value = 4
+        next_check = monotonic() + _STANDBY_RECHECK_SECONDS
+        while not stop_event.is_set():
+            failure = -2
+            if settings.semantic_retrieval_model == "qwen4b" and not endpoint.ready:
+                return
+            failure = -4
+            if standby.start.value:
+                if not await asyncio.to_thread(current, full=True) or stop_event.is_set():
+                    return
+                failure = -2
+                if settings.semantic_retrieval_model == "qwen4b" and not endpoint.ready:
+                    return
+                admitted = True
+                return requests, devices
+            if monotonic() >= next_check:
+                if not await asyncio.to_thread(current, full=False):
+                    return
+                next_check = monotonic() + _STANDBY_RECHECK_SECONDS
+            await asyncio.sleep(0.01)
+    except (Exception, asyncio.CancelledError):
+        # Before authorization the only public failure channel is a bounded
+        # stage code. No exception text, project data or IPC is published.
+        return
+    finally:
+        if not admitted:
+            if not stop_event.is_set():
+                standby.stage.value = failure
+            if requests is not None:
+                await requests.close_semantic_model()
+
+
 async def _run_session(stop_event, connection, paths, settings, *, pack_factory=None,
                        provider_factory=None, audio_factory=None, phone_factory=None,
                        tokens_factory=None, asr_key_getter=None, address_reader=None, capture_factory=None,
@@ -1129,14 +1258,24 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                        lost_audio_endpoint=None, answer_failure_slot=None, cleanup_progress_slot=None,
                        candidate_muted=False,
                        candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
-                       qwen_endpoint=None, qwen_app_managed=False):
+                       qwen_endpoint=None, qwen_app_managed=False, transcript_count=None, standby=None):
     """Inject local factories in tests; production keeps one provider client."""
+    warm_requests = prepared_devices = None
+    if standby is not None:
+        local = await _wait_for_start(stop_event, standby, paths, settings,
+                                      qwen_endpoint if qwen_app_managed else None)
+        if local is None:
+            return
+        warm_requests, prepared_devices = local
+        candidate_muted = bool(standby.muted.value)
+        application_phone = bool(standby.phone.value)
+
     def candidate_mute_requested():
         return candidate_mute_intent is not None and bool(candidate_mute_intent.value)
 
     host = _Host(connection, settings, stop_requested=stop_event.is_set,
                  user_ended=getattr(stop_event, "user_ended", None), answer_failure_slot=answer_failure_slot,
-                 worker_failure_slot=startup_failure_slot)
+                 worker_failure_slot=startup_failure_slot, transcript_count=transcript_count)
     host.pair_path = paths.mobile_role_pair_file
     host.phone_factory = phone_factory or SessionPhoneServer
     host.tokens_factory = tokens_factory or (lambda: load_or_create_role_tokens(
@@ -1159,6 +1298,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
             if host.ready:
                 status = {"kind": "cloud_usage", "session_id": host.engine.scope.session_id,
                           **host.usage.snapshot()}
+                if timings := getattr(host.audio, "startup_ms", None):
+                    status["audio_startup_ms"] = dict(timings)
                 activity = getattr(host.audio, "activity_observation", None)
                 if activity is not None:
                     status["audio_activity"] = activity()
@@ -1175,18 +1316,30 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
 
     def audio_startup_progress(progress: AudioStartupStage) -> None:
         if not stop_event.is_set():
-            preparing(_AUDIO_STARTUP_DETAILS[progress])
+            suffix = {AudioStartupStage.DEVICES_SELECTED: "_enumerate",
+                      AudioStartupStage.RECOGNITION_STARTED: "_asr",
+                      AudioStartupStage.CAPTURE_BUFFERING: "_capture",
+                      AudioStartupStage.FIRST_PCM: "_first_pcm",
+                      AudioStartupStage.CAPTURE_OPENED: ("_capture", "_asr", "_first_pcm")}.get(progress)
+            durations = {key: value for key, value in getattr(host.audio, "startup_ms", {}).items()
+                         if suffix and key.endswith(suffix)}
+            host.emit({"kind": "phase", "phase": "preparing", "stage": stage,
+                       "detail": _AUDIO_STARTUP_DETAILS[progress], "audio_step": progress.value,
+                       **({"audio_startup_ms": durations} if durations else {})})
 
-    semantic_requests = None
+    semantic_requests = warm_requests
 
     async def start():
         nonlocal stage, semantic_requests
         if stop_event.is_set():
             return
         stage = "START-PACK"
-        preparing("读取当前项目资料")
-        prepare = pack_factory or (lambda: ProjectPackRegistry(paths).prepare_current(settings.active_project_id))
-        prepared = await asyncio.to_thread(prepare)
+        if warm_requests is None:
+            preparing("读取当前项目资料")
+            prepare = pack_factory or (lambda: ProjectPackRegistry(paths).prepare_current(settings.active_project_id))
+            prepared = await asyncio.to_thread(prepare)
+        else:
+            prepared = warm_requests.prepared
         if stop_event.is_set():
             return
         stage = "START-ANSWER-CONTEXT"
@@ -1197,6 +1350,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
             host.provider = provider_factory() if provider_factory else _make_session_answer_provider(
                 settings, paths,
                 on_native_request_dispatch=host.usage.deepseek_dispatched,
+                usage_totals=host.usage.totals,
                 observe_answer_refusal=(partial(observe_answer_refusal_before_release, answer_failure_slot)
                                         if answer_failure_slot is not None else None),
                 permit_optional_research=host.usage.permit_optional_research,
@@ -1212,18 +1366,24 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                     strategy_downgraded = True
                 if stop_event.is_set():
                     return
-        # Indexing the local pack can be CPU intensive. Readiness and STOP
-        # still depend on this task, but the worker heartbeat must keep ticking.
-        qwen_options = (dict(qwen_endpoint=qwen_endpoint, qwen_app_managed=True) if qwen_app_managed else {})
-        requests = await asyncio.to_thread(
-            SessionRequestFactory, prepared, effective_settings, provider=host.provider, passage_model_root=paths.models,
-            **qwen_options,
-        )
-        if stop_event.is_set():
-            return
-        if settings.semantic_retrieval_model == "qwen4b":
-            semantic_requests = requests
-            requests.start_semantic_model()
+        if warm_requests is not None:
+            requests = warm_requests
+            if host.provider is not None:
+                requests.bind_provider(host.provider)
+            if strategy_downgraded:
+                requests.downgrade_full_pack()
+        else:
+            # Cold starts and recovery overlap the optional index with ASR.
+            qwen_options = (dict(qwen_endpoint=qwen_endpoint, qwen_app_managed=True) if qwen_app_managed else {})
+            requests = await asyncio.to_thread(
+                SessionRequestFactory, prepared, effective_settings, provider=host.provider, passage_model_root=paths.models,
+                defer_passage_index=True, **qwen_options,
+            )
+            if stop_event.is_set():
+                return
+            if settings.semantic_retrieval_model == "qwen4b":
+                semantic_requests = requests
+                requests.start_semantic_model()
         host.engine = SessionWorker(
             requests, host.provider, emit=host.emit, capacity=host.capacity,
             retry_answers=settings.recovery_mode != "prompt_only",
@@ -1231,10 +1391,18 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
             candidate_context_enabled=settings.effective_candidate_context_mode == "participate",
             candidate_muted=candidate_muted, candidate_mute_requested=candidate_mute_requested,
             read_answer_preferences=answer_preference_slot.read if answer_preference_slot is not None else None,
+            read_final_delay_ms=(answer_preference_slot.read_final_delay_ms if answer_preference_slot is not None
+                                 else lambda: settings.interviewer_final_delay_ms),
             stop_requested=lambda: stop_event.is_set() or host.disconnected)
         await host.engine.initialize()
         if stop_event.is_set():
             return
+        prepare_index = requests.prepare_for_capture if host.provider is not None and warm_requests is None else None
+        if audio_factory is not None and prepare_index is not None:
+            # Injected capture adapters have no ASR handshake to overlap.
+            await prepare_index()
+            if stop_event.is_set():
+                return
         stage = "START-AUDIO"
         preparing("正在检查语音识别设置")
         needs_asr = paused_interviewer_endpoint is None or (
@@ -1244,6 +1412,9 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 settings, prepared.context, host.read_asr_key() if needs_asr else "",
                 scope=host.engine.scope, on_onset=host.engine.onset, on_final=host.engine.final,
                 on_empty=host.settle_transcript, on_partial=host.preview_transcript,
+                **({"prepared_devices": prepared_devices,
+                    "clicked_at": getattr(getattr(standby, "clicked_at", None), "value", 0.0)}
+                   if prepared_devices is not None else {}),
                 **({"usage": host.usage, "required_endpoint": required_audio_endpoint,
                     "recovery_key_getter": host.read_asr_key, "lane_recovery_used": lane_recovery_used,
                     "on_gap": host.audio_gap, "stop_requested": stop_event.is_set,
@@ -1252,7 +1423,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                     "paused_interviewer_endpoint": paused_interviewer_endpoint,
                     "candidate_muted": candidate_muted,
                     "candidate_mute_requested": candidate_mute_requested,
-                    "on_startup_progress": audio_startup_progress,
+                    "on_startup_progress": audio_startup_progress, "prepare_before_capture": prepare_index,
                     "startup_failure_slot": startup_failure_slot,
                     "lost_audio_endpoint": lost_audio_endpoint} if audio_factory is None else {}))
         except CloudAsrError as error:
@@ -1260,7 +1431,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 remember_audio_start_failure(startup_failure_slot, error.code, retryable=error.retryable)
             raise
         try:
-            preparing("正在枚举音频设备")
+            if prepared_devices is None:
+                preparing("正在枚举音频设备")
             await host.audio.start()
             if stop_event.is_set():
                 return
@@ -1282,7 +1454,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         interviewer_paused = getattr(host.audio, "interviewer_paused", False)
         detail = "采音设备已打开 · 云识别任务已启动 · 正在监听"
         if interviewer_paused:
-            detail = ("面试官收音已暂停 · 本人收音已启动" if needs_asr
+            detail = ("面试官收音已暂停 · 本人收音已启动" if needs_asr and not getattr(host.audio, "candidate_unavailable", False)
                       else "面试官收音已暂停 · 可手动提交问题")
         capture_ids = {}
         for speaker in (TranscriptSpeaker.INTERVIEWER, TranscriptSpeaker.CANDIDATE):
@@ -1293,6 +1465,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                    "detail": detail, "interviewer_paused": interviewer_paused,
                    "candidate_muted": candidate_muted,
                    "audio_capture_ids": capture_ids,
+                   **(host.audio.loopback_route() if hasattr(host.audio, "loopback_route") else {}),
                    **({"material_strategy_downgraded": True} if strategy_downgraded else {}),
                    "scope": {"project_id": scope.project_id, "pack_epoch": scope.pack_epoch,
                              "session_id": scope.session_id},
@@ -1300,6 +1473,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                               for item in prepared.context.resume_projects],
                    "devices": host.audio.devices,
                    "device_options": getattr(host.audio, "device_options", ())})
+        if getattr(host.audio, "candidate_unavailable", False):
+            host.audio_gap(TranscriptSpeaker.CANDIDATE, "suspended", "ASR-AUDIO-SOURCE")
         stage = "SESSION-RUNTIME"
         if host.provider is None:
             host.send({"kind": "error", "code": "ANSWER-DISABLED"})
@@ -1405,7 +1580,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                        "command": name, **result}
             if name in ("phone_connection", "phone_stop", "phone_rotate_tokens", "manual_question", "select_topic",
                         "set_interviewer_paused", "screenshot_capture", "set_candidate_muted",
-                        "set_phone_reader_preferences", "screenshot_preview"):
+                        "set_phone_reader_preferences", "screenshot_preview", "screenshot_submit_batch"):
                 receipt["session_id"] = payload.get("session_id")
             host.send(receipt)
 

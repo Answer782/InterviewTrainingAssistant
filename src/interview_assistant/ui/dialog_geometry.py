@@ -72,17 +72,22 @@ def keep_window_in_work_area(window, available) -> None:
 class ActionRows(QLayout):
     """Keep action captions intact and wrap the buttons when width runs out."""
 
-    def __init__(self, *, align_right=False, align_last_right=False, fill_width=False):
+    def __init__(self, *, align_right=False, fill_width=False, balance=False):
         super().__init__()
         self._items = []
         self._align_right = align_right
-        self._align_last_right = align_last_right
+        self._balance = balance
         self._fill_width = fill_width
         self.setContentsMargins(0, 0, 0, 0)
         self.setSpacing(6)
 
     def addItem(self, item) -> None:  # noqa: N802 - Qt API
         self._items.append(item)
+
+    def insert_after(self, anchor, widget) -> None:
+        self.addWidget(widget)
+        self._items.insert(self.indexOf(anchor) + 1, self._items.pop())
+        self.invalidate()
 
     def count(self) -> int:
         return len(self._items)
@@ -115,7 +120,7 @@ class ActionRows(QLayout):
         super().setGeometry(rect)
         y = rect.y()
         rows = self._rows(rect.width())
-        for row_index, (items, width, height) in enumerate(rows):
+        for items, width, height in rows:
             x = rect.x() + (max(0, rect.width() - width) if self._align_right else 0)
             widths = [size.width() for _, size in items]
             if self._fill_width:
@@ -126,9 +131,7 @@ class ActionRows(QLayout):
                 elif rect.width() > width:
                     extra, remainder = divmod(rect.width() - width, len(items))
                     widths = [value + extra + (index < remainder) for index, value in enumerate(widths)]
-            for item_index, ((item, _), button_width) in enumerate(zip(items, widths, strict=True)):
-                if self._align_last_right and row_index == len(rows) - 1 and item_index == len(items) - 1:
-                    x = max(x, rect.right() - button_width + 1)
+            for (item, _), button_width in zip(items, widths, strict=True):
                 item.setGeometry(QRect(x, y, button_width, height))
                 x += button_width + self.spacing()
             y += height + self.spacing()
@@ -157,6 +160,23 @@ class ActionRows(QLayout):
             height = max(height, size.height())
         if items:
             rows.append((items, used, height))
+        if self._balance and len(rows) > 1:
+            # Keep the minimum number of rows, but avoid a single oversized trailing button.
+            gap = self.spacing()
+            for n in range(len(rows) - 1, 0, -1):
+                left, used, _ = rows[n - 1]
+                right, taken, height = rows[n]
+                while len(left) > len(right) + 1:
+                    size = left[-1][1]
+                    extra = size.width() + gap
+                    if taken + extra > width:
+                        break
+                    right.insert(0, left.pop())
+                    taken += extra
+                    used -= extra
+                    height = max(height, size.height())
+                rows[n - 1] = left, used, max(s.height() for _, s in left)
+                rows[n] = right, taken, height
         return rows
 
 

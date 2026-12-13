@@ -51,19 +51,35 @@ _PIVOT_PREFIX_FILLER = re.compile(
 # A speaker can explicitly mark the end of their preamble. Earlier questions,
 # conditions and references still belong to the complete interview prompt.
 _QUESTION_PIVOT = re.compile(
-    r"(?:^|[，。；,.;]\s*)(?:(?:我?(?:真正|实际|主要|这次|现在|接下来)|我)想问的是|"
-    r"我的问题是|回到(?:这个)?问题|说回正题|my question is|what I(?: really)? want to know is)"
-    r"[，、：:,\s]*", re.I,
+    r"(?:(?:^|[，。；,.;]\s*)(?:(?:我(?:真正|实际|主要|这次|现在|接下来)?|(?:真正|实际|主要|这次|现在|接下来)我?)想(?:问|了解|知道|请教)的是|"
+    r"我问的是|我的问题是|回到(?:这个)?问题|(?:回到|说回)正题|my question is|what I(?: really)? want to know is)"
+    r"|(?:^|[，。；,.;]\s*|好[的了]?|接下来|现在|我们)(?P<switch>换(?:一?个)?(?:话题|问题)|下面?一个问题(?:是)?))"
+    r"[，。、：:,\s]*", re.I,
+)
+# An explicit topic change may follow old constraints. Retain earlier requests
+# and actual premises, even when the interviewer's speech has no punctuation.
+_PENDING_REQUEST = re.compile(
+    r"[?？]|请问|请(?:说|讲|介绍|比较|解释|回答|分析)|能否|能不能|先(?:谈|讲|说|介绍|回答|解释|分析)|"
+    r"为什么|怎么|如何|什么|哪些|前提|假如|假设|如果|已知|给定|请注意|注意(?!到)|只有[^。！？!?]{1,48}才|"
+    r"(?:^|[，。；,.;])\s*当(?!时)[^，。！？!?]{1,48}时(?=[，。；,.;\s])|"
+    r"\b(?:and|also|suppose|assume|if|why|how|explain|compare|tell me)\b", re.I,
 )
 _RETAIN_PREAMBLE = re.compile(
-    r"[?？]|请问|请(?:说|讲|介绍|比较|解释|回答|分析)|能否|能不能|先.{0,24}(?:谈|讲|说|介绍|回答)|"
-    r"为什么|怎么|如何|什么|哪些|前提|假如|假设|如果|只有|已知|给定|当.{1,48}时|注意|"
-    r"\b(?:and|also|suppose|assume|if|why|how|explain|compare|tell me)\b", re.I,
+    _PENDING_REQUEST.pattern + r"|先(?!不|别)[^。！？!?]{0,24}(?:谈|讲|说|介绍|回答)|只有|当.{1,48}时", re.I,
 )
 _FOCUS_REFERENCE = re.compile(
     r"^(?:它|这些|这个|这种|这项|这么|该|上述|前面|刚才|同样|这两|两者|"
     r"\b(?:(?:does|did|can|could|will|would|is|was|are|were)\s+)?(?:it|this|that|these|those|the same)\b)", re.I,
 )
+_FORMER = re.compile(r"(?:请(?:讲|说|解释))?(?P<subject>(?:第一|前(?:一|面那一|面那)?)(?:件事|个问题|种情况|项)|前者)")
+_LATTER = re.compile(r"后者|(?:第二|后面这|后面那|最后这)(?:件事|个问题|种情况|项)")
+_BOTH = re.compile(r"比较|对比|两者|分别|区别|共同点|差异|各自|相同|不同")
+_DEFER = re.compile(
+    r"(?:先|暂时)(?:放(?:在一边|一放|一下|下)|不(?:说|谈|讨论|考虑)了?)[，,。；;\s]*"
+    r"(?:我(?:现在)?(?:想|要)?问(?:的是|一下)?|先说|只(?:说|问|看))[\s，,:：]*"
+)
+_ADDITION = re.compile(r"(?:你|您)?(?:还|也)(?:提到过?|提过|说过|谈到过?|讲过)[，,\s]*")
+_ASIDE = re.compile(r"(?:[。；，,;]|(?=有人|也有人|另一种|另一件|另一个))\s*(?:也?有人|另一[个种件项]|还有一种)")
 _SUFFIX = re.compile(r"[，,]\s*(?:请你说一下|could you walk me through that)[。？?]?$", re.I)
 _CLAUSE = re.compile(r"[?!？！；;]+\s*|[，,]\s*(?=另外|再问|顺便问|最后|还想问)|\b(?:also|and separately)\b", re.I)
 _CONTEXTUAL_TAIL = re.compile(
@@ -82,14 +98,37 @@ _LOG = logging.getLogger(__name__)
 def _spoken_query_focus(query: str) -> str:
     """Find a retrieval-only view of the question after a marked preamble."""
     trimmed = _PIVOT_PREFIX_FILLER.sub("", query).strip()
-    pivot = _QUESTION_PIVOT.search(trimmed)
-    if pivot is None:
+    visible = _QUOTED_WORDS.sub(lambda m: "_" * len(m[0]), trimmed)
+    pivot = _QUESTION_PIVOT.search(visible)
+    if pivot is not None:
+        focus = trimmed[pivot.end():].strip()
+        retain = _PENDING_REQUEST if pivot["switch"] else _RETAIN_PREAMBLE
+        if (len(focus) >= 6 and not retain.search(visible[:pivot.start()])
+                and not _FOCUS_REFERENCE.match(focus)):
+            trimmed = query = focus
+            visible = visible[pivot.end():].strip()
+    # A deferred example is no longer the subject of the request. Keep
+    # conditions, linked questions and comparisons in the retrieval view.
+    if _BOTH.search(visible):
         return query
-    focus = trimmed[pivot.end():].strip()
-    if (len(focus) < 6 or _RETAIN_PREAMBLE.search(trimmed[:pivot.start()])
-            or _FOCUS_REFERENCE.match(focus)):
-        return query
-    return focus
+    if deferred := _DEFER.search(visible):
+        tail = trimmed[deferred.end():].strip()
+        if (len(tail) >= 6 and not _FOCUS_REFERENCE.match(tail)
+                and not _PENDING_REQUEST.search(visible[:deferred.start()])):
+            return tail
+    former, latter = _FORMER.search(visible), _LATTER.search(visible)
+    if latter and not former and visible.startswith("除了"):
+        second = _ADDITION.search(visible, 2, latter.start())
+        if (second and latter.start() - second.end() >= 4
+                and not _PENDING_REQUEST.search(visible[:second.start()])):
+            return trimmed[second.end():]
+    if former and not latter:
+        # Keep the first subject and the closing request, suppressing a
+        # competing example only when the speaker points back to the former.
+        aside = _ASIDE.search(visible, 0, former.start())
+        if aside and aside.start() >= 5 and not _PENDING_REQUEST.search(visible[:former.start()]):
+            return trimmed[:aside.start()] + "，" + trimmed[former.start("subject"):]
+    return query
 
 
 def _trailing_request(query: str) -> str:
@@ -144,8 +183,16 @@ class _ViewScores:
 class PassageRetriever(ContextPackRetriever):
     """Rank real local text and author-provided alternatives in the same corpus."""
 
+    _tail_views: tuple[np.ndarray, np.ndarray] | None = None
+
     def __init__(self, prepared, assets: Path, index_file: Path):
         super().__init__(prepared.context, semantic_candidates=ContextSemanticCandidateAdapter.from_prepared(prepared))
+        self._passage_scopes = {}
+        for item, owner in zip(self._chunks, self._chunk_project_scopes, strict=True):
+            if isinstance(owner, str):
+                self._passage_scopes[item.evidence_id] = owner
+                scope, text = self._fact_keys[item.evidence_id]
+                self._fact_keys[item.evidence_id] = (f"{scope}|project={owner}", text)
         with index_file.open("rb") as stream:
             self.passage_index = PassageIndex.load(
                 stream, epoch=prepared.pack_epoch, evidence_ids=tuple(item.evidence_id for item in self._chunks),
@@ -268,6 +315,19 @@ class PassageRetriever(ContextPackRetriever):
             return evidence
         return replace(evidence, hits=(*evidence.hits[:16], *additions, *evidence.hits[16:])[:limit])
 
+    def _alias_view(self, question):
+        """Add one local lookup for unambiguous pack-declared spoken variants."""
+        matches = {}
+        lowered = question.lower()
+        for canonical, aliases in getattr(self, "_available_asr_aliases", ()):
+            _check_retrieval_cancelled()
+            for alias in aliases:
+                if self._contains_anchor(lowered, alias):
+                    matches.setdefault(alias, set()).add(canonical)
+        terms = dict.fromkeys(next(iter(values)) for values in matches.values() if len(values) == 1)
+        extra = [term for term in terms if not self._contains_anchor(lowered, term)]
+        return " ".join(extra[:4]) + " " + question if extra else ""
+
     def _local_forms(self, text, late_question=""):
         question = _SUFFIX.sub("", _FILLER.sub("", text.strip()))
         for pattern, canonical in self._acronyms:
@@ -283,6 +343,8 @@ class PassageRetriever(ContextPackRetriever):
             for index, part in enumerate(parts[:6]) if len(part) >= 6
         )
         views = tuple(dict.fromkeys((question, *clauses)))
+        if alias := self._alias_view(question):
+            views = (*views, alias)
         if not late_question or late_question in views:
             return views
         head, _, _ = text.rpartition(late_question)
@@ -438,6 +500,14 @@ class PassageRetriever(ContextPackRetriever):
         embeddings = (self.encoder.encode(views, keep_tail=True) if _keep_trailing_tokens(views)
                       else self.encoder.encode(views))
         body, title, heading = self.passage_index.score_components(embeddings)
+        tails = self._tail_views
+        if tails is not None:
+            # The same encoder and query batch as the prefix, with no second
+            # model call. Overlapping middle/tail views can share a source row.
+            rows, vectors = tails
+            scores = embeddings @ vectors.T
+            stronger = (scores >= 0.625) & (scores - body[:, rows] >= 0.035)
+            np.maximum.at(body.T, rows, np.where(stronger, scores, -np.inf).T)
         _check_retrieval_cancelled()
         semantic = 0.65 * body + 0.35 * heading
         lexical = np.vstack([self._specific_terms(view) for view in views])

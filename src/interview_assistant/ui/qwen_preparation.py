@@ -78,9 +78,18 @@ class QwenSetup(IndexSetupPanel):
         self.timer.start()
         dialog.semantic_retrieval_model.currentIndexChanged.connect(self._selection_changed)
         dialog.project.currentIndexChanged.connect(self._selection_changed)
+        dialog.answer_material_strategy.currentIndexChanged.connect(self._selection_changed)
+        self.limit.currentIndexChanged.connect(self._selection_changed)
+        self.recommendation_seconds.valueChanged.connect(self._selection_changed)
+        self.wait_seconds.valueChanged.connect(self._selection_changed)
+        self.use_gpu.toggled.connect(self._selection_changed)
         self.refresh()
 
     def _selection_changed(self, *_args):
+        if self.calibration_settings is not None and self.proposed() != self.timing_settings:
+            self.calibration_settings = None
+            self._show_timing(None, "设置已变更")
+            return
         if not self.testing:
             self.result_text.clear()
         self.refresh()
@@ -88,6 +97,7 @@ class QwenSetup(IndexSetupPanel):
     def proposed(self):
         return replace(self.window.settings, semantic_retrieval_model=self.dialog.semantic_retrieval_model.currentData(),
                        active_project_id=self.dialog.project.currentData() or "",
+                       answer_material_strategy=self.dialog.answer_material_strategy.currentData(),
                        qwen_use_gpu=self.use_gpu.isChecked(), qwen_query_character_limit=self.limit.currentData(),
                        qwen_recommendation_seconds=self.recommendation_seconds.value(), qwen_wait_seconds=self.wait_seconds.value(),
                        qwen_keep_project_indexes=self.keep_indexes.isChecked())
@@ -169,35 +179,50 @@ class QwenSetup(IndexSetupPanel):
                     return
             if self.calibration_best is not None:
                 result, error = self.calibration_best, ""
+                # An unsuccessful larger profile may have fallen back to CPU,
+                # or left a much larger inference workspace allocated. Restore
+                # the smallest profile covering both the draft and the saved
+                # configuration, without interrupting an active interview.
+                limit = max(result[1], self.window.settings.qwen_query_character_limit)
+                if (self.timing_settings == self.proposed() and self.window._phase == "stopped"
+                        and qwen_query_profile(limit)[0] < self.calibration_ceiling):
+                    self.service.sync(replace(self.timing_settings, qwen_query_character_limit=limit),
+                                      exact_profile=True)
             self.calibration_ceiling = 0
             self.calibration_profiles = ()
             self.calibration_best = None
         self.testing = False
         if self.timing_settings != self.proposed():
             self.result_text.setText("设置已变更，请重新测试。")
+        elif error == "qwen_timing_no_ranking":
+            self.result_text.setText("Qwen 未返回有效排序，字数未变。请检查模型和索引后重试。", state="danger")
         elif error:
             self.result_text.setText("未能完成测速。请确认当前项目的索引已就绪，再重试。", state="danger")
         else:
             backend, limit, seconds, recommend = result
             device = "GPU" if backend == "gpu" else "CPU"
-            elapsed = (f"{seconds:.2f} 秒" if seconds is not None
-                       else f"超过 {self.timing_settings.qwen_wait_seconds:.1f} 秒" if recommend else "测试超时")
+            elapsed = f"{seconds:.2f} 秒" if seconds is not None else "测试超时"
             target = self.timing_settings.qwen_recommendation_seconds
             if limit is None:
-                self.result_text.setText(
-                    f"{device} 的 {QWEN_QUERY_CHARACTER_LIMITS[0]} 字测试耗时 {elapsed}。建议使用 GTE。",
-                    state="danger",
-                )
+                minimum = QWEN_QUERY_CHARACTER_LIMITS[0]
+                if seconds is None:
+                    wait = self.timing_settings.qwen_wait_seconds
+                    message = (f"{device} 测试 {minimum} 字时，Qwen 未在 {wait:.1f} 秒内返回。"
+                               "请在负载较低时重测，仍超时可改用 GTE。")
+                else:
+                    message = (f"{device} 测试 {minimum} 字，组合选材平均耗时 {elapsed}，未达到设定要求。"
+                               "可调整时间或改用 GTE。")
+                self.result_text.setText(message, state="danger")
             else:
                 if recommend:
                     self.limit.setCurrentIndex(self.limit.findData(limit))
-                    message = f"{device} 推荐 {limit:,} 字，实测 {elapsed}，目标 {target:.1f} 秒。保存后生效"
+                    message = f"{device} 推荐 {limit:,} 字，组合选材平均 {elapsed}，目标 {target:.1f} 秒。保存后生效"
                     if seconds < round(target * 0.9, 3):
                         message += "。这是目前最接近目标的可用档位"
                 elif seconds is None:
                     message = f"{device} 的 {limit:,} 字测试超时"
                 else:
-                    message = f"{device} 处理 {limit:,} 字平均耗时 {elapsed}"
+                    message = f"{device} 测试 {limit:,} 字，组合选材平均耗时 {elapsed}"
                 self.result_text.show_timing(message, seconds, target,
                                              can_increase=not recommend and limit < QWEN_QUERY_CHARACTER_LIMITS[-1])
         self.refresh()
@@ -213,7 +238,7 @@ class QwenSetup(IndexSetupPanel):
             if state == "ready" and service.matches(self.calibration_settings):
                 self.calibration_settings = None
                 self._run_timing(True)
-            elif state == "failed":
+            elif state in {"failed", "cancelled", "idle"}:
                 self.calibration_settings = None
                 self._show_timing(None, "长题测速准备失败")
         active, complete, count, failed, batch = (

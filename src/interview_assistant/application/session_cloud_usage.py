@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..answer.request_usage import UsageTotals
 from ..asr.cloud_protocol import TaskUsage, valid_usage_duration
 from ..config import AppSettings
 
@@ -12,6 +13,7 @@ class SessionCloudUsage:
     """One worker loop owns counters and the optional research confirmation."""
 
     def __init__(self, settings: AppSettings):
+        self.totals = UsageTotals()
         self._requests_limit = settings.cloud_usage_deepseek_request_limit
         self._asr_seconds_limit = settings.cloud_usage_asr_seconds_limit
         self._confirm_research = (settings.cloud_usage_confirm_research
@@ -40,7 +42,8 @@ class SessionCloudUsage:
 
     def permit_optional_research(self) -> bool:
         """Skip an eligible search after the limit until the user permits one."""
-        if not self._confirm_research or not (self._requests_limit_reached() or self._asr_limit_reached()):
+        if not self._confirm_research or not (
+                self._requests_limit_reached() or self._asr_limit_reached()):
             return True
         if self._research_gate == "allowed_once":
             self._research_gate = "ready"
@@ -55,8 +58,10 @@ class SessionCloudUsage:
         self._research_gate = "allowed_once"
         return True
 
-    def snapshot(self) -> dict[str, int | float | bool | str | None]:
+    def snapshot(self) -> dict[str, object]:
+        rows = self.totals.snapshot()
         return {
+            **({"token_usage": rows} if rows else {}),
             "deepseek_requests": self._deepseek_requests,
             "asr_reported_seconds": (
                 self._asr_milliseconds / 1000 if self._asr_tasks_with_duration else None),

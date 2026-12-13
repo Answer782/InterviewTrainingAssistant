@@ -64,8 +64,8 @@ def time_fields(*controls, reset):
         line = QHBoxLayout(editor)
         line.setContentsMargins(0, 0, 0, 0)
         line.setSpacing(5)
-        minus = step_button("−", "减少", spin, spin.stepDown)
-        plus = step_button("+", "增加", spin, spin.stepUp)
+        minus = step_button("－", "减少", spin, spin.stepDown)
+        plus = step_button("＋", "增加", spin, spin.stepUp)
         for widget in (minus, spin, QLabel("s"), plus):
             line.addWidget(widget)
 
@@ -158,6 +158,11 @@ class IndexSetupPanel(QWidget):
         if height == self.minimumHeight():
             return False
         self.setMinimumHeight(height)
+        # A previously hidden panel may be shown at its old width. Qt can
+        # resize it while laying out the page and leave the children at the
+        # old row heights even though the panel now has all the space it needs.
+        self.layout_column.invalidate()
+        self.layout_column.activate()
         return True
 
     def add_timing_fields(self, on_action, *controls):

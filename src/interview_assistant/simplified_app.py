@@ -1,6 +1,7 @@
 """Isolated simplified candidate entry; it never changes the formal pointer."""
 from __future__ import annotations
 
+import logging
 import multiprocessing
 import os
 import sys
@@ -75,7 +76,6 @@ def _desktop_tick(runtime, window, stop_event, exit_event, *, auto_start, sessio
 
 
 def _project_pointer_diagnostic(stop_event, connection, exit_event, pointer):
-    import logging
     from datetime import datetime
     from time import monotonic
 
@@ -131,8 +131,12 @@ def _project_pointer_diagnostic(stop_event, connection, exit_event, pointer):
     timer.setInterval(100)
     timer.timeout.connect(tick)
     timer.start()
-    dialog.show()
-    app.exec()
+    if _admit_startup_notice(app, dialog):
+        dialog.show()
+        app.exec()
+    else:
+        # The guardian must not relaunch an invisible error dialog in a loop.
+        exit_event.set()
     if not writer.wait(0.1):
         logging.getLogger(__name__).warning("PROJECT-POINTER-REPORT-WRITE")
 
@@ -176,6 +180,7 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
         # Defaults for the editable first-install draft. START still needs
         # saved project, and cloud calls still need local keys.
         settings.deepseek_external_enabled = True
+        settings.web_research_enabled = True
         settings.mobile_web_enabled = True
         settings.phone_start_mode = "auto"
     if loaded.repair_error_code:
@@ -225,6 +230,8 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
         window.apply_event({"kind": "error", "code": startup_error})
     elif startup_error:
         runtime._error(startup_error)
+    if first_run and startup_error in {"START-PORTABLE-PROJECT-REQUIRED", "START-PORTABLE-SETUP"}:
+        QTimer.singleShot(0, window, window.show_first_use_guide)
     # The original process handle delivers the finite service result even
     # when Full Exit already revoked the guardian's progress channel.
     try:
@@ -246,6 +253,18 @@ def _default_blas_threads() -> str:
     return "1" if available_logical_cpus() <= 2 else "2"
 
 
+def _admit_startup_notice(app, dialog) -> bool:
+    # These two entry points run without the desktop's QApplication and do
+    # not have a trusted current preference. Protect their own native window.
+    from .ui.capture_protection import install_capture_protection
+
+    manager = install_capture_protection(app, enabled=True)
+    if manager.prepare_sensitive_window(dialog):
+        return True
+    logging.getLogger(__name__).warning("CAPTURE-PROTECTION-STARTUP-UNCONFIRMED")
+    return False
+
+
 def _show_already_running() -> None:
     from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -258,7 +277,8 @@ def _show_already_running() -> None:
     dialog.setWindowTitle(APP_DISPLAY_NAME)
     dialog.setText("面试助手已在运行。请切回已打开的窗口，或从系统托盘打开它。")
     dialog.setStandardButtons(QMessageBox.StandardButton.Ok)
-    dialog.exec()
+    if _admit_startup_notice(app, dialog):
+        dialog.exec()
 
 
 def _run_desktop_launch() -> int:

@@ -6,8 +6,6 @@ from statistics import mean
 from threading import Condition, Thread
 from time import monotonic
 
-import httpx
-
 from ..config import QWEN_QUERY_CHARACTER_LIMITS, AppSettings
 from ..cpu_availability import available_logical_cpus
 from ..knowledge.passage_retriever import prepared_passage_retriever
@@ -24,11 +22,28 @@ from .semantic_timing import recommend_timing, timing_questions
 _LOG = logging.getLogger(__name__)
 
 
+class _TimingRanker(QwenPassageRanker):
+    """A timing-only borrower. A GTE fallback must not look like fast Qwen."""
+
+    returned = False
+    timed_out = False
+
+    def _query_timed_out(self):
+        self.timed_out = True
+        super()._query_timed_out()
+
+    async def rank_query(self, question):
+        ranking = await super().rank_query(question)
+        self.returned = ranking is not None
+        return ranking
+
+
 class QwenWarmup:
     """Share one local embedding service across desktop sessions."""
 
-    def __init__(self, paths: RuntimePaths) -> None:
+    def __init__(self, paths: RuntimePaths, *, priority=None) -> None:
         self._paths = paths
+        self._priority = priority
         self._condition = Condition()
         self._selected: QwenEndpoint | None = None
         self._running: QwenEndpoint | None = None
@@ -37,9 +52,11 @@ class QwenWarmup:
         self._profile = (True, 1000)
         self._ready_revision = -1
         self._failed_revision = -1
+        self._standby_recovery_revision = -1
         self._progress = ("loading", 0, 0, monotonic(), 0.0)
         self._pack_caches = {}
         self._verified_indexes = {}
+        self._verified_sources = {}
         self._latest_pack = None
         self._keep_indexes = False
         self._batch_pending = []
@@ -80,11 +97,17 @@ class QwenWarmup:
                     and self._project_id == settings.active_project_id
                     and self._profile[0] == settings.qwen_use_gpu and self._profile[1] >= ceiling):
                 return
+            # The desktop replays prepare_all after the old standby retires.
+            # A replacement that already failed must not get another restart
+            # from that handoff. An explicit retry uses refresh=True.
+            if (not refresh and not exact_profile and self._selected is not None
+                    and self._standby_recovery_revision == self._revision
+                    and self._project_id == settings.active_project_id and self._profile == profile):
+                return
             self._indexing_cancelled = False
             if self._selected is not None and self._profile != profile:
                 self._suspend()
-            if (self._selected is not None and self._selected.ready
-                    and self._owner is not None and not self._owner.runtime_alive):
+            if self._runtime_exited():
                 self._suspend()
             project = settings.active_project_id
             changed_pack = project != self._project_id or refresh
@@ -98,21 +121,50 @@ class QwenWarmup:
                 self._selected = endpoint
             self._project_id = project
             self._profile = profile
-            self._revision += 1
-            self._progress = ("loading", 0, 0, monotonic(), 0.0)
-            if self._warmer is not None:
-                self._warmer.request_stop()
-            self._notify()
-            if self._worker is None:
-                self._worker = Thread(target=self._run, name="qwen-app-warmup", daemon=True)
-                self._worker.start()
+            self._start_revision()
+
+    def _start_revision(self) -> None:
+        self._revision += 1
+        self._progress = ("loading", 0, 0, monotonic(), 0.0)
+        if self._warmer is not None:
+            self._warmer.request_stop()
+        self._notify()
+        if self._worker is None:
+            self._worker = Thread(target=self._run, name="qwen-app-warmup", daemon=True)
+            self._worker.start()
+
+    def _runtime_exited(self) -> bool:
+        # Only the process that published this endpoint can revoke its
+        # readiness. A retiring owner can overlap a new reservation.
+        return (self._selected is not None and self._selected is self._running
+                and self._selected.ready and self._owner is not None and not self._owner.runtime_alive)
+
+    def recover_standby(self, settings: AppSettings) -> None:
+        """Replace a lost, previously ready service once while the desktop is idle."""
+        with self._condition:
+            if (self._closed or self._indexing_cancelled or settings.semantic_retrieval_model != "qwen4b"
+                    or self._revision != self._ready_revision
+                    or self._revision in (self._failed_revision, self._standby_recovery_revision)
+                    or not self.matches(settings) or not self._selected.active or not self._runtime_exited()):
+                return
+            replacement = self._reserve_endpoint()
+            if replacement is None:
+                self._failed_revision = self._revision
+                return
+            # Revoke all borrowers first. The existing worker waits for the
+            # previous owner to close before it can serve this reservation.
+            self._suspend()
+            self._selected = replacement
+            self._start_revision()
+            self._standby_recovery_revision = self._revision
 
     def prepare_all(self, settings: AppSettings, projects) -> None:
         """Give the selected pack priority and prepare the rest serially."""
         with self._condition:
             self._indexing_cancelled = False
             self.sync(settings)
-            if self._selected is None or settings.semantic_retrieval_model != "qwen4b":
+            if (self._selected is None or settings.semantic_retrieval_model != "qwen4b"
+                    or self.preparation_status() == "failed"):
                 return
             pending = [project for project in dict.fromkeys(projects) if project and project != self._project_id]
             if self._batch_pending:
@@ -159,7 +211,7 @@ class QwenWarmup:
         with self._condition:
             if self._selected is None:
                 return "cancelled" if self._indexing_cancelled else "idle"
-            if self._revision == self._failed_revision or not self._selected.active:
+            if self._revision == self._failed_revision or not self._selected.active or self._runtime_exited():
                 return "failed"
             if self._revision == self._ready_revision:
                 return "ready"
@@ -197,6 +249,18 @@ class QwenWarmup:
             else:
                 rate = 0.0
             self._progress = (stage, done, total, now, rate)
+        if batch_revision is not None and done < total and self._priority is not None:
+            # The progress callback runs on the encoder thread. Never hold
+            # the desktop's selection lock while waiting for an answer.
+            def obsolete():
+                return (self._selected is not endpoint or self._revision != revision
+                        or self._batch_revision != batch_revision)
+
+            if not self._priority.checkpoint(obsolete):
+                raise asyncio.CancelledError
+            with self._condition:
+                if not obsolete():
+                    self._progress = (stage, done, total, monotonic(), rate)
 
     def ready_owner(self) -> QwenPassageRanker | None:
         """Borrow the warmed process for a user-initiated local timing check."""
@@ -209,35 +273,58 @@ class QwenWarmup:
 
     def measure(self, settings: AppSettings, *, recommend: bool, minimum: int = QWEN_QUERY_CHARACTER_LIMITS[0],
                 previous=None, on_sample=None):
-        """Time local Qwen only after the selected project has been prepared."""
+        """Time the actual local hybrid path, borrowing the app's ready server."""
+        from .session_requests import SessionRequestFactory
+
         owner = self.ready_owner()
-        if owner is None or self.preparation_status() != "ready":
+        endpoint = self.endpoint
+        if (owner is None or endpoint is None or self.preparation_status() != "ready"
+                or not self.matches(settings)):
             raise RuntimeError("请等当前项目索引就绪，再测试耗时。")
+        prepared = ProjectPackRegistry(self._paths).prepare_current(settings.active_project_id)
+        retriever = prepared_passage_retriever(prepared, self._paths.models)
+        if retriever is None:
+            raise RuntimeError("找不到可用的 GTE 索引，请重新建立索引。")
+        factory = SessionRequestFactory(prepared, settings, retriever=retriever)
+        # Each synthetic input already has its chosen length. Permit every step
+        # loaded in this profile, including steps above the current saved limit.
+        ranker = _TimingRanker(
+            prepared, retriever, self._paths.models, endpoint=endpoint, build_index=False,
+            use_gpu=settings.qwen_use_gpu, query_character_limit=owner.query_profile[0],
+            query_wait_seconds=settings.qwen_wait_seconds if recommend else 75.0,
+        )
+        factory._qwen = ranker
+        broad = settings.answer_material_strategy == "broad"
 
         async def run():
-            async def sample(size, timeout):
+            async def sample(size, *, quick=False):
                 elapsed = []
                 if on_sample is not None:
                     on_sample(owner.backend, size)
-                for text in timing_questions(size, quick=recommend):
+                for text in timing_questions(size, quick=quick):
+                    if self.ready_owner() is not owner or self.endpoint is not endpoint or not self.matches(settings):
+                        raise RuntimeError("测速期间项目或模型已切换，请重新测试。")
+                    ranker.returned = False
+                    ranker.timed_out = False
                     started = monotonic()
-                    try:
-                        await owner._query_vector(text, client=owner._client, timeout=timeout)
-                    except httpx.TimeoutException:
+                    await factory._select_material(text, text, "", full_pack=False, images=False, broad=broad)
+                    if not ranker.returned:
+                        if not ranker.timed_out:
+                            # A missing rank can also mean unavailable service,
+                            # invalid output, or a retrieval exclusion.
+                            raise RuntimeError("qwen_timing_no_ranking")
                         return None
-                    except httpx.HTTPStatusError as error:
-                        if error.response.status_code == 400:
-                            return None
-                        raise
                     elapsed.append(monotonic() - started)
+                if self.ready_owner() is not owner or self.endpoint is not endpoint or not self.matches(settings):
+                    raise RuntimeError("测速期间项目或模型已切换，请重新测试。")
                 return mean(elapsed)
 
             if not recommend:
                 size = settings.qwen_query_character_limit
-                return owner.backend, size, await sample(size, 75.0), False
+                return owner.backend, size, await sample(size), False
             limits = tuple(size for size in QWEN_QUERY_CHARACTER_LIMITS if minimum <= size <= owner.query_profile[0])
             wait, target = settings.qwen_wait_seconds, settings.qwen_recommendation_seconds
-            if previous is not None:
+            if previous is not None and previous[1]:
                 size, elapsed = previous
                 first = size * min(target, wait) / elapsed
             else:
@@ -245,13 +332,24 @@ class QwenWarmup:
                 first = (max(2000, settings.qwen_query_character_limit) if owner.backend == "gpu"
                          else min(max(500, cores * 125), settings.qwen_query_character_limit))
 
-            async def measure(size):
-                return await sample(size, wait)
-
-            best, elapsed = await recommend_timing(limits, target, first, measure, wait=wait)
+            best, elapsed = await recommend_timing(
+                limits, target, first, lambda size: sample(size, quick=True), wait=wait, verify=sample,
+            )
             return owner.backend, best, elapsed, True
 
-        return asyncio.run(run())
+        async def timed():
+            try:
+                # A changed/missing index can otherwise leave a borrower waiting
+                # indefinitely for a publisher that finished before this check.
+                if not await asyncio.wait_for(ranker.warm_pack(), 15.0):
+                    raise RuntimeError("无法读取当前项目的 Qwen 索引，请重新建立索引。")
+                return await run()
+            except TimeoutError as error:
+                raise RuntimeError("读取当前项目的 Qwen 索引超时，请重新建立索引。") from error
+            finally:
+                await factory.close_semantic_model()
+
+        return asyncio.run(timed())
 
     def stop(self, timeout: float = 5.0) -> bool:
         """Suspend warmup and confirm the server is closed before component removal."""
@@ -404,20 +502,41 @@ class QwenWarmup:
     @staticmethod
     def _file_signature(paths):
         try:
-            return tuple((path, (stat := path.stat()).st_size, stat.st_mtime_ns) for path in sorted(paths))
+            return tuple((path, (stat := path.stat()).st_size, stat.st_mtime_ns, stat.st_ino) for path in sorted(paths))
         except FileNotFoundError:
             return None
 
     async def _warm_pack(self, endpoint: QwenEndpoint, revision: int, project: str, *, batch_revision=None) -> bool:
         try:
-            prepared = ProjectPackRegistry(self._paths).prepare_current(project)
-            pack_key = (project, prepared.pack_epoch)
+            if batch_revision is not None and self._priority is not None:
+                # Do not allocate a second GTE encoder for another project
+                # while the new scene is still loading its own model.
+                def obsolete():
+                    return (self._selected is not endpoint or self._revision != revision
+                            or self._batch_revision != batch_revision)
+
+                if not await asyncio.to_thread(self._priority.checkpoint, obsolete):
+                    return False
+            registry = ProjectPackRegistry(self._paths)
+            epoch, fingerprint = self._verified_sources.get(project, ("", ""))
+            prepared = None
+            if fingerprint:
+                registry.require_current(project)
+            if not fingerprint or registry.material_fingerprint_changed(project, fingerprint):
+                prepared = registry.prepare_current(project)
+                epoch = prepared.pack_epoch
+                fingerprint = getattr(prepared, "material_fingerprint", "")
+            pack_key = (project, epoch)
             known = self._verified_indexes.get(pack_key)
             if known and known == self._file_signature(self._pack_caches.get(pack_key, ())):
+                self._verified_sources[project] = epoch, fingerprint
                 with self._condition:
                     if project == self._project_id and self._revision == revision:
                         self._latest_pack = pack_key
                 return True
+            if prepared is None:
+                prepared = registry.prepare_current(project)
+                pack_key = (project, prepared.pack_epoch)
             retriever = prepared_passage_retriever(prepared, self._paths.models)
             if retriever is None:
                 return False
@@ -437,6 +556,7 @@ class QwenWarmup:
                 ready = await warmer.warm_pack()
                 if ready:
                     self._verified_indexes[pack_key] = self._file_signature(warmer.index_files)
+                    self._verified_sources[project] = prepared.pack_epoch, getattr(prepared, "material_fingerprint", "")
                 return ready
             finally:
                 await warmer.close()

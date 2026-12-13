@@ -26,9 +26,11 @@ from .answer_durations import AuthoredAnswerDurations, authored_answer_durations
 from .project_registry import (
     ForeignSemanticIndex,
     PackRegistryError,
+    manifest_employer_names,
     manifest_long_candidate_ids,
     manifest_topics,
     requires_top_level_index_digest,
+    targets_other_employer,
 )
 from .query_alias_rules import contains_retrieval_term
 from .question_intents import explicit_question_parts
@@ -143,7 +145,7 @@ _SEMANTIC_MISSING_TERM_THRESHOLD = 0.80
 _SEMANTIC_SEARCH_LIMIT = 512
 # The runtime JSON representation is intentionally bounded: a corrupt or
 # accidentally selected file must not make the GUI consume unbounded memory.
-# The Transsion pack is a legitimate approximately-120 MiB generated library,
+# A generated answer library can legitimately reach about 120 MiB,
 # so 64 MiB was no longer a viable production ceiling.  Keep this value shared
 # with the strict-pack acceptance checks; do not remove the bound.
 _MAX_ANSWER_LIBRARY_BYTES = 256 * 1024 * 1024
@@ -389,7 +391,7 @@ def _topic_question_mode(target: str) -> str:
 def _topic_fallback_entry(target: str, entries: tuple[_Entry, ...]) -> tuple[_Entry, float] | None:
     """Select an authored theory card for natural questions not in its exact aliases.
 
-    The long Lenovo pack intentionally stores detailed cards in forms such as
+    A large pack can store detailed cards in forms such as
     ``请解释RAG的核心概念``.  Real interview speech is usually shorter,
     such as ``RAG是什么``.  This fallback bridges those forms only when a
     required topic term is present and the card's generated suffix agrees with
@@ -948,18 +950,18 @@ class AnswerLibrary:
         self._entries()
         return self._runtime_answer_source
 
-    def _global_fixed_hard_negatives(self) -> tuple[str, ...]:
-        """Return project-level phrases that must suppress every fixed card."""
-
-        retrieval = self._manifest_data().get("retrieval", {})
+    def _is_global_hard_negative(self, question: str, target: str) -> bool:
+        """Apply the pack exclusions before either fixed or exact matches."""
+        manifest = self._manifest_data()
+        if "公" in question and targets_other_employer(question, manifest_employer_names(manifest)):
+            return True
+        retrieval = manifest.get("retrieval", {})
         if not isinstance(retrieval, dict):
-            return ()
-        return tuple(
-            dict.fromkeys(
-                normalized
-                for value in retrieval.get("hard_negatives", [])
-                if (normalized := normalize_question(str(value)))
-            )
+            return False
+        return any(
+            normalized in target
+            for value in retrieval.get("hard_negatives", [])
+            if (normalized := normalize_question(str(value)))
         )
 
     def _fixed_entry_allowed_for_topic(
@@ -1539,10 +1541,7 @@ class AnswerLibrary:
         target = normalize_question(question)
         if not target or int(limit) <= 0 or explicit_question_parts(question):
             return ()
-        if any(
-            hard_negative in target
-            for hard_negative in self._global_fixed_hard_negatives()
-        ):
+        if self._is_global_hard_negative(question, target):
             return ()
         ranked: list[tuple[float, MatchKind, _Entry]] = []
         for entry in self._entries():
@@ -1660,13 +1659,13 @@ class AnswerLibrary:
         # Keeping it before exact aliases makes ``match`` and
         # ``fixed_candidates`` agree, so a hard-negative cannot accidentally
         # surface a personal card through the fast exact-match path.
-        if any(hard_negative in target for hard_negative in self._global_fixed_hard_negatives()):
+        if self._is_global_hard_negative(question, target):
             return None
         entries = self._entries()
         multi_intent = bool(explicit_question_parts(question))
         # A unique, explicitly authored question pattern is stronger evidence
         # than a margin comparison against a nearby generated card.  Without
-        # this fast path, a canonical Lenovo question can be rejected merely
+        # this fast path, a canonical question can be rejected merely
         # because another card shares a long technical prefix.  Multiple
         # exact owners remain ambiguous and continue through the safe-drop
         # path below.

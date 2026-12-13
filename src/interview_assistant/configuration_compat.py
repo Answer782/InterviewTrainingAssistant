@@ -16,9 +16,10 @@ _FLAT_RETIRED = (
     "asr_fallback_enabled", "asr_fallback_model",
     "asr_fallback_device", "asr_fallback_compute_type", "fallback_providers",
     "qwen_failure_confirm_seconds", "qwen_recovery_grace_seconds", "asr_switch_deadline_seconds",
-    "screenshot_highest_reasoning",
+    "screenshot_highest_reasoning", "cloud_usage_cost_fen_limit", "cloud_usage_confirm_research",
 )
 _GROUPED_RETIRED = {
+    "cloud_usage": ("cost_fen_limit", "confirm_research"),
     "speaker": ("profile_id", "model_path", "manifest_path"),
     "asr": ("compute_type", "beam_size", "allow_download", "model_directory", "vad_model_path",
             "fallback_enabled", "fallback_model", "fallback_device", "fallback_compute_type"),
@@ -130,7 +131,7 @@ def flatten_grouped_settings(
             "preferred_provider": answer.get("provider", "deepseek_api"),
             "answer_detail_level": answer.get("answer_detail_level", "standard"),
             "answer_tone": answer.get("answer_tone", "natural"),
-            "answer_structure": answer.get("answer_structure", "outline_then_explain"),
+            "answer_structure": answer.get("answer_structure", "conclusion_first"),
             "answer_language_preference": answer.get("answer_language_preference", DEFAULT_ANSWER_LANGUAGE_PREFERENCE),
             "answer_project_code_languages": answer.get("answer_project_code_languages", {}),
             "active_project_id": session.get("active_project_id", "default"),
@@ -138,7 +139,6 @@ def flatten_grouped_settings(
             "pack_handoff_intent": session.get("pack_handoff_intent", ""),
             "cloud_usage_deepseek_request_limit": cloud_usage.get("deepseek_request_limit", 0),
             "cloud_usage_asr_seconds_limit": cloud_usage.get("asr_seconds_limit", 0),
-            "cloud_usage_confirm_research": cloud_usage.get("confirm_research", False),
             "mobile_web_enabled": mobile.get("enabled", False),
             "phone_start_mode": mobile.get("start_mode", ""),
             "mobile_auto_scroll_speed": mobile.get(

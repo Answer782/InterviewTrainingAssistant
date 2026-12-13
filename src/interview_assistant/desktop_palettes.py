@@ -1,26 +1,29 @@
-"""Two selected reference colors per desktop preset."""
+"""Desktop colour choices, retired identifiers and font options."""
 
 REFERENCE_DESKTOP_PALETTES = {
-    "autumn_glaze": ("琉璃秋光", "#EEE8DA", "#4F6B59"),
-    "winter_tea": ("冬寂抹茶", "#EDF0EB", "#4F7A28"),
-    "bamboo_snow": ("竹坞听雪", "#E2EAEB", "#66829A"),
-    "pale_mint": ("白玉奶冻", "#F9FFE2", "#C0FFEF"),
-    "orange_cream": ("薄荷可颂", "#F0EDCA", "#FFC87E"),
-    "midnight_rose": ("暗夜玫瑰", "#E6C5CA", "#64242E"),
-    "icy_peach": ("绯桃冻露", "#C1DFEA", "#D5817F"),
-    "misty_violet": ("暗夜圣咏", "#D5D4D9", "#777CA5"),
-    "blue_lilac": ("幽蓝蝶沁", "#D8E8F2", "#9A94CE"),
-    "brownie": ("布朗尼", "#E8E6E2", "#581D00"),
-    "plum_tea": ("西梅红茶", "#D7AA94", "#75241C"),
-    "moon_gold": ("霜月白／月辉金", "#E3DED4", "#D3A764"),
-    "ice_blue": ("寒冰白／冰裂青", "#DCE6F0", "#2FB6D2"),
-    "night_aurora": ("夜海蓝／极光绿", "#0F405B", "#32CCA5"),
-    "polar_night": ("极夜蓝／星雪银", "#0D2349", "#BDCDDC"),
-    "snow_charcoal": ("乌云踏雪", "#2B2C30", "#C2C6C9"),
+    "ice_blue": ("浅青色", "#E3F5F5", "#096575"),
+    "sage": ("浅绿色", "#EBF3E6", "#39603F"),
+    "rose": ("浅粉色", "#FCF0F1", "#884359"),
+    "night_aurora": ("深青色", "#0F3033", "#76DCCB"),
+    "polar_night": ("深蓝色", "#10223E", "#99C8FF"),
+    "violet": ("深紫色", "#292338", "#CBB5FA"),
+    "snow_charcoal": ("炭灰色", "#222427", "#CFD3DB"),
 }
 
-DESKTOP_PALETTE_LABELS = {"warm": "暖纸色", "mist_blue": "雾蓝", "slate": "浅灰"}
+DESKTOP_PALETTE_LABELS = {"warm": "暖纸色", "mist_blue": "雾蓝色", "slate": "浅灰色"}
 DESKTOP_PALETTE_LABELS.update({name: theme[0] for name, theme in REFERENCE_DESKTOP_PALETTES.items()})
+
+# Preserve the background family and light/dark preference when reading old files.
+_RETIRED_SCHEMES = {
+    "autumn_glaze": "warm", "winter_tea": "sage", "bamboo_snow": "ice_blue",
+    "pale_mint": "sage", "orange_cream": "warm", "midnight_rose": "rose",
+    "icy_peach": "ice_blue", "misty_violet": "slate", "blue_lilac": "mist_blue",
+    "brownie": "warm", "plum_tea": "rose", "moon_gold": "warm",
+}
+
+
+def current_desktop_scheme(value: str) -> str:
+    return _RETIRED_SCHEMES.get(value, value)
 
 
 DESKTOP_CHINESE_FONTS = {
@@ -71,7 +74,7 @@ DESKTOP_ENGLISH_FONTS = {
     "Courier New": "Courier New",
 }
 DEFAULT_FONT_SIZE = 18
-DEFAULT_CHINESE_FONT = "Microsoft YaHei UI"
+DEFAULT_CHINESE_FONT = "SimSun"
 DESKTOP_UI_FONT_SIZES = tuple(range(12, 25))
 DESKTOP_ANSWER_FONT_SIZES = tuple(range(12, 33))
 DESKTOP_TYPOGRAPHY_FIELDS = ("desktop_chinese_font", "desktop_english_font", "desktop_ui_font_size")

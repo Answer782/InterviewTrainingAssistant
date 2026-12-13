@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "interview-training-assistant"
-version = "1.0.1-preview"
+version = "2.2.2"
 description = "Windows Chinese interview training and permitted AI assistance tool"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"
@@ -167,10 +167,6 @@ follow_imports = "silent"
 files = [
   "src/interview_assistant/release_verified_metadata_contract.py",
   "maintenance/release_verified_metadata_retirement.py",
-  "maintenance/database_copy_upgrade.py",
-  "maintenance/database_copy_path_handles.py",
-  "maintenance/database_copy_nt.py",
-  "maintenance/database_copy_memory.py",
   "src/interview_assistant/storage/current_schema_v27.py",
   "src/interview_assistant/storage/schema_v27_definition.py",
   "maintenance/source_identity.py",
@@ -252,45 +248,19 @@ files = [
   "src/interview_assistant/application/diagnostic_shutdown_wiring.py",
   "src/interview_assistant/application/history_query.py",
   "src/interview_assistant/application/answer_persistence.py",
-  "src/interview_assistant/application/answer_owner_completion.py",
   "src/interview_assistant/application/answer_application.py",
   "src/interview_assistant/application/answer_application_ports.py",
   "src/interview_assistant/application/answer_application_state.py",
   "src/interview_assistant/application/answer_bundle_adapter.py",
   "src/interview_assistant/application/answer_bundle_composition.py",
   "src/interview_assistant/application/answer_draft_lifecycle.py",
-  "src/interview_assistant/application/answer_evidence_preparation.py",
-  "src/interview_assistant/application/answer_execution_bindings.py",
-  "src/interview_assistant/application/answer_execution_composition.py",
-  "src/interview_assistant/application/answer_execution_delivery.py",
-  "src/interview_assistant/application/answer_execution_facets.py",
   "src/interview_assistant/application/answer_execution_ports.py",
-  "src/interview_assistant/application/answer_execution_root.py",
   "src/interview_assistant/application/answer_execution_runtime.py",
   "src/interview_assistant/application/answer_execution_timeline.py",
-  "src/interview_assistant/application/answer_output_preparation.py",
   "src/interview_assistant/application/answer_owner_adapters.py",
-  "src/interview_assistant/application/answer_pack_handoff.py",
   "src/interview_assistant/application/answer_public_input.py",
-  "src/interview_assistant/application/session_services.py",
-  "src/interview_assistant/application/speech_question_bridge.py",
-  "src/interview_assistant/application/session_application_service.py",
-  "src/interview_assistant/application/session_restore_application_service.py",
-  "src/interview_assistant/application/session_shutdown_application_service.py",
-  "src/interview_assistant/application/runtime_presentation.py",
-  "src/interview_assistant/application/interview_application.py",
-  "tests/typecheck/application_boundary.py",
   "src/interview_assistant/application/startup_application_service.py",
-  "src/interview_assistant/application/session_shutdown_contracts.py",
-  "src/interview_assistant/application/session_preparation_retention.py",
-  "src/interview_assistant/application/session_start_retirement.py",
-  "src/interview_assistant/storage/session_start_proof.py",
-  "src/interview_assistant/application/session_shutdown_end_ports.py",
   "src/interview_assistant/application/answer_preparation_ports.py",
-  "src/interview_assistant/application/answer_route_audit.py",
-  "src/interview_assistant/application/answer_terminal_persistence.py",
-  "src/interview_assistant/application/answer_writer_recovery.py",
-  "src/interview_assistant/ui/diagnostic_dialog.py",
 ]
 
 # ONNX exposes its documented C extension API through top-level re-exports.

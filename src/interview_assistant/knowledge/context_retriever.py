@@ -22,6 +22,7 @@ from ..domain import Evidence, RetrievalBundle
 from .chunker import TextChunk, card_heading_tokens, chunk_sections
 from .context_pack import ContextPack
 from .context_semantic_candidates import ContextSemanticCandidateAdapter
+from .project_registry import targets_other_employer
 from .query_alias_rules import (
     MAX_QUERY_ALIAS_QUERY_CHARACTERS,
     contains_retrieval_term,
@@ -392,6 +393,12 @@ class ContextPackRetriever:
         self._fact_keys = {
             item.evidence_id: _evidence_fact_key(item) for item in self._chunks
         }
+        # Count each selectable fact once, using the same body units as the
+        # ranked prefix. Markdown headings can outweigh short factual records.
+        body_lengths = {}
+        for item in self._chunks:
+            body_lengths.setdefault(self._fact_keys[item.evidence_id], len(item.text))
+        self._half_body_target = (sum(body_lengths.values()) + 1) // 2
         self._legacy_topic_spans: dict[str, list[tuple[int, int]]] = {}
         self._legacy_topic_chunks: dict[str, list[Evidence]] = {}
         self._scoped_navigation: tuple[tuple[_MarkdownSection, tuple[int, ...], tuple[TopicOwner, ...]], ...] = ()
@@ -477,7 +484,7 @@ class ContextPackRetriever:
             for term in (*rule.query_forms, *rule.clause_domain_any, *rule.clause_conflicts_any)
         )
         # The first implementation scanned every chunk for every question.
-        # That is acceptable for a small resume, but the Lenovo pack contains
+        # That is acceptable for a small resume, but a large pack can contain
         # thousands of bounded chunks and the controller must be able to hand
         # relevant evidence to DeepSeek before the formal request starts.  A
         # compact inverted index keeps the same lexical scoring semantics
@@ -769,8 +776,8 @@ class ContextPackRetriever:
     async def retrieve_half_pack(self, query: str, leading: tuple[Evidence, ...],
                                  alternate_order: tuple[Evidence, ...] = (), *,
                                  minimum_leading: int | None = None) -> tuple[Evidence, ...]:
-        """Keep the ordinary count prefix, expanding toward half of the pack's text."""
-        if not leading:
+        """Keep ranked leads when present and fill to half even for weak matches."""
+        if not self._chunks or not query.strip() or self._is_hard_negative(query):
             return ()
         return await _run_retrieval(self._select_half_pack, query, leading, alternate_order, minimum_leading)
 
@@ -781,7 +788,7 @@ class ContextPackRetriever:
     def _select_half_pack(self, query: str, leading: tuple[Evidence, ...],
                           alternate_order: tuple[Evidence, ...] = (),
                           minimum_leading: int | None = None) -> tuple[Evidence, ...]:
-        target = (len(self.pack.text) + 1) // 2
+        target = self._half_body_target
         leading_floor = len(leading) if minimum_leading is None else min(len(leading), minimum_leading)
         selected: list[Evidence] = []
         seen = set()
@@ -1499,7 +1506,10 @@ class ContextPackRetriever:
         # Keep the existing deny gate for multiline queries. The compact
         # display form must never be used to establish a positive match.
         normalized = _query_label(str(query or "").lower())
-        return bool(normalized) and any(term in normalized for term in self._hard_negatives)
+        return bool(normalized) and (
+            any(term in normalized for term in self._hard_negatives)
+            or targets_other_employer(normalized, self.pack.employer_names)
+        )
 
     def _index_core_profile(self) -> tuple[
         tuple[tuple[float, Evidence, TopicOwner], ...], tuple[tuple[float, Evidence, TopicOwner], ...]
@@ -1568,7 +1578,7 @@ def _render_context_anchor(
 ) -> str:
     lines = [
         "<LOCAL_CONTEXT_INDEX>",
-        "完整 Codex 资料包保存在本机，不会被本索引替代或删除。",
+        "完整资料包保存在本机，不会被本索引替代或删除。",
         "以下只是章节导航；候选人个人事实必须以本题提供的 CONTEXT_PACK 原文片段为准。",
     ]
     if digest:

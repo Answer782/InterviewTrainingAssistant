@@ -19,6 +19,7 @@ from zipfile import _ECD_ENTRIES_TOTAL, _ECD_SIZE, BadZipFile, ZipFile, _EndRecD
 from numpy.lib import format as numpy_format
 
 from ..paths import MAX_REGISTERED_PROJECTS, is_portable_project_id, portable_zip_member_path
+from .fact_review import FactReview, FactReviewBuilder
 from .material_import_cache import (
     IMPORT_MARKER,
     IMPORT_PREFIX,
@@ -422,7 +423,7 @@ def _audit_digest(digest: object) -> str:
 
 
 def check_declared_source_material(root: Path, project_id: str, manifest: dict, library, *,
-                                   require_archive_paths: bool = False) -> None:
+                                   require_archive_paths: bool = False) -> FactReview | None:
     """Check declared project-local provenance before accepting a publication."""
     quality = manifest.get("fact_quality", {})
     # Earlier packs may have no source-audit sidecars or declarations.
@@ -480,6 +481,7 @@ def check_declared_source_material(root: Path, project_id: str, manifest: dict, 
                 raise ValueError("source digest or byte count mismatch")
             source_ids.add(source_id)
         fact_ids = set()
+        review = FactReviewBuilder()
         for line in ledger.splitlines():
             if not line.strip():
                 continue
@@ -492,11 +494,13 @@ def check_declared_source_material(root: Path, project_id: str, manifest: dict, 
                     or not isinstance(fact.get("source_id"), str) or fact["source_id"] not in source_ids):
                 raise ValueError("invalid fact identity or source")
             fact_ids.add(fact_id)
+            review.add(fact)
         if "fact_count" in quality and (type(quality["fact_count"]) is not int or quality["fact_count"] != len(fact_ids)):
             raise ValueError("fact count mismatch")
         known_evidence = source_ids | fact_ids
         if any(evidence not in known_evidence for entry in library._entries() for evidence in entry.evidence_ids):
             raise ValueError("unresolved card evidence")
+        return review.finish(documents["conflict_report"])
     except _AuditArchivePathError:
         raise
     except (OSError, ValueError, RecursionError) as exc:

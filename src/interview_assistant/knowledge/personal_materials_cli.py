@@ -148,6 +148,8 @@ def main(argv=None):
             prepared = _prepare(args.source.absolute(), args.models.absolute())
             report = {"status": "validated", "project_id": prepared.context.project_id,
                       "pack_epoch": prepared.pack_epoch, "pack_fingerprint": prepared.material_fingerprint}
+            if prepared.fact_review is not None:
+                report["fact_review"] = asdict(prepared.fact_review)
             if args.operation == "check":
                 cases = asyncio.run(check_prepared_pack(prepared, args.question, passage_model_root=args.models))
                 report["cases"] = [asdict(case) for case in cases]

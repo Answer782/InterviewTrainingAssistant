@@ -249,14 +249,32 @@ def _trial(
         store.clear(scope)
 
 
+def _enough_margin(trials: list[CapacityTrial], profile: CapacityProfile) -> bool:
+    # A larger byte budget can also demonstrate the standard tier only when
+    # it actually exercised the same number of frames and both text limits.
+    return len(trials) == _TRIALS_PER_PROFILE and all(
+        trial.result == "passed"
+        and trial.captured_images == profile.image_count
+        and trial.transcript_records >= profile.transcript_records
+        and trial.transcript_bytes >= profile.transcript_bytes
+        and trial.tested_payload_bytes >= profile.image_bytes
+        and trial.min_available_bytes >= _RECOMMENDED_FREE_RAM
+        and trial.max_capture_seconds <= 1.5
+        and trial.captured_bytes <= profile.image_bytes * 3 // 4
+        and trial.largest_image_bytes * profile.image_count <= profile.image_bytes
+        for trial in trials
+    )
+
+
 def benchmark_capacity(
     capture: Callable[[], NativeFrame],
     *,
     stop_requested: Callable[[], bool] = lambda: False,
     sample_memory: Callable[[], LocalMemory] = windows_memory_sample,
     clock: Callable[[], float] = perf_counter,
+    detailed: bool = False,
 ) -> CapacityReport:
-    """Repeat the profiles against the current source; retain only measurements."""
+    """Stop after a verified recommendation or repeat every tier in detailed mode."""
     baseline = width = height = sample_png_bytes = 0
     trials: list[CapacityTrial] = []
     try:
@@ -293,14 +311,17 @@ def benchmark_capacity(
             if all(trial.result == "passed" for trial in group):
                 passed.append(name)
                 profile = CAPACITY_PROFILES[name]
-                if all(
-                    trial.min_available_bytes >= _RECOMMENDED_FREE_RAM
-                    and trial.max_capture_seconds <= 1.5
-                    and trial.captured_bytes <= profile.image_bytes * 3 // 4
-                    and trial.largest_image_bytes * profile.image_count <= profile.image_bytes
-                    for trial in group
-                ):
+                if _enough_margin(group, profile):
                     eligible.append(name)
+                if not detailed:
+                    # The two eight-frame tiers differ only in their byte cap.
+                    # Keep the actual large trials in the details. Do not add
+                    # fictitious standard trials or extrapolate from one PNG.
+                    if name == "large" and _enough_margin(group, CAPACITY_PROFILES["standard"]):
+                        eligible.append("standard")
+                        break
+                    if name != "large" and eligible:
+                        break
         recommended = "standard" if "standard" in eligible else (eligible[0] if eligible else None)
         return CapacityReport(width, height, baseline, tuple(trials), passed[0] if passed else None, recommended,
                               sample_png_bytes=sample_png_bytes)

@@ -19,7 +19,7 @@ from .soundcard_recorder import (
     SoundCardRecorderCleanupError,
     close_soundcard_recorder,
     open_soundcard_recorder,
-    read_soundcard_block,
+    read_soundcard_frame,
     soundcard_com_thread,
     soundcard_failure,
 )
@@ -120,33 +120,32 @@ class SoundCardEndpointMicrophoneSource:
             raise EndpointIdentityError("No capture channels")
         return channels
 
-    async def list_devices(self, *, bounded=False, wait_current=None):
-        def read_endpoints():
-            microphones = self._microphones()
-            if not microphones:
-                return ()
-            ids = [mic.id for mic in microphones]
-            if len(set(ids)) != len(ids):
-                raise EndpointIdentityError("Ambiguous endpoint identity")
-            default = self._module().default_microphone()
-            default_endpoint_id = getattr(default, "id", None)
-            result = []
-            for mic in microphones:
-                identity = self.ID_PREFIX + mic.id
-                self._endpoint_id(identity)
-                result.append(AudioDevice(identity, mic.name, self.kind,
-                                          self.backend_name, 48_000,
-                                          self._channels(mic),
-                                          is_default=(mic.id == default_endpoint_id),
-                                          host_api="WASAPI"))
-            return tuple(result)
+    def _snapshot(self, microphones):
+        if not microphones:
+            return ()
+        ids = [mic.id for mic in microphones]
+        if len(set(ids)) != len(ids):
+            raise EndpointIdentityError("Ambiguous endpoint identity")
+        default = self._module().default_microphone()
+        default_endpoint_id = getattr(default, "id", None)
+        result = []
+        for mic in microphones:
+            identity = self.ID_PREFIX + mic.id
+            self._endpoint_id(identity)
+            result.append(AudioDevice(identity, mic.name, self.kind,
+                                      self.backend_name, 48_000,
+                                      self._channels(mic),
+                                      is_default=(mic.id == default_endpoint_id),
+                                      host_api="WASAPI"))
+        return tuple(result)
 
+    async def list_devices(self, *, bounded=False, wait_current=None):
         def enumerate_devices():
             # SoundCard initializes COM itself on its very first import.
             # The apartment needs to be explicit on subsequent worker calls.
             self._module()
             with soundcard_com_thread():
-                return read_endpoints()
+                return self._snapshot(self._microphones())
 
         if bounded:
             # The desktop reappearance check owns no recorder and must never
@@ -200,8 +199,8 @@ class SoundCardEndpointMicrophoneSource:
                     self._release_failed = True
                 raise EndpointCleanupError("Recorder release failed") from exc
 
-    async def start(self, sink, cancel, device_id=None, *, recognition_boundary=lambda: 0):
-        endpoint = self._endpoint_id(device_id)
+    async def start(self, sink, cancel, device_id=None, *, recognition_boundary=lambda: 0, select_current=None):
+        endpoint = self._endpoint_id(device_id) if select_current is None else None
         with self._lock:
             # Even an exited thread remains owned until stop/close acknowledges it.
             if self._thread is not None:
@@ -215,7 +214,7 @@ class SoundCardEndpointMicrophoneSource:
             self._state, self._error = "starting", ""
             thread = threading.Thread(
                 target=self._worker,
-                args=(sink, cancel, endpoint, device_id, generation, stop, opened, recognition_boundary),
+                args=(sink, cancel, endpoint, device_id, generation, stop, opened, recognition_boundary, select_current),
                 name="coreaudio-endpoint-microphone", daemon=True)
             self._thread = thread
             try:
@@ -247,7 +246,7 @@ class SoundCardEndpointMicrophoneSource:
             stop.set()
             raise
 
-    def _worker(self, sink, cancel, endpoint, device_id, generation, stop, opened, recognition_boundary):
+    def _worker(self, sink, cancel, endpoint, device_id, generation, stop, opened, recognition_boundary, select_current):
         sequence = 0
         failures = 0
 
@@ -257,7 +256,15 @@ class SoundCardEndpointMicrophoneSource:
         try:
             while active():
                 try:
-                    matches = [mic for mic in self._microphones() if mic.id == endpoint]
+                    microphones = self._microphones()
+                    if endpoint is None:
+                        # Only the first open may resolve the current route.
+                        # Retries remain bound to the endpoint it confirmed.
+                        device_id = select_current(self._snapshot(microphones))
+                        if not device_id:
+                            raise MicrophoneEndpointUnavailable("Confirmed microphone endpoint absent")
+                        endpoint = self._endpoint_id(device_id)
+                    matches = [mic for mic in microphones if mic.id == endpoint]
                     if not matches:
                         raise MicrophoneEndpointUnavailable("Confirmed microphone endpoint absent")
                     if len(matches) != 1:
@@ -278,7 +285,8 @@ class SoundCardEndpointMicrophoneSource:
                         while active():
                             boundary = recognition_boundary()
                             read_started_at_ns = time.monotonic_ns()
-                            samples, discontinuity, capture_qpc, native_gap = read_soundcard_block(recorder, numframes=960)
+                            samples, discontinuity, capture_qpc, native_gap, native = read_soundcard_frame(
+                                recorder, numframes=960)
                             captured_at_ns = time.monotonic_ns()
                             # A newer recognition task must make its own
                             # decision using the actual hardware-packet bounds.
@@ -300,7 +308,7 @@ class SoundCardEndpointMicrophoneSource:
                                                 read_started_at_monotonic_ns=read_started_at_ns,
                                                 capture_discontinuity=discontinuity,
                                                 capture_qpc_bounds_ns=capture_qpc,
-                                                native_capture_gap=native_gap))
+                                                native_capture_gap=native_gap, has_device_pcm=native))
                                 sequence += 1
                                 failures = 0
                 except EndpointCleanupError:
@@ -313,7 +321,7 @@ class SoundCardEndpointMicrophoneSource:
                             break
                         if self._capture_failure is None:
                             self._capture_failure = soundcard_failure(exc, "open")
-                        if not opened.is_set() and isinstance(exc, EndpointIdentityError):
+                        if not opened.is_set() and (endpoint is None or isinstance(exc, EndpointIdentityError)):
                             # Initial selection must be reconfirmed by its caller.
                             self._state, self._error = "failed", type(exc).__name__
                             break

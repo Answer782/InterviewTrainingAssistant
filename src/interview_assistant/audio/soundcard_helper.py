@@ -27,7 +27,7 @@ from .soundcard_recorder import (
     SoundCardRecorderCleanupError,
     close_soundcard_recorder,
     open_soundcard_recorder,
-    read_soundcard_block,
+    read_soundcard_frame,
     soundcard_failure,
 )
 
@@ -258,7 +258,7 @@ def _soundcard_capture_process(
                     )
                     break
 
-                samples, _, _, _ = read_soundcard_block(recorder, numframes=960)
+                samples, _, _, _, native = read_soundcard_frame(recorder, numframes=960)
                 values = np.asarray(samples, dtype=np.float32)
                 # A STOP may have arrived while the native record call was
                 # blocked.  Poll before publishing the returned buffer so it is
@@ -282,6 +282,7 @@ def _soundcard_capture_process(
                         "generation": generation,
                         "sequence": sequence,
                         "samples": values.copy(),
+                        "has_device_pcm": native,
                         "sample_rate": 48_000,
                         "channels": channels,
                         "device_id": f"soundcard-loopback:{endpoint_id}",

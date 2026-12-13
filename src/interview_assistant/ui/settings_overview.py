@@ -17,9 +17,9 @@ from PySide6.QtWidgets import (
 )
 
 from ..session.speaker_transcripts import TranscriptSpeaker
-from .dialog_geometry import ActionRows, ReadableColumn, show_with_short_feedback
-from .settings_controls import settings_note
+from .dialog_geometry import ActionRows, ReadableColumn
 from .theme import refresh_widget_property
+
 
 @dataclass(frozen=True)
 class _Check:
@@ -35,6 +35,10 @@ def check_inputs(row: str, settings) -> tuple:
         return (settings.active_project_id,)
     if row == "answer":
         return settings.deepseek_model, settings.deepseek_answer_thinking_mode
+    if row == "answer_image":
+        effort = (settings.deepseek_answer_thinking_mode if settings.screenshot_follow_answer_options
+                  else settings.screenshot_reasoning_effort)
+        return settings.deepseek_model, effort
     if row.startswith("asr_"):
         project = settings.active_project_id
         endpoint = settings.microphone_device_id if row == "asr_candidate" else settings.loopback_device_id
@@ -70,6 +74,9 @@ class PreflightChecks(QObject):
         if check is not None and check.inputs == check_inputs(row, settings):
             return check.ready, f"{check.message} · {check.checked_at}"
         return False, "配置已变更，请重新检查" if row in self._checks else "尚未检查"
+
+    def attempted(self, row: str) -> bool:
+        return row in self._checks
 
     def set_phone(self, status: str = "", viewer_ready: bool = False, controller_ready: bool = False) -> None:
         state = status, viewer_ready, controller_ready
@@ -150,44 +157,13 @@ class PreflightOverview(QGroupBox):
         layout = ReadableColumn(self)
         layout.setContentsMargins(12, 10, 12, 12)
         layout.setSpacing(7)
-        instructions = (
-            "准备材料。收集你的简历、项目说明，以及能证明你做过哪些工作的代码或报告。",
-            "请 AI 整理。导出 AI 提示词和虚构示例 ZIP，连同你的材料一起交给 AI。",
-            "核对并导入。照原材料核对 AI 写的内容。如需在本机生成成品，按制作说明操作。"
-            "用「管理本地资料包」导入成品，选中项目后点「保存」。",
-            "到「云服务与密钥」保存配置，试音后点「开始本场」。手机可稍后连接。",
-        )
-        steps = settings_note("\n".join(f"{index}. {text}" for index, text in enumerate(instructions, 1)), self)
-        steps.setObjectName("preflightWalkthrough")
-        steps.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        steps.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
-        show_steps = not dict(projects()).get(settings().active_project_id)
-        walkthrough = QPushButton("收起新手步骤" if show_steps else "展开新手步骤", self)
-        walkthrough.setObjectName("preflightWalkthroughToggle")
-        walkthrough.setCheckable(True)
-        walkthrough.setChecked(show_steps)
-        walkthrough.setAutoDefault(False)
-        guide_actions = ActionRows()
-        guide_actions.addWidget(walkthrough)
-
-        def toggle_walkthrough(expanded: bool) -> None:
-            walkthrough.setText("收起新手步骤" if expanded else "展开新手步骤")
-            if expanded:
-                show_with_short_feedback(steps)
-            else:
-                steps.hide()
-
-        walkthrough.toggled.connect(toggle_walkthrough)
         if open_guide is not None:
             guide = QPushButton("导出提示词与示例", self)
             guide.setObjectName("preflightOpenGuide")
             guide.setToolTip("查看制作说明、导出 AI 提示词及示例 ZIP")
             guide.setAutoDefault(False)
             guide.clicked.connect(open_guide)
-            guide_actions.addWidget(guide)
-        layout.addLayout(guide_actions)
-        layout.addWidget(steps, alignment=Qt.AlignmentFlag.AlignTop)
-        steps.setVisible(show_steps)
+            layout.addWidget(guide, alignment=Qt.AlignmentFlag.AlignLeft)
 
         def open_project():
             if prepare_project is not None and settings().active_project_id not in dict(projects()):
@@ -270,21 +246,30 @@ class PreflightOverview(QGroupBox):
         if candidate_off:
             microphone = True, "已关闭本人收音"
         else:
-            microphone = self._audio_hint(microphone, "选择你自己说话用的麦克风，再试音。")
-        loopback = self._audio_hint(loopback, "选择播放会议声音的 Windows 输出（回环），再试音。")
+            microphone = self._audio_hint(microphone, "选择你自己说话用的麦克风，再试音。", check="asr_candidate")
+        loopback = self._audio_hint(loopback, "选择播放会议声音的 Windows 输出（回环），再试音。",
+                                    check="asr_interviewer")
 
         answer = (self._checks.compatible_answer(settings) if self._checks.compatible_answer is not None
                   and (settings.answer_provider_profile or settings.screenshot_answer_provider_profile)
                   else self._checks.result("answer", settings))
+        if not settings.answer_provider_profile and not settings.screenshot_answer_provider_profile:
+            image = self._checks.result("answer_image", settings)
+            # Image testing is opt-in. Its last failure must stay visible when a
+            # later automatic text-only check succeeds.
+            if self._checks.attempted("answer_image"):
+                answer = answer[0] and image[0], f"文字 {answer[1]} · 看图 {image[1]}"
+            else:
+                answer = answer[0], f"文字 {answer[1]} · 看图未测（可选）"
         if not settings.deepseek_external_enabled:
             answer = True, "已关闭云端答题"
         elif not answer[0]:
             action = ("保存答题服务密钥后，点对应的模型自测。"
                       if settings.answer_provider_profile or settings.screenshot_answer_provider_profile
-                      else "保存 DeepSeek 密钥后，打开本机检查即可自动自测。")
+                      else "保存密钥后进入云服务页，自动自测文字（可能计费）。")
             answer = False, f"{answer[1]}。{action}"
 
-        asr = False, "尚未填写语音地址。到「云服务与密钥」填写后点「保存」。"
+        asr = False, "尚未填写语音地址。到「云服务与模型」填写后点「保存」。"
         if settings.cloud_asr_endpoint:
             interviewer = self._checks.result("asr_interviewer", settings)
             candidate = self._checks.result("asr_candidate", settings)
@@ -324,7 +309,12 @@ class PreflightOverview(QGroupBox):
         for row, (ready, message) in values.items():
             button, label = self._rows[row]
             label.setText(message)
-            refresh_widget_property(label, "state", "success" if ready else None)
+            state = "success" if ready else None
+            if not ready and ("待试音" in message or "尚未验证" in message):
+                state = "warning"
+            if not ready and any(note in message for note in ("失败", "未通过", "不可用")):
+                state = "danger"
+            refresh_widget_property(label, "state", state)
             button.setEnabled(row not in {"project", "asr", "answer"} or phase == "stopped")
             button.setVisible(expanded or not ready)
             label.setVisible(expanded or not ready)
@@ -333,8 +323,9 @@ class PreflightOverview(QGroupBox):
         self._expand.setVisible(bool(count))
         self._expand.setText(f"{'收起' if expanded else '展开'}已就绪项（{count}）")
 
-    @staticmethod
-    def _audio_hint(status: tuple[bool, str], prompt: str) -> tuple[bool, str]:
+    def _audio_hint(self, status: tuple[bool, str], prompt: str, *, check: str) -> tuple[bool, str]:
         ready, message = status
-        return (ready, f"{message} · 用试音确认是否收到声音" if ready else
-                f"{message}。{prompt}")
+        if not ready:
+            return False, f"{message}。{prompt}"
+        passed, _ = self._checks.result(check, self._settings())
+        return passed, f"{message} · " + ("试音已通过" if passed else "待试音")

@@ -41,22 +41,24 @@ WEB_THEME_VARIABLES = f":root {{ color-scheme: light; {_css_variables()} }}"
 
 
 # Qt has its own palette: changing desktop colours must not recolour mobile A/B.
+_LIGHT_STATUS = {"success": "#11613c", "warning": "#754c09", "danger": "#982936"}
+
 DESKTOP_COLORS = {
-    **COLORS,
+    **COLORS, **_LIGHT_STATUS,
     "canvas": "#FAF3E9", "surface": "#FFFEFA",
     "surface_muted": "#EDEEE5", "surface_strong": "#E1E5D9",
     "border": "#D9D9CB", "border_strong": "#A8703F",
     "text": "#34392C", "text_muted": "#5C614D",
     "control": "#5C614D", "control_hover": "#4E5341",
     "control_pressed": "#414636", "selection": "#A8703F",
-    "selection_soft": "#A8703F", "focus": "#A8703F",
+    "selection_soft": "#89562B", "focus": "#A8703F",
 }
 
 
 DESKTOP_PALETTES = {
     "warm": DESKTOP_COLORS,
     "mist_blue": {
-        **COLORS,
+        **COLORS, **_LIGHT_STATUS,
         "canvas": "#EDF4FA", "surface": "#F7FAFD",
         "surface_muted": "#E1EBF5", "surface_strong": "#D4E2F0",
         "border": "#B1C3D5", "border_strong": "#54728E",
@@ -65,7 +67,7 @@ DESKTOP_PALETTES = {
         "control_pressed": "#233D55", "selection": "#466A8C",
         "selection_soft": "#466A8C", "focus": "#426B91",
     },
-    "slate": {**COLORS, "selection_soft": COLORS["control"]},
+    "slate": {**COLORS, **_LIGHT_STATUS, "border_strong": "#717983", "selection_soft": COLORS["control"]},
 }
 
 
@@ -121,9 +123,7 @@ def _two_color_palette(base: str, accent: str) -> dict[str, str]:
         "control_pressed": control_state(0.14), "button_text": ink,
         "selection": accent, "selection_soft": accent, "on_accent": on_accent,
         "selection_outline": edge,
-        "success": "#b7f4c3" if dark else COLORS["success"],
-        "warning": "#ffe1a2" if dark else COLORS["warning"],
-        "danger": "#ffc9c9" if dark else COLORS["danger"],
+        **({"success": "#83edb0", "warning": "#ffda86", "danger": "#ffa9ae"} if dark else _LIGHT_STATUS),
     }
 
 
@@ -165,12 +165,6 @@ def desktop_stylesheet(scheme: str, chinese: str = DEFAULT_CHINESE_FONT, english
     progress_fill = next(tone for weight in range(21)
                          if color_contrast((tone := _blend(colors["selection"], colors["text"], weight / 20)),
                                            progress_track) >= 3)
-    capture_status = {
-        state: next(tone for weight in range(21)
-                    if color_contrast((tone := _blend(colors[state], colors["text"], weight / 20)),
-                                      colors["canvas"]) >= 4.5)
-        for state in ("success", "warning", "danger")
-    }
     return f"""
 QMainWindow, QDialog, QWidget {{
     color: {colors['text']};
@@ -258,11 +252,9 @@ QListWidget#settingsNavigation::item:selected:disabled {{
 QLabel[muted="true"] {{ color: {colors['text_muted']}; }}
 QLabel[state="success"], QTextEdit[state="success"] {{ color: {colors['success']}; font-weight: 700; }}
 QPushButton#sessionPhoneConnection[state="success"]:enabled {{ color: {colors['success']}; }}
+QPushButton#sessionPhoneConnection[state="success"], QPushButton#endSession {{ font-weight: 700; }}
 QLabel[state="warning"] {{ color: {colors['warning']}; font-weight: 700; }}
 QLabel[state="danger"], QTextEdit[state="danger"] {{ color: {colors['danger']}; font-weight: 700; }}
-QLabel#captureProtectionStatus[state="success"] {{ color: {capture_status['success']}; }}
-QLabel#captureProtectionStatus[state="warning"] {{ color: {capture_status['warning']}; }}
-QLabel#captureProtectionStatus[state="danger"] {{ color: {capture_status['danger']}; }}
 QGroupBox {{
     border: 1px solid {colors['border']};
     border-radius: 8px;
@@ -277,6 +269,7 @@ QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit, QTextBrowser, QComboBox,
     color: {colors['text']};
     border: 1px solid {colors['border']};
     border-radius: 6px;
+    placeholder-text-color: {colors['text_muted']};
     selection-background-color: {colors['selection_soft']};
     selection-color: {on_accent};
 }}
@@ -335,20 +328,26 @@ QLabel[unsaved="true"] {{
 }}
 QCheckBox[unsaved="true"]::indicator {{ border-color: {colors['danger']}; }}
 QAbstractSpinBox[fontSizeStepper="true"][unsaved="true"] {{ border-color: {colors['border']}; }}
+*[searchResult="true"] {{ background-color: {colors['surface_strong']}; border-color: {colors['focus']}; }}
+QListWidget#settingsMatches {{ background: {colors['surface']}; border: 1px solid {colors['focus']}; }}
+QListWidget#settingsMatches::item {{ padding: 4px 8px; }}
 QPlainTextEdit, QTextBrowser {{ padding: 7px; font-size: {size + 3}px; font-weight: 600; }}
 QTextBrowser#projectPackGuidePage {{ border: 0; border-radius: 0; padding: 0; font-size: {size}px; font-weight: 400; }}
-QTextBrowser#projectPackGuidePage QScrollBar:vertical {{
-    background: {colors['surface_muted']}; width: 10px; margin: 3px 1px; border-radius: 4px;
-}}
-QTextBrowser#projectPackGuidePage QScrollBar::handle:vertical {{
-    background: {control_outline}; min-height: 24px; border-radius: 4px;
-}}
-QTextBrowser#projectPackGuidePage QScrollBar::add-line:vertical,
-QTextBrowser#projectPackGuidePage QScrollBar::sub-line:vertical {{ height: 0; }}
-QTextBrowser#projectPackGuidePage QScrollBar::add-page:vertical,
-QTextBrowser#projectPackGuidePage QScrollBar::sub-page:vertical {{ background: transparent; }}
+QScrollBar {{ background: {colors['surface_muted']}; }}
+QScrollBar:vertical {{ width: 14px; margin: 2px; }}
+QScrollBar:horizontal {{ height: 14px; margin: 2px; }}
+QTextBrowser#projectPackGuidePage QScrollBar:vertical {{ width: 10px; margin: 3px 1px; }}
+QScrollBar::handle {{ background: {control_outline}; border-radius: 4px; }}
+QScrollBar::handle:vertical {{ min-height: 24px; }}
+QScrollBar::handle:horizontal {{ min-width: 24px; }}
+QScrollBar::handle:hover {{ background: {colors['text_muted']}; }}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
+QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QTextBrowser#sessionAnswer {{ border-radius: 11px; }}
 QPlainTextEdit#sessionTranscript {{ background: {colors['surface_muted']}; }}
+QPlainTextEdit#currentQuestion {{ padding: 0; border: none; background: transparent; min-height: 0; }}
+QPushButton#endSession:enabled:!pressed {{ color: {colors['danger']}; border-color: {colors['danger']}; }}
 QPushButton {{
     min-height: 30px;
     padding: 4px 10px;
@@ -367,7 +366,7 @@ QPushButton[primary="true"]:hover {{ background: {colors['control_hover']}; }}
 QPushButton[primary="true"]:pressed {{ background: {colors['control_pressed']}; }}
 QPushButton:focus {{ border-color: {colors['text']}; }}
 QPushButton:disabled {{ background: {colors['surface_strong']}; color: {colors['text_muted']}; border-color: {colors['border']}; }}
-QPushButton[timeStep="true"] {{ min-height: 28px; padding: 0 2px; }}
+QPushButton[timeStep="true"] {{ min-height: 28px; padding: 0 2px; font-weight: 700; }}
 QPushButton[topicButton="true"] {{ border-width: 2px; padding: 3px 9px; }}
 QPushButton[topicButton="true"]:checked {{ border-color: {colors['focus']}; }}
 QProgressBar {{
@@ -387,6 +386,8 @@ QProgressBar[qwenPreparation="true"] {{
 QProgressBar[qwenPreparation="true"]::chunk {{ background: {progress_fill}; }}
 QStatusBar {{ background: {colors['surface_muted']}; color: {colors['text_muted']}; border-top: 1px solid {colors['border']}; }}
 QSplitter::handle {{ background: {colors['border']}; height: 2px; }}
+QSplitter#readingSplitter::handle {{ height: 5px; }}
+QSplitter#readingSplitter::handle:hover {{ background: {colors['focus']}; }}
 QMenu {{ background: {colors['surface']}; color: {colors['text']}; border: 1px solid {colors['border']}; }}
 QMenu::item:selected {{ background: {colors['selection']}; color: {on_selection}; }}
 """

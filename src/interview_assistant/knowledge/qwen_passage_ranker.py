@@ -9,6 +9,7 @@ import re
 from multiprocessing import get_context
 from pathlib import Path
 import socket
+import ssl
 import subprocess
 from tempfile import NamedTemporaryFile
 from threading import Event, Lock
@@ -46,6 +47,16 @@ _UNPUNCTUATED_TAIL_BYTES = 384
 _MODEL_ERRORS = (OSError, RuntimeError, ValueError, MemoryError, httpx.HTTPError)
 _GPU_DEVICE = re.compile(r"^\s+((?:Vulkan|CUDA)\d+):")
 _QUERY_PROFILES = ((1000, 1024, 768), (3000, 4096, 4096), (6000, 8192, 8192))
+# The pinned causal embedding runtime can process a long query in several
+# batches. Allocating a whole 8192-token GPU batch can spill even a short
+# question into shared RAM. Keep the context intact, including its last token.
+_GPU_BATCH_LIMIT = 2048
+
+
+def _loopback_context():
+    # HTTPX otherwise loads a public CA bundle synchronously for every local
+    # HTTP query. Only the fixed loopback endpoint uses this empty trust store.
+    return ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 
 
 def qwen_query_profile(characters: int) -> tuple[int, int, int]:
@@ -106,6 +117,7 @@ class QwenPassageRanker:
         self._endpoint = endpoint
         self._owns_process = endpoint is None or owns_endpoint
         self._build_index = build_index
+        self._wait_for_index = True
         self._use_gpu = use_gpu
         self._query_character_limit = query_character_limit
         self._query_wait_seconds = query_wait_seconds
@@ -145,7 +157,8 @@ class QwenPassageRanker:
             await asyncio.to_thread(self._close_process)
         return ready
 
-    async def warm_pack(self) -> bool:
+    async def warm_pack(self, *, wait_for_index: bool = True) -> bool:
+        self._wait_for_index = wait_for_index
         self.start()
         await self._loading
         return self._index is not None
@@ -169,16 +182,21 @@ class QwenPassageRanker:
         index = self._prepare()
         if index is None:
             return None
-        rows, texts = [], []
-        for row, item in enumerate(self._retriever._chunks):
-            for offset in range(320, len(item.text) - 80, 320):
-                rows.append(row)
-                texts.append(f"{passage_title(item)}\n{item.text[offset:offset + 400]}")
-            if len(rows) >= _MAX_TAIL_VIEWS:
-                break
-        if rows:
-            self._tails = (np.asarray(rows[:_MAX_TAIL_VIEWS], dtype=np.int32),
-                           self._tail_vectors(tuple(texts[:_MAX_TAIL_VIEWS])))
+        # GTE accepts 192 tokens, including the heading. Cover the gap before
+        # the former 320-character offset and the final (possibly short) fact.
+        chunks = self._retriever._chunks
+        views = [(row, offset) for row, item in enumerate(chunks)
+                 for offset in range(144, len(item.text) - 16, 144)]
+        if views:
+            # Spread a bounded cache across the entire pack, not just its first pages.
+            if len(views) > _MAX_TAIL_VIEWS:
+                views = [views[i] for i in np.linspace(0, len(views) - 1, _MAX_TAIL_VIEWS, dtype=int)]
+            texts = tuple(f"{passage_title(chunks[row])[:24]}\n{chunks[row].text[offset:offset + 400]}"
+                          for row, offset in views)
+            vectors = self._tail_vectors(texts)
+            self._check_stop()
+            self._tails = (np.asarray([row for row, _ in views], dtype=np.int32), vectors)
+            self._retriever._tail_views = self._tails
         return index
 
     def _tail_vectors(self, texts: tuple[str, ...]) -> np.ndarray:
@@ -251,6 +269,10 @@ class QwenPassageRanker:
         digest = sha256(f"qwen4b-v1:{QWEN_WEIGHTS_SHA256}:{identity}".encode()).hexdigest()
         cache = self._index_root / "indexes" / f"{digest}.npz"
         if not self._build_index:
+            # A standby worker is launched only after publication. If the file
+            # was removed or corrupted, no producer remains to satisfy a wait.
+            if not self._wait_for_index:
+                return self._load_cached_index(cache, identity, source_ids)
             return self._wait_for_cached_index(cache, identity, source_ids)
         self.index_files.add(cache)
         cached = self._load_cached_index(cache, identity, source_ids)
@@ -362,7 +384,7 @@ class QwenPassageRanker:
     @staticmethod
     def _connect(port: int, token: str) -> httpx.Client:
         return httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=30,
-                            trust_env=False, headers={"Authorization": f"Bearer {token}"})
+                            trust_env=False, verify=_loopback_context(), headers={"Authorization": f"Bearer {token}"})
 
     def _launch(self, weights: Path, server: Path, gpu_layers: str) -> bool:
         with socket.socket() as listener:
@@ -372,6 +394,8 @@ class QwenPassageRanker:
         secret = endpoint.token if endpoint is not None else uuid4().hex
         # Keep the per-slot context while reducing concurrent work on small CPUs.
         _, context, batch = self.query_profile
+        if gpu_layers != "0":
+            batch = min(batch, _GPU_BATCH_LIMIT)
         slots = 1 if self._logical_cpus <= 2 or context > 1024 else 4
         threads = str(self._logical_cpus)
         cpu_args = ("--threads", threads, "--threads-batch", threads) if slots == 1 else ()
@@ -462,7 +486,7 @@ class QwenPassageRanker:
                 ranking = np.argsort(-(semantic + 0.20 * retriever._specific_terms(query)), kind="stable")
                 return QwenQueryRanking(tuple(retriever._chunks[i] for i in ranking), float(semantic[ranking[0]]))
         except (TimeoutError, httpx.TimeoutException):
-            _LOG.debug("Qwen query exceeded the local wait limit")
+            self._query_timed_out()
             return None
         except MemoryError:
             await self._disable_after_memory_error()
@@ -471,9 +495,12 @@ class QwenPassageRanker:
             _LOG.debug("Qwen query skipped: %s", type(error).__name__)
             return None
 
+    def _query_timed_out(self) -> None:
+        _LOG.debug("Qwen query exceeded the local wait limit")
+
     async def _query_vector(self, query: str, *, client: httpx.Client, timeout: float) -> np.ndarray:
         async with httpx.AsyncClient(base_url=client.base_url, headers=client.headers,
-                                     timeout=timeout, trust_env=False) as search:
+                                     timeout=timeout, trust_env=False, verify=_loopback_context()) as search:
             response = await search.post("/v1/embeddings", json={"input": [_QUERY + query]})
             response.raise_for_status()
             return self._embedding_rows(response, 1)
@@ -574,9 +601,14 @@ class QwenPassageRanker:
 
     async def _disable_after_memory_error(self) -> None:
         if self._index is not None:
-            self._index, self._tails = None, None
+            self._release_index()
             _LOG.warning("Qwen ran out of memory; continuing with GTE for this scene")
             await asyncio.to_thread(self._close_process)
+
+    def _release_index(self) -> None:
+        if self._tails is not None and getattr(self._retriever, "_tail_views", None) is self._tails:
+            self._retriever._tail_views = None
+        self._index, self._tails = None, None
 
     def _close_process(self) -> None:
         with self._process_lock:
@@ -603,3 +635,4 @@ class QwenPassageRanker:
         await asyncio.to_thread(self._close_process)
         if self._loading is not None:
             await asyncio.gather(self._loading, return_exceptions=True)
+        self._release_index()

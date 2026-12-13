@@ -79,7 +79,7 @@ class AudioProbePanel(QWidget):
         if primary_code:
             self.status.setText(f"试音失败（{primary_code}）。清场未确认（{code}）。")
         elif code == "START-CONSENT-REQUIRED":
-            self.status.setText("请关闭试音，在「设置 → 云服务与密钥 → 使用授权」确认用途后再试。")
+            self.status.setText("请关闭试音，在「设置 → 云服务与模型 → 使用授权」确认用途后再试。")
         elif code == "ASR-AUDIO-PROBE-EMPTY":
             self.status.setText("试音窗口内未收到可用音频。请在提示开始采集后再说话或播放语音。")
         else:

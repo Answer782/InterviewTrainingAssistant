@@ -30,7 +30,7 @@ from .soundcard_recorder import (
     SoundCardRecorderCleanupError,
     close_soundcard_recorder,
     open_soundcard_recorder,
-    read_soundcard_block,
+    read_soundcard_frame,
     soundcard_com_thread,
 )
 from .soundcard_recorder import soundcard_failure as _soundcard_failure
@@ -348,7 +348,10 @@ class SoundCardLoopbackSource:
 
     @staticmethod
     def _list_devices_sync(sc) -> tuple[AudioDevice, ...]:
-        microphones = SoundCardLoopbackSource._loopback_microphones(sc)
+        return SoundCardLoopbackSource._snapshot(sc, SoundCardLoopbackSource._loopback_microphones(sc))
+
+    @staticmethod
+    def _snapshot(sc, microphones) -> tuple[AudioDevice, ...]:
         if not microphones:
             return ()
         endpoint_ids = tuple(str(getattr(microphone, "id", "")) for microphone in microphones)
@@ -553,31 +556,27 @@ class SoundCardLoopbackSource:
     async def start(
         self, sink: Callable[[AudioFrame], object], cancel: CancellationToken,
         device_id: str | None = None, *, wait_current=None,
+        select_current: Callable[[tuple[AudioDevice, ...]], str] | None = None,
     ) -> None:
         generation = self._reserve_start()
         try:
             if bool(getattr(cancel, "cancelled", False)):
                 raise asyncio.CancelledError
 
-            # This is intentionally the first native-facing step.  It returns
-            # only AudioDevice snapshots after a bounded worker/deadline; all
-            # selection below is pure event-loop data processing.
-            devices = await (self.list_devices() if wait_current is None
-                             else self.list_devices(wait_current=wait_current))
-            if wait_current is not None and not wait_current():
-                raise asyncio.CancelledError
-            self._ensure_start_current(generation, cancel)
-            selected = self._select_snapshot(devices, device_id)
-            self._ensure_start_current(generation, cancel)
-            endpoint_id = self._snapshot_endpoint_id(selected)
-            selected_device_id = selected.device_id
-            channels = int(selected.channels)
-            requested_id = str(device_id or "").strip()
-            if requested_id and not requested_id.startswith("soundcard-loopback:"):
-                self._legacy_selection_migrated = True
-            with self._state_lock:
-                self._helper_device_id = selected_device_id
-                self._helper_sink = sink
+            if select_current is not None:
+                if self._use_helper_process is not False or wait_current is not None:
+                    raise RuntimeError("Current selection requires the isolated session recorder")
+                selected = None
+            else:
+                devices = await (self.list_devices() if wait_current is None else self.list_devices(wait_current=wait_current))
+                if wait_current is not None and not wait_current():
+                    raise asyncio.CancelledError
+                self._ensure_start_current(generation, cancel)
+                selected = self._select_snapshot(devices, device_id)
+                self._ensure_start_current(generation, cancel)
+                with self._state_lock:
+                    self._helper_device_id = selected.device_id
+                    self._helper_sink = sink
 
             # SoundCard normally owns WASAPI/COM in a separate process; an
             # already isolated session worker explicitly selects its thread.
@@ -593,19 +592,18 @@ class SoundCardLoopbackSource:
             self._ensure_start_current(generation, cancel)
             if use_helper:
                 await self._start_helper_process(
-                    endpoint_id=endpoint_id,
-                    channels=channels,
+                    endpoint_id=self._snapshot_endpoint_id(selected),
+                    channels=selected.channels,
                     generation=generation,
                 )
             else:
                 self._start_in_process(
-                    endpoint_id=endpoint_id,
+                    selected=selected,
                     sink=sink,
                     stop=self._stop,
                     cancel=cancel,
-                    channels=channels,
-                    selected_device_id=selected_device_id,
                     generation=generation,
+                    select_current=select_current,
                 )
                 deadline = asyncio.get_running_loop().time() + HELPER_START_TIMEOUT_SECONDS
                 while not self._in_process_opened.is_set():
@@ -638,13 +636,12 @@ class SoundCardLoopbackSource:
     def _start_in_process(
         self,
         *,
-        endpoint_id: str,
+        selected: AudioDevice | None,
         sink: Callable[[AudioFrame], object],
         stop: threading.Event,
         cancel: CancellationToken,
-        channels: int,
-        selected_device_id: str,
         generation: int,
+        select_current,
     ) -> None:
         """Capture on one worker thread inside an already isolated process."""
 
@@ -657,26 +654,39 @@ class SoundCardLoopbackSource:
 
         def worker() -> None:
             try:
-                # Re-enumerate inside the same worker that creates/releases the
-                # synthetic recorder.  The parent only supplied endpoint_id;
-                # no SoundCard object obtained by the bounded probe crosses the
-                # event-loop/thread boundary.
+                # Native endpoint objects stay with the recorder thread.
                 import soundcard as sc
 
                 microphones = self._loopback_microphones(sc)
+                device = selected
+                if select_current is not None:
+                    # Use the recorder's own lookup for the current default
+                    # and identity. No native object leaves its owning thread.
+                    devices = self._snapshot(sc, microphones)
+                    device = self._select_snapshot(devices, select_current(devices))
+                    with self._state_lock:
+                        if not active():
+                            return
+                        self._helper_device_id = device.device_id
+                endpoint_id = self._snapshot_endpoint_id(device)
+                channels = device.channels
                 matches = tuple(item for item in microphones if str(item.id) == endpoint_id)
                 if not matches:
                     raise LoopbackEndpointUnavailable("loopback_endpoint_unavailable")
                 if len(matches) != 1:
                     raise RuntimeError("loopback_endpoint_identity_ambiguous")
                 microphone = matches[0]
+                if select_current is not None and min(2, int(microphone.channels)) != channels:
+                    raise LoopbackEndpointUnavailable("loopback_endpoint_changed")
+                if not active():
+                    return
                 with self._in_process_recorder(microphone, channels, generation, active=active) as recorder:
                     # Opening the native recorder, rather than thread.start(),
                     # grants readiness even when quiet playback has no frames.
                     opened.set()
                     while active():
                         read_started_at_ns = monotonic_ns()
-                        samples, discontinuity, capture_qpc, native_gap = read_soundcard_block(recorder, numframes=960)
+                        samples, discontinuity, capture_qpc, native_gap, native = read_soundcard_frame(recorder, numframes=960)
                         captured_at_ns = monotonic_ns()
                         values = np.asarray(samples, dtype=np.float32)
                         if not active():
@@ -688,7 +698,7 @@ class SoundCardLoopbackSource:
                                 values.copy(),
                                 48_000,
                                 channels,
-                                selected_device_id,
+                                device.device_id,
                                 captured_at_ns,
                                 datetime.now(UTC),
                                 capture_generation=generation,
@@ -696,6 +706,7 @@ class SoundCardLoopbackSource:
                                 capture_discontinuity=discontinuity,
                                 capture_qpc_bounds_ns=capture_qpc,
                                 native_capture_gap=native_gap,
+                                has_device_pcm=native,
                             )
                         )
                         self._sequence += 1
@@ -884,6 +895,7 @@ class SoundCardLoopbackSource:
                     int(event.get("captured_at_monotonic_ns", monotonic_ns()) or monotonic_ns()),
                     datetime.now(UTC),
                     capture_generation=event_generation,
+                    has_device_pcm=event.get("has_device_pcm", True) is True,
                 )
             )
             self._sequence += 1

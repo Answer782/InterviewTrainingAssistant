@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from ..paths import RuntimePaths
+    from .fact_review import FactReview
 
 from ..domain import ResumeProjectTopic
 from ..paths import MAX_REGISTERED_PROJECTS, is_portable_project_id
@@ -27,6 +28,53 @@ from .material_import_cache import MAX_COPY_BYTES, MAX_COPY_ENTRIES
 
 class PackRegistryError(ValueError):
     pass
+
+
+# Only an explicit job target is evidence of another employer. Bare industry
+# descriptions and references to earlier work must remain ordinary questions.
+_EMPLOYER_TARGET = re.compile(
+    r"(?:选择|应聘|加入|投递|面试)了?(?:来|去|在)?[“「]?"
+    r"([\w()（）·&.-]{1,64}公司)[”」]?"
+    r"(?=[\w()（）·&.-]{0,32}(?:岗位|职位|工程师|职务))"
+)
+_GENERIC_EMPLOYER = re.compile(
+    r"(?:(?:(?:我|你|咱|他|她)们?|贵|本|该|这|那|哪|前|原|上|之前|以前|现在|当前|曾经|当时)"
+    r"(?:的|一|个|家|任|所在|就职|实习|工作|面试|那|这)*"
+    r"|(?:一家|这家|那家|这种|这类|某家)\w*"
+    r"|大|小|中小|大型|上市|创业|初创|外资|民营|互联网|软件|硬件|芯片|半导体|金融|制造|咨询|医药)公司"
+)
+_EMPLOYER_SUFFIX = re.compile(r"(?:(?:股份)?有限(?:责任)?)?公司$")
+
+
+def manifest_employer_names(manifest: dict[str, object]) -> frozenset[str]:
+    """Use only the employer and reviewed abbreviations of this strict pack."""
+    routing = manifest.get("routing")
+    company = manifest.get("company")
+    if (not isinstance(company, str) or not company.strip() or not isinstance(routing, dict)
+            or str(routing.get("runtime_isolation", "")).strip().lower() != "strict"):
+        return frozenset()
+    name = "".join(company.casefold().split()).replace("（", "(").replace("）", ")")
+    stem = _EMPLOYER_SUFFIX.sub("", name)
+    names = {name, stem}
+    retrieval = manifest.get("retrieval")
+    anchors = retrieval.get("topic_anchors") if isinstance(retrieval, dict) else None
+    if isinstance(anchors, list):
+        names.update(term for anchor in anchors if isinstance(anchor, str)
+                     and len(term := anchor.strip().casefold()) >= 2 and term in stem)
+    return frozenset(names)
+
+
+def targets_other_employer(question: str, names: frozenset[str]) -> bool:
+    if not names or "公" not in question:
+        return False
+    text = "".join(question.casefold().split()).replace("（", "(").replace("）", ")")
+    for match in _EMPLOYER_TARGET.finditer(text):
+        target = match[1]
+        if _GENERIC_EMPLOYER.fullmatch(target):
+            continue
+        if target not in names and _EMPLOYER_SUFFIX.sub("", target) not in names:
+            return True
+    return False
 
 
 class ForeignSemanticIndex(PackRegistryError, RuntimeError):
@@ -210,6 +258,7 @@ class PreparedProjectPack:
     material_fingerprint: str = ''
     material_stat_fingerprint: str = ''
     manifest_epoch: str = ''
+    fact_review: FactReview | None = None
 
 
 class ProjectPackRegistry:
@@ -359,7 +408,11 @@ class ProjectPackRegistry:
         only a signal to call ``prepare`` again; it never authorizes reading a
         partially published pack into a live request.
         """
-        if not prepared.material_fingerprint:
+        return self.material_fingerprint_changed(project_id, prepared.material_fingerprint)
+
+    def material_fingerprint_changed(self, project_id: str, fingerprint: str) -> bool:
+        """Compare the full content without retaining a loaded pack between index jobs."""
+        if not fingerprint:
             return True
         version = self._local_version(project_id)
         if version:
@@ -368,9 +421,9 @@ class ProjectPackRegistry:
             current = read_local_catalog(self.paths).get('material_versions', {}).get(project_id, {})
             return current.get('active') != version or (
                 version_registry(self.paths, project_id, version)._project_material_fingerprint(project_id)
-                != prepared.material_fingerprint
+                != fingerprint
             )
-        return self._project_material_fingerprint(project_id) != prepared.material_fingerprint
+        return self._project_material_fingerprint(project_id) != fingerprint
 
     @staticmethod
     def _project_material_files(root: Path) -> list[tuple[Path, os.stat_result]]:
@@ -559,6 +612,7 @@ class ProjectPackRegistry:
                 _, _, _, metadata = read_semantic_rows(library.semantic_index_path)
                 semantic_encoder_options(metadata)
         manifest_data = manifest or {}
+        fact_review = None
         if publication:
             from .material_versions import check_declared_source_material
 
@@ -568,7 +622,7 @@ class ProjectPackRegistry:
                 raise PackRegistryError('正式候选清单缺少有效 pack_epoch。')
             if not re.fullmatch(r'[0-9a-f]{64}', declared_index):
                 raise PackRegistryError('正式候选清单缺少顶层语义索引哈希。')
-            check_declared_source_material(
+            fact_review = check_declared_source_material(
                 self.paths.project_root(project_id), project_id, manifest_data, library,
                 require_archive_paths=self._new_material_import,
             )
@@ -597,4 +651,5 @@ class ProjectPackRegistry:
         if context is not None:
             epoch = scoped_pack_epoch(epoch, has_declared_asr_aliases=bool(declared_epoch and context.asr_aliases))
             context = replace(context, pack_epoch=epoch)
-        return PreparedProjectPack(descriptor, context, library, epoch, manifest_epoch=declared_epoch)
+        return PreparedProjectPack(descriptor, context, library, epoch, manifest_epoch=declared_epoch,
+                                   fact_review=fact_review)

@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QTextBrowser, QToolTip, QWidget
 
 from interview_assistant.answer.markdown import render_answer, render_answer_blocks
 
-from ..desktop_palettes import DEFAULT_FONT_SIZE, desktop_font_families
+from ..desktop_palettes import DEFAULT_CHINESE_FONT, DEFAULT_FONT_SIZE, desktop_font_families
 
 
 _STARTING_BLANK_LINES = re.compile(r"^(?:[ \t]*(?:\r\n|\r|\n))+")
@@ -36,7 +36,7 @@ class AnswerDocumentView(QTextBrowser):
         self.set_appearance(DEFAULT_FONT_SIZE, 120, "system")
 
     def set_appearance(self, size: int, line_height: int, theme: str,
-                       chinese: str = "NSimSun", english: str = "") -> None:
+                       chinese: str = DEFAULT_CHINESE_FONT, english: str = "") -> None:
         self._appearance_changed = True
         families = desktop_font_families(chinese, english)
         font = QFont()

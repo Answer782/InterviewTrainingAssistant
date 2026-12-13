@@ -65,8 +65,15 @@ def current_pack_hints(pack, *, context: str = "", vocabulary=()) -> tuple[str, 
             terms.append(term.strip())
         if len(terms) >= 64:
             break
-    return (context or ("技术领域词表：" + "、".join(terms) if terms else ""))[:400], tuple(
-        (term, 3) for term in terms)
+    if not context and terms:
+        # Do not turn a truncated technical term into an unrelated hint.
+        # The separate weighted vocabulary still carries every accepted term.
+        context = "技术领域词表："
+        for index, term in enumerate(terms):
+            entry = ("、" if index else "") + term
+            if len(context) + len(entry) <= 400:
+                context += entry
+    return context[:400], tuple((term, 3) for term in terms)
 
 
 class CloudAsrError(RuntimeError):

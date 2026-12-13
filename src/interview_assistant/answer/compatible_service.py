@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import secrets
 import struct
 import zlib
+from contextlib import aclosing
 from dataclasses import dataclass, replace
 from hashlib import sha256
+from threading import RLock
+from time import monotonic
 
 from ..native_http_budget import LedgerInvalid, atomic_json
 from ..security import DeepSeekKeyStoreError
@@ -19,9 +23,11 @@ from .deepseek_api import (
     DeepSeekApiUnavailable,
     DeepSeekCleanupTimeoutError,
     DeepSeekTransportCleanupError,
+    classify_sse_error,
     safe_deepseek_failure_code,
+    wire_choices,
 )
-from .service_presets import ANSWER_SERVICE_PRESETS, find_answer_preset
+from .service_presets import KIMI_TIER_MODELS, find_answer_preset
 from .service_profile import compatible_payload, normalize_answer_endpoint, normalize_answer_profile
 
 
@@ -33,7 +39,9 @@ def _compatible_key(value: str) -> str:
 
 
 class CompatibleAnswerKeyStore:
-    """Keep credentials on their exact endpoint, with sharing for preset providers."""
+    """Use one protected key per canonical endpoint, preserving distinct legacy pairs."""
+
+    _write_lock = RLock()
 
     def __init__(self, paths, endpoint: str, *, slot: str = "answer", secret_file_factory=UserSecretFile):
         if slot not in ("answer", "screenshot"):
@@ -42,11 +50,19 @@ class CompatibleAnswerKeyStore:
         digest = sha256(endpoint.encode("utf-8")).hexdigest()
         self.path = paths.config / f"{slot}-{digest}.dpapi"
         self._file = secret_file_factory(self.path)
-        self._sources = ((self.path, self._file),)
-        if any(preset.matches_endpoint(endpoint) for preset in ANSWER_SERVICE_PRESETS):
-            other = "screenshot" if slot == "answer" else "answer"
-            fallback = paths.config / f"{other}-{digest}.dpapi"
-            self._sources += ((fallback, secret_file_factory(fallback)),)
+        other = "screenshot" if slot == "answer" else "answer"
+        fallback = paths.config / f"{other}-{digest}.dpapi"
+        self._sources = ((self.path, self._file), (fallback, secret_file_factory(fallback)))
+
+    def independent(self) -> bool:
+        """An existing pair with different values continues to use separate credentials."""
+        try:
+            if not all(path.exists() for path, _ in self._sources):
+                return False
+            own, other = (secret.load() for _, secret in self._sources)
+            return own is not None and other is not None and own != other
+        except (OSError, SecretProtectionError, ValueError):
+            raise DeepSeekKeyStoreError("已保存的答题服务密钥无法读取。") from None
 
     def read(self) -> str:
         try:
@@ -55,7 +71,7 @@ class CompatibleAnswerKeyStore:
                 if raw is not None:
                     return raw.decode("utf-8")
             return ""
-        except (OSError, SecretProtectionError, UnicodeError):
+        except (OSError, SecretProtectionError, ValueError):
             raise DeepSeekKeyStoreError("已保存的答题服务密钥无法读取。") from None
 
     def credential_version(self) -> tuple[str, int, int] | None:
@@ -73,10 +89,22 @@ class CompatibleAnswerKeyStore:
     def write(self, key: str) -> None:
         key = _compatible_key(key)
         try:
-            if key:
-                self._file.save(key.encode("utf-8"))
-            else:
-                self._file.delete()
+            # Resolve the current owner at save time. Editors may predate the first
+            # save in the opposite tab. Never overwrite a distinct legacy key.
+            with self._write_lock:
+                target = self._file
+                other_path, other_file = self._sources[1]
+                if other_path.exists():
+                    if not self.path.exists():
+                        target = other_file
+                    elif not self.independent():
+                        # Retire the duplicate first so a failed replace leaves
+                        # the previous shared value available through both slots.
+                        other_file.delete()
+                if key:
+                    target.save(key.encode("utf-8"))
+                else:
+                    target.delete()
         except (OSError, SecretProtectionError):
             raise DeepSeekKeyStoreError("答题服务密钥无法保存。") from None
 
@@ -95,6 +123,9 @@ class CompatibleAnswerProbe:
     error_code: str = ""
     speed_requested: str = ""
     speed_verified: bool = False
+    first_content_ms: int | None = None
+    elapsed_ms: int | None = None
+    requested_model: str = ""
 
 
 class AnswerServiceChecks:
@@ -111,7 +142,8 @@ class AnswerServiceChecks:
 
     @staticmethod
     def _prefix(slot, image):
-        return f"{slot}:{'image' if image else 'text'}:"
+        # A legacy JSON-only probe cannot establish streaming support.
+        return f"sse:{slot}:{'image' if image else 'text'}:"
 
     def _id(self, profile, slot, image):
         payload = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -191,10 +223,62 @@ def _probe_image_url(rgb: bytes) -> str:
     return "data:image/png;base64," + base64.b64encode(png).decode("ascii")
 
 
+def synthetic_image_check():
+    """Generate a fresh known image locally without using any screen or project data."""
+    expected, rgb = secrets.choice((
+        ("red", b"\xff\x00\x00"), ("green", b"\x00\xff\x00"), ("blue", b"\x00\x00\xff"),
+    ))
+    return expected, [
+        {"type": "text", "text": "Name the color in the center. Reply with one English color word."},
+        {"type": "image_url", "image_url": {"url": _probe_image_url(rgb)}},
+    ]
+
+
 def _reported_model(response: dict[str, object], key: str) -> str:
     model = response.get("model")
     return (model if isinstance(model, str) and 0 < len(model) <= 160 and model.isprintable()
             and key not in model else "")
+
+
+def model_echo_matches(requested: str, reported: str) -> bool:
+    """Official aliases can resolve to a dated snapshot of the same model."""
+    return reported == requested or bool(re.fullmatch(re.escape(requested) + r"-\d{4}-?\d{2}-?\d{2}", reported))
+
+
+async def probe_answer_stream(client, payload, expected, *, timeout, check_active):
+    """Use the answer transport, including native adapters, and require a complete synthetic reply."""
+    started = monotonic()
+    first_content_ms = None
+    text = ""
+    metadata = {}
+    finished = False
+    events = client.stream_events(
+        "/chat/completions", payload, purpose="settings_probe",
+        before_request_dispatch=check_active, first_content_timeout_seconds=timeout,
+    )
+    async with aclosing(events):
+        async for event in events:
+            if event.get("error") is not None:
+                code, retryable = classify_sse_error(event)
+                raise DeepSeekApiUnavailable("模型自测未通过。", code=code, retryable=retryable)
+            for field in ("model", "speed", "service_tier", "reasoning_effort"):
+                if isinstance(event.get(field), str):
+                    metadata[field] = event[field]
+            for reason, fragment in wire_choices(event):
+                if finished and (fragment or reason):
+                    raise DeepSeekApiUnavailable("自测终态后仍返回内容。", code="answer_event_after_terminal")
+                if reason not in (None, "", "stop"):
+                    raise DeepSeekApiUnavailable("自测回答未正常结束。", code="invalid_sse_finish_reason")
+                if fragment.strip() and first_content_ms is None:
+                    first_content_ms = round((monotonic() - started) * 1000)
+                if len(text) + len(fragment) > 256:
+                    raise DeepSeekApiUnavailable("自测回答过长。", code="invalid_sse_choices")
+                text += fragment
+                finished = finished or reason == "stop"
+    # The native iterator checks [DONE] or an equivalent service-specific
+    # terminal. A matching prefix alone cannot certify a truncated stream.
+    valid = finished and first_content_ms is not None and text.strip().rstrip(".!。！").lower() == expected
+    return valid, metadata, first_content_ms, round((monotonic() - started) * 1000)
 
 
 async def probe_compatible_answer(
@@ -221,27 +305,19 @@ async def probe_compatible_answer(
 
     check_active()
     if image:
-        expected, rgb = secrets.choice((
-            ("red", b"\xff\x00\x00"), ("green", b"\x00\xff\x00"), ("blue", b"\x00\x00\xff"),
-        ))
-        content = [
-            {"type": "text", "text": "Name the color in the center. Reply with one English color word."},
-            {"type": "image_url", "image_url": {"url": _probe_image_url(rgb)}},
-        ]
+        expected, content = synthetic_image_check()
     else:
         expected, content = "ok", "Reply with the single word OK."
     payload = compatible_payload(profile, {
-        "messages": [{"role": "user", "content": content}], "stream": False,
+        "messages": [{"role": "user", "content": content}], "stream": True,
         "max_tokens": 1024 if profile["reasoning_effort"] or find_answer_preset(profile) else 32,
     })
     client = make_compatible_client(profile, lambda: key, timeout_seconds=20, client_factory=client_factory)
-    response = {}
     failure = ""
     try:
         async with asyncio.timeout(20):
-            response = await client.post_json(
-                "/chat/completions", payload, purpose="settings_probe", before_request_dispatch=check_active,
-                first_content_timeout_seconds=20,
+            valid, response, first_content_ms, elapsed_ms = await probe_answer_stream(
+                client, payload, expected, timeout=20, check_active=check_active,
             )
     except asyncio.CancelledError as error:
         if getattr(error, "cleanup_errors", ()) and on_cleanup_failure is not None:
@@ -265,28 +341,27 @@ async def probe_compatible_answer(
     if failure:
         return replace(report, error_code=failure)
 
-    choices = response.get("choices")
-    choice = choices[0] if isinstance(choices, list) and choices else None
-    message = choice.get("message") if isinstance(choice, dict) else None
-    output = message.get("content") if isinstance(message, dict) else None
-    valid = (isinstance(output, str) and output.strip().rstrip(".!。！").lower() == expected
-             and choice.get("finish_reason") == "stop")
     reported_model = _reported_model(response, key)
+    preset = find_answer_preset(profile)
+    # Custom gateways may use arbitrary deployment aliases. Preserve their
+    # transport result, but show a divergent echo as unconfirmed in settings.
+    if valid and preset and reported_model and not model_echo_matches(payload["model"], reported_model):
+        return replace(report, error_code="probe_model_mismatch", reported_model=reported_model)
     speed_requested = ""
     speed_verified = False
     if valid:
-        preset = find_answer_preset(profile)
-        if preset and payload["model"] == "kimi-k3.1-pro-highspeed":
+        if preset and payload["model"] == KIMI_TIER_MODELS["highspeed"]:
             speed_requested = "高速版"
             speed_verified = reported_model == payload["model"]
         elif preset and payload.get("speed") == "fast":
             speed_requested = "Fast"
             speed_verified = response.get("speed") == "fast"
-        elif preset and (service_tier := payload.get("service_tier")) in ("priority", "ultrafast"):
-            speed_requested = "Ultrafast" if service_tier == "ultrafast" else "Fast"
+        elif service_tier := payload.get("service_tier"):
+            speed_requested = {"ultrafast": "Ultrafast", "priority": "Fast"}.get(service_tier, service_tier)
             speed_verified = response.get("service_tier") == service_tier
     return replace(
-        report, succeeded=valid, reported_model=reported_model,
+        report, succeeded=valid, reported_model=reported_model, requested_model=payload["model"],
+        first_content_ms=first_content_ms, elapsed_ms=elapsed_ms,
         speed_requested=speed_requested, speed_verified=speed_verified,
         reasoning_reported=bool(valid and report.reasoning_effort
                                 and response.get("reasoning_effort") == report.reasoning_effort),

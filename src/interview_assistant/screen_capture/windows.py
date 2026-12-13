@@ -15,6 +15,7 @@ from threading import Event
 from .backends import _rgb_png, _screen_preview
 from .contracts import MAX_PNG_BYTES, NativeFrame, ScreenCaptureError, validate_dimensions
 
+MAX_CAPTURE_WINDOWS = 128
 WINDOW_CAPTURE_ERRORS = frozenset({
     "SCREEN-CAPTURE-WINDOW-UNAVAILABLE",
     "SCREEN-CAPTURE-WINDOW-MINIMIZED",
@@ -109,9 +110,9 @@ def list_capture_windows() -> tuple[CaptureWindow, ...]:
         if user.GetWindowTextW(hwnd, title, len(title)) and (name := title.value.strip()):
             if birth := _process_birth(kernel, pid):
                 windows.append(CaptureWindow(f"{hwnd:x}:{pid:x}:{thread_id:x}:{birth:x}", name))
-        return len(windows) < 128
+        return len(windows) < MAX_CAPTURE_WINDOWS
 
-    if not user.EnumWindows(visit, 0) and len(windows) < 128:
+    if not user.EnumWindows(visit, 0) and len(windows) < MAX_CAPTURE_WINDOWS:
         raise ScreenCaptureError("SCREEN-CAPTURE-WINDOW-UNAVAILABLE")
     return tuple(windows)
 

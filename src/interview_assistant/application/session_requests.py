@@ -40,7 +40,7 @@ from ..knowledge.context_retriever import (
     _run_retrieval,
 )
 from ..knowledge.context_semantic_candidates import ContextSemanticCandidateAdapter
-from ..knowledge.hybrid_rank import merge_qwen_candidates
+from ..knowledge.hybrid_rank import filter_unrelated_material, merge_qwen_candidates
 from ..knowledge.passage_retriever import (
     PASSAGE_LIMIT,
     PASSAGE_MODE,
@@ -166,7 +166,8 @@ class SessionRequestFactory:
                  provider: DeepSeekAnswerProvider | None = None,
                  research: DeepSeekWebResearchProvider | None = None,
                  retriever=None, library=None, passage_model_root: Path | None = None,
-                 qwen_endpoint: QwenEndpoint | None = None, qwen_app_managed: bool = False) -> None:
+                 qwen_endpoint: QwenEndpoint | None = None, qwen_app_managed: bool = False,
+                 defer_passage_index: bool = False) -> None:
         self.prepared = prepared
         self.pack = prepared.context
         self._ready_beat_grounded = bool(_READY_VALID_PAIR.search(self.pack.text))
@@ -178,7 +179,8 @@ class SessionRequestFactory:
         self.library.require_project_isolation(self.pack.project_id, strict_required=True)
         self._full_pack_answers = settings.answer_material_strategy == "full_pack"
         self._broad_pack_answers = settings.answer_material_strategy == "broad"
-        self._deferred_passage_root = passage_model_root if retriever is None and self._full_pack_answers else None
+        defer = retriever is None and (self._full_pack_answers or defer_passage_index)
+        self._deferred_passage_root = passage_model_root if defer else None
         self._passage_setup = asyncio.Lock()
         self._use_qwen = settings.semantic_retrieval_model == "qwen4b"
         self._gte_query_character_limit = 0 if self._use_qwen else settings.gte_query_character_limit
@@ -196,26 +198,35 @@ class SessionRequestFactory:
         if self.retriever.pack is not self.pack:
             raise ValueError("session_request_retriever_pack")
         self._qwen = self._make_qwen(passage_model_root)
+        self._qwen_started = False
         self.preferences = AnswerExpressionPreferences.from_settings(settings, project_id=self.pack.project_id)
         self.strict_unverified_personal_facts = settings.strict_unverified_personal_facts
-        self.provider = provider
+        self.provider = None
         self.research = research
         self._research_enabled = bool(settings.web_research_enabled and settings.deepseek_external_enabled)
         self._research_wait = min(3.0, max(0.05, settings.web_research_max_wait_seconds))
-        if self.research is None and provider is not None and self._research_enabled:
-            research_client = getattr(provider, "research_client", provider.client)
-            if research_client is not None:
-                self.research = DeepSeekWebResearchProvider(
-                    getattr(provider, "research_model", provider.model), client=research_client,
-                )
-        if (provider is not None and self.research is not None
-                and self.research.client is not getattr(provider, "research_client", provider.client)):
-            raise ValueError("session_request_research_client_mismatch")
+        if provider is not None:
+            self.bind_provider(provider)
         self._catalog_snapshot = (self.library.fixed_answer_catalog_snapshot()
                                   if isinstance(self.library, AnswerLibrary) else None)
         self._catalog = (self._catalog_snapshot.rendered if self._catalog_snapshot is not None
                          else self.library.fixed_answer_catalog())
         self._topics = {item.project_id: item.label for item in self.pack.resume_projects}
+
+    def bind_provider(self, provider: DeepSeekAnswerProvider) -> None:
+        """Attach the authorized scene's answer and research clients exactly once."""
+        if self.provider is not None:
+            raise ValueError("session_request_provider_already_bound")
+        if self.research is None and self._research_enabled:
+            research_client = getattr(provider, "research_client", provider.client)
+            if research_client is not None:
+                self.research = DeepSeekWebResearchProvider(
+                    getattr(provider, "research_model", provider.model), client=research_client,
+                )
+        if (self.research is not None
+                and self.research.client is not getattr(provider, "research_client", provider.client)):
+            raise ValueError("session_request_research_client_mismatch")
+        self.provider = provider
 
     @property
     def project_id(self) -> str:
@@ -243,9 +254,8 @@ class SessionRequestFactory:
             model_root = self._deferred_passage_root
             if model_root is None:
                 return
-            # The first local question owns initialization. Other questions
-            # wait for the same pack, and an unavailable index keeps the
-            # existing local fallback for the rest of the scene.
+            # Full-pack answers can still defer until a local question. A
+            # missing optional index leaves the same-pack lexical path intact.
             retriever = await _run_retrieval(prepared_passage_retriever, self.prepared, model_root)
             if retriever is not None:
                 if retriever.pack is not self.pack:
@@ -255,9 +265,28 @@ class SessionRequestFactory:
                 self.start_semantic_model()
             self._deferred_passage_root = None
 
+    async def prepare_for_capture(self) -> None:
+        """Warm this pack's optional passage index before the first audio frame."""
+        if not self._full_pack_answers:
+            await self._prepare_local_passage_retriever()
+
     def start_semantic_model(self) -> None:
-        if self._qwen is not None and not self._full_pack_answers:
+        if self._qwen is not None and not self._full_pack_answers and not self._qwen_started:
             self._qwen.start()
+            self._qwen_started = True
+
+    async def prepare_standby(self) -> None:
+        """Use only a preloaded GTE retriever and the desktop's existing Qwen cache."""
+        if self._deferred_passage_root is not None or not isinstance(self.retriever, PassageRetriever):
+            raise ValueError("standby_passage_index_unavailable")
+        await self.prepare_for_capture()
+        if self._use_qwen:
+            if (not self._qwen_app_managed or self._qwen is None or not self._qwen_endpoint.ready
+                    or not await self._qwen.warm_pack(wait_for_index=False)):
+                raise ValueError("standby_qwen_cache_unavailable")
+            # A full-pack question may downgrade later. Reuse this loaded
+            # index then too, without starting a second background load.
+            self._qwen_started = True
 
     def downgrade_full_pack(self) -> bool:
         """Use broad material for the rest of the scene without saving a preference."""
@@ -364,34 +393,44 @@ class SessionRequestFactory:
                 task.uncancel()
 
     async def _select_material(self, lookup, question, topic_id, *, full_pack, images, broad):
-        if full_pack and not topic_id:
+        if images or (full_pack and not topic_id):
             return RetrievalBundle(_query_label(question), (), False), ()
+        # A pack exclusion applies to the original question, even when the
+        # selected GTE tail or an ASR spelling suggestion drops the term.
+        if (not full_pack and isinstance(self.retriever, ContextPackRetriever)
+                and self.retriever._is_hard_negative(question)):
+            return RetrievalBundle(_query_label(question), (), False, retrieval_mode="EXCLUDED"), ()
         # Pinned topic retrieval uses the same lexical path with or without
         # the passage index. Load it when its availability changes the limit.
         if not topic_id or self.pack.maximum_evidence_chunks < DEFAULT_COMPOUND_EVIDENCE_LIMIT:
             await self._prepare_local_passage_retriever()
-        auto_pick = (not full_pack and not images and not topic_id
-                     and isinstance(self.retriever, ContextPackRetriever)
-                     and not self.retriever._is_hard_negative(question))
+        auto_pick = not full_pack and not topic_id and isinstance(self.retriever, ContextPackRetriever)
         if self._gte_query_character_limit and not topic_id and isinstance(self.retriever, PassageRetriever):
             lookup = lookup[-self._gte_query_character_limit:]
         qwen = self._qwen if auto_pick else None
         qwen_task = asyncio.create_task(qwen.rank_query(lookup)) if qwen is not None else None
         try:
             return await self._select_local_material(lookup, question, topic_id, auto_pick, qwen_task,
-                                                     full_pack=full_pack, images=images, broad=broad)
+                                                     full_pack=full_pack, broad=broad)
         finally:
             if qwen_task is not None and not qwen_task.done():
                 qwen_task.cancel()
                 await asyncio.gather(qwen_task, return_exceptions=True)
 
-    async def _select_local_material(self, lookup, question, topic_id, auto_pick, qwen_task, *, full_pack, images, broad):
+    async def _select_local_material(self, lookup, question, topic_id, auto_pick, qwen_task, *, full_pack, broad):
         evidence_limit = self._evidence_limit()
         evidence = await self.retriever.retrieve_many(lookup, limit=evidence_limit,
                                                      topic_project_id=topic_id or None)
         parts = explicit_question_parts(lookup) if auto_pick else ()
+        clause_leads: list[Evidence] = []
         if parts:
-            required: dict[tuple[str, str], Evidence] = {}
+            required = {}
+            fact_keys = getattr(self.retriever, "_fact_keys", {})
+
+            def retain(hit: Evidence) -> None:
+                key = fact_keys.get(hit.evidence_id) or _evidence_fact_key(hit)
+                required.setdefault(key, hit)
+
             personal_intro = asks_for_personal_intro(question, parts)
             for part in parts:
                 hits = ()
@@ -399,32 +438,40 @@ class SessionRequestFactory:
                     hits = self.retriever.verified_profile_sources(part, limit=2)
                 if not hits:
                     hits = (await self.retriever.retrieve_many(part, limit=2)).hits
+                if hits:
+                    clause_leads.append(hits[0])
                 for hit in hits:
-                    required.setdefault(_evidence_fact_key(hit), hit)
+                    retain(hit)
             if personal_intro:
                 # A separately spoken project name may be less complete than
                 # the combined question. Preserve verified facts it already found.
                 verified = self.retriever.verified_profile_evidence_ids()
                 retained = tuple(hit for hit in evidence.hits if hit.evidence_id in verified)[:3]
                 for hit in retained:
-                    required.setdefault(_evidence_fact_key(hit), hit)
+                    retain(hit)
             for hit in evidence.hits:
-                required.setdefault(_evidence_fact_key(hit), hit)
+                retain(hit)
             evidence = replace(evidence, hits=tuple(required.values())[:evidence_limit])
         broad_pack_evidence = ()
         alternate_order = ()
-        if not images:
-            if not full_pack and not topic_id and isinstance(self.retriever, PassageRetriever):
-                evidence = self.retriever.with_intro_sources(question, evidence, evidence_limit)
-            if auto_pick and isinstance(self.retriever, PassageRetriever):
-                evidence = await self.retriever.with_supplemental_sources(lookup, parts, evidence, evidence_limit)
-            if qwen_task is not None:
-                ranking = await qwen_task
-                evidence, alternate_order = merge_qwen_candidates(self.retriever, lookup, evidence, ranking)
-            if broad and auto_pick:
-                broad_pack_evidence = await self.retriever.retrieve_half_pack(
-                    lookup, evidence.hits, alternate_order, minimum_leading=evidence_limit,
-                )
+        ranking = None
+        if not full_pack and not topic_id and isinstance(self.retriever, PassageRetriever):
+            evidence = self.retriever.with_intro_sources(question, evidence, evidence_limit)
+        if auto_pick and isinstance(self.retriever, PassageRetriever):
+            evidence = await self.retriever.with_supplemental_sources(lookup, parts, evidence, evidence_limit)
+        if qwen_task is not None:
+            ranking = await qwen_task
+            evidence, alternate_order = merge_qwen_candidates(
+                self.retriever, lookup, evidence, ranking, clause_leads=tuple(clause_leads),
+            )
+        ordinary = (filter_unrelated_material(lookup, evidence, ranking)
+                    if auto_pick and isinstance(self.retriever, PassageRetriever) else evidence)
+        if broad and auto_pick:
+            broad_pack_evidence = await self.retriever.retrieve_half_pack(
+                lookup, evidence.hits, alternate_order, minimum_leading=evidence_limit if ordinary.hits else 0,
+            )
+        # A weak half-pack is scope, not evidence that this topic was answered.
+        evidence = ordinary
         if qwen_task is not None and _LOG.isEnabledFor(logging.DEBUG):
             selected = broad_pack_evidence or evidence.hits
             _LOG.debug("Local material ranking: qwen_returned=%s ranking=%s evidence_ids=%s",
@@ -447,6 +494,14 @@ class SessionRequestFactory:
         public = tuple(item for item in request.evidence.hits if item.source_kind == "WEB_PUBLIC")
         hits = public if broad else (*evidence.hits, *public)
         evidence = replace(evidence, hits=hits)
+        if evidence.retrieval_mode == "EXCLUDED":
+            request = replace(
+                request, fixed_answer_catalog="", fixed_answer_catalog_snapshot=None,
+                fixed_candidate_ids=(), fixed_route_eligible_ids=(), fixed_candidate_mode="FORBID",
+                manual_topic_id="", manual_topic_label="", manual_topic_mode="NONE",
+                forced_topic_material="", interview_context="", topic_window=None, topic_window_mode="NONE",
+                previous_evidence=None,
+            )
         return replace(request, evidence=evidence, full_pack_material="", broad_pack_evidence=broad,
                        retrieval_confidence=evidence.confidence, topic_anchors=evidence.topic_anchors)
 
@@ -494,10 +549,13 @@ class SessionRequestFactory:
             evidence = await self._research(question, evidence)
             if broad_pack_evidence:
                 evidence = replace(evidence, hits=tuple(item for item in evidence.hits if item.source_kind == "WEB_PUBLIC"))
+        use_library = not images and evidence.retrieval_mode != "EXCLUDED"
+        if not use_library:
+            topic_id = ""
         candidates = self.library.fixed_candidates(
             question, limit=self.pack.fixed_candidate_limit, topic_project_id=topic_id or None,
-        )
-        route_ids = self.library.fixed_route_ids(question, topic_project_id=topic_id or None)
+        ) if use_library else ()
+        route_ids = self.library.fixed_route_ids(question, topic_project_id=topic_id or None) if use_library else ()
         material = self.retriever.full_topic_material(topic_id) if topic_id else ""
         precise_hint = "" if images else hint.strip()
         if freeze_spoken_context is not None:
@@ -510,14 +568,15 @@ class SessionRequestFactory:
             question_revision=logical.revision, answer_preferences=answer_preferences or self.preferences,
             answer_language=_answer_language(question), answer_scope=classify_answer_scope(question),
             route_mode="FULL", response_policy="LOCAL_THEN_DEEPSEEK",
-            fixed_answer_catalog=self._catalog,
-            fixed_answer_catalog_snapshot=self._catalog_snapshot,
+            fixed_answer_catalog=self._catalog if use_library else "",
+            fixed_answer_catalog_snapshot=self._catalog_snapshot if use_library else None,
             fixed_candidate_ids=tuple(item.entry_id for item in candidates),
             fixed_route_eligible_ids=tuple(route_ids),
             fixed_candidate_mode="ALLOW_CANDIDATES" if candidates else "FORBID",
             asr_correction_mode="ALLOW_CANDIDATES" if asr_candidates else "FORBID",
             asr_correction_candidates=asr_candidates,
-            interview_context=(self.retriever.anchor_for_topic(topic_id) if topic_id else self.retriever.anchor),
+            interview_context=(self.retriever.anchor_for_topic(topic_id) if topic_id
+                               else self.retriever.anchor if use_library else ""),
             user_hint=precise_hint, human_precise_hint=precise_hint,
             hint_source="manual" if precise_hint else "",
             manual_topic_id=topic_id, manual_topic_label=self._topics.get(topic_id, ""),

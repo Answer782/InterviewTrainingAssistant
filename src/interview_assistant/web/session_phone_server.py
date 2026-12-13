@@ -1,7 +1,7 @@
 """Small two-role HTTP adapter for the in-memory session worker.
 
 The worker owns answers, selection and command meaning. This adapter serves a
-full snapshot on each poll and keeps bounded transport receipts within a session.
+conditional snapshots and keeps bounded transport receipts within a session.
 Existing DPAPI token files are loaded through the unchanged legacy helper.
 """
 
@@ -47,10 +47,18 @@ def _observe_task_failure(task: asyncio.Task) -> None:
         task.exception()
 
 
-def _response_bytes(status: int, kind: str, data: bytes, *, role: str = "") -> bytes:
+def _poll_tag(data: bytes) -> str:
+    # Keep both poll headers small even for the controller's short snapshot.
+    return '"' + hashlib.sha256(data).hexdigest()[:32] + '"'
+
+
+def _response_bytes(status: int, kind: str, data: bytes, *, role: str = "", etag: str = "") -> bytes:
     role_header = f"X-Interview-Phone-Role: {role}\r\n" if role else ""
+    if etag:
+        role_header += f"ETag: {etag}\r\n"
+    length = "" if status == 304 else f"Content-Length: {len(data)}\r\n"
     response = (f"HTTP/1.1 {status} Response\r\nContent-Type: {kind}; charset=utf-8\r\n{role_header}"
-                f"Content-Length: {len(data)}\r\nConnection: close\r\nCache-Control: no-store\r\n"
+                f"{length}Connection: close\r\nCache-Control: no-store\r\n"
                 "X-Content-Type-Options: nosniff\r\n\r\n")
     return response.encode() + data
 
@@ -70,7 +78,9 @@ body{
  display:flex;flex-direction:column;padding-top:env(safe-area-inset-top)
 }
 body.reader{
- --reader-size:18px;--reader-leading:1.16;overflow:hidden
+ --reader-size:18px;--reader-leading:1.16;overflow:hidden;height:100dvh;
+ padding-left:env(safe-area-inset-left);padding-right:env(safe-area-inset-right);
+ -webkit-text-size-adjust:100%;text-size-adjust:100%
 }
 body.reader[data-reader-theme=light]{
  --page:#fffdf7;--panel:#f2f0e8;--ink:#24342d;--muted:#4d6458;--line:#a9bbb1;
@@ -100,49 +110,65 @@ button{
 button:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
 button:disabled{color:var(--muted);opacity:.6;cursor:default}
 #viewport{
- flex:1;min-height:0;overflow:auto;overflow-anchor:none;
- padding:12px max(14px,calc((100% - 720px)/2)) calc(70px + env(safe-area-inset-bottom));
+ flex:1;min-height:0;min-width:0;overflow:auto;overflow-anchor:none;scrollbar-width:none;
+ padding:6px max(10px,calc((100% - 960px)/2)) calc(8px + env(safe-area-inset-bottom));
  font-size:var(--reader-size);line-height:var(--reader-leading)
 }
-#question{font-size:14px;font-weight:600;margin:0 0 12px;line-height:1.35;overflow-wrap:anywhere}
+#viewport::-webkit-scrollbar{display:none}
+#question{font-size:14px;font-weight:600;margin:0 0 5px;line-height:1.25;overflow-wrap:anywhere}
 #answer,#local-reference-panel ol,#reader-transcripts{overflow-wrap:anywhere}
-#fixed-card-status,#local-reference-panel,#reader-transcripts{color:var(--muted);font-size:14px;margin:0 0 10px}
+#fixed-card-status,#local-reference-panel,#reader-transcripts{color:var(--muted);font-size:14px;margin:0 0 5px}
 #local-reference-panel ol{padding-left:22px}
 #reader-transcripts ul{margin:6px 0;padding-left:22px;max-height:11em;overflow:auto;white-space:pre-wrap}
 #reader-transcripts .candidate{color:var(--pending)}
 #reader-transcripts .interviewer{color:var(--good)}
-#answer h1,#answer h2{font-size:1.12em}
-#answer h3,#answer h4,#answer h5,#answer h6{font-size:1em}
 #answer h1,#answer h2,#answer h3,#answer h4,#answer h5,#answer h6{
- font-weight:600;line-height:1.3;margin:14px 0 6px
+ font-size:1em;font-weight:700;line-height:inherit;margin:0
 }
-#answer .reader-block>p{margin-bottom:.5em!important}
-#answer p[data-reading-spacer]{font-size:.33em;line-height:1}
+#answer>*+*{margin-top:.22em!important}
+#answer>:is(h1,h2,h3,h4,h5,h6)+*{margin-top:.06em!important}
+#answer ul,#answer ol{padding-inline-start:1.35em}
+#answer blockquote{margin:0;padding-inline-start:.5em;border-inline-start:2px solid var(--line)}
+#answer blockquote p{margin:0}
+#answer hr{margin:0;border:0;border-top:1px solid var(--line)}
+#answer .reader-block{position:relative;min-width:0;padding-inline-end:32px;min-height:32px}
+#answer .reader-block:not(:has(.reader-copy)){padding-inline-end:0}
+/* Keep spacer coordinates ordered for binary search when the phone rotates. */
+#answer p[data-reading-spacer]{height:0;font-size:0;line-height:0;margin:0!important}
 pre,code{font-family:ui-monospace,Consolas,monospace;white-space:pre-wrap;text-indent:0;tab-size:4;font-size:.92em}
 #answer pre{
- background:var(--code);color:var(--code-ink);border:1px solid #40594e;border-radius:8px;
- padding:9px 11px;overflow-wrap:anywhere;line-height:max(1.18,var(--reader-leading))
+ background:var(--code);color:var(--code-ink);border:1px solid #40594e;border-radius:5px;
+ padding:5px 7px;max-width:100%;white-space:pre-wrap!important;overflow-wrap:anywhere;
+ font-size:.88em;line-height:max(1.15,var(--reader-leading))
 }
+#answer code{overflow-wrap:anywhere}
 #answer pre code{font-size:inherit;white-space:inherit}
-.reader-table-scroll{max-width:100%;overflow-x:auto}
-#answer table{border-collapse:collapse;min-width:100%;width:max-content;overflow-wrap:normal}
-#answer th,#answer td{border:1px solid var(--line);padding:5px 7px;vertical-align:top}
+@supports(white-space:break-spaces){#answer pre{white-space:break-spaces!important}}
+@media(max-width:380px){#answer pre code{word-break:break-all}}
+.reader-table-scroll{max-width:100%}
+#answer table{border-collapse:collapse;width:100%;overflow-wrap:anywhere;font-size:.94em}
+#answer th,#answer td{border:1px solid var(--line);padding:2px 4px;vertical-align:top}
 #answer th{background:var(--panel);font-weight:600}
-#reader-actions{display:flex;flex:0 0 auto;gap:4px}
-.reader-copy{
- background:transparent;color:var(--muted);border-radius:5px;
- padding:4px 6px;font-size:12px;margin:3px 0 4px
+#answer .reader-copy{
+ position:absolute;inset-inline-end:0;top:0;margin:0;padding:0;width:32px;height:32px;
+ border:0;color:var(--muted);font-size:0;background:transparent
 }
-#reader-actions .reader-copy{margin:0;min-height:30px}
-li>.reader-copy{margin-left:8px}
-.reader-copying-plain .reader-copy{visibility:hidden}
-#reader-copy-result:not(:empty){
- position:fixed;right:12px;bottom:calc(12px + env(safe-area-inset-bottom));z-index:3;
- padding:7px 10px;border:1px solid var(--line);border-radius:6px;background:var(--panel);font-size:14px
+#answer .reader-copy::before,#answer .reader-copy::after{
+ content:"";position:absolute;border:1.5px solid currentColor;border-radius:2px;
+ width:9px;height:11px;left:6px;top:6px
 }
-#reader-latest{
- position:fixed;right:12px;bottom:calc(52px + env(safe-area-inset-bottom));z-index:3;
- padding:8px 12px;font-size:14px;color:var(--focus);background:var(--panel)
+#answer .reader-copy::after{left:10px;top:10px;background:var(--page)}
+#answer .reader-copy:active{color:var(--focus)}
+.reader .phone-bar{min-height:34px;flex:none;padding:2px 14px}
+#reader-copy-result{font-size:13px}
+#reader-copy-result:empty{display:none}
+#reader-latest{padding:4px 8px;font-size:13px;color:var(--focus);background:var(--panel)}
+@media(orientation:landscape) and (max-height:540px){
+ .reader .phone-bar{min-height:28px;padding:1px 12px}
+ .reader #status{font-size:13px}
+ #viewport{padding-top:3px}
+ #question,#fixed-card-status,#local-reference-panel,#reader-transcripts{margin-bottom:3px}
+ #reader-latest{padding:3px 8px}
 }
 body.controller{min-height:100%;user-select:none}
 #controls{
@@ -160,7 +186,6 @@ body.controller{min-height:100%;user-select:none}
  background:var(--accent);color:#fff;font-size:20px;font-weight:700;
  touch-action:none;-webkit-touch-callout:none
 }
-#capture small{font-size:12px;font-weight:400}
 .controller-feedback{
  min-height:calc(60px + env(safe-area-inset-bottom));
  margin:0;padding:10px 14px calc(10px + env(safe-area-inset-bottom));text-align:center;
@@ -175,19 +200,34 @@ _FEEDBACK = """function showFeedback(element,text,tone=''){
     if(element.textContent!==text)element.textContent=text;
     if(element.className!==tone)element.className=tone;
 }
+function phaseLabel(phase){
+    return ({listening:'正在聆听',preparing:'正在开场',preparing_answer:'正在准备回答',
+        answering:'正在回答',answering_image:'正在解答截图题',updating:'正在更新',
+        recovering:'正在恢复',stopping:'正在结束本场',stopped:'本场已结束',exiting:'正在退出',
+        failed:'回答准备失败',answer_failed:'回答失败',answer_truncated:'回答已截断',
+        screenshot_capacity:'本场题答容量已满，排队截图未发送'})[phase]||phase||'已连接';
+}
 function phaseTone(phase){
     if(phase==='failed'||phase==='answer_failed')return 'is-error';
     if(phase==='answer_truncated'||phase==='screenshot_capacity')return 'is-warning';
-    if(['preparing','preparing_answer','answering','answering_image','recovering','stopping','exiting'].includes(phase))
+    if(['preparing','preparing_answer','answering','answering_image','updating','recovering','stopping','exiting'].includes(phase))
         return 'is-pending';
     return 'is-good';
 }
 """
 
 _POLL = """const token=new URLSearchParams(location.search).get('token')||'';
+let pollTag='',pollTimer=null,pollActive=false,pollWake=false,pollStopped=false;
+document.addEventListener?.('visibilitychange',()=>{
+    if(document.hidden||pollStopped)return;
+    if(pollActive){pollWake=true;return}
+    clearTimeout(pollTimer);
+    poll();
+});
 async function poll(){
     const reader=typeof readerResponseError==='function';
-    if(reader&&readerSceneError==='forbidden')return;
+    if(pollActive||pollStopped||(reader&&readerSceneError==='forbidden'))return;
+    pollActive=true;
     const revision=reader?readerSceneRevision:connectionRevision;
     const current=()=>revision===(reader?readerSceneRevision:connectionRevision);
     const controller=new AbortController();
@@ -198,24 +238,42 @@ async function poll(){
     };
     let retry=true;
     try{
+        // Forget the validator unless this response actually refreshed the
+        // display. A reconnect and unresolved receipts need a full snapshot.
+        const offered=(reader?!readerSceneError:activeSession&&!pendingReceipt)?pollTag:'';
+        pollTag='';
         const response=await fetch('/snapshot?view=selected&token='+encodeURIComponent(token),
-            {cache:'no-store',signal:controller.signal});
+            {cache:'no-store',signal:controller.signal,headers:offered?{'If-None-Match':offered}:{}});
         if(!current())return;
+        if(response.status===304&&offered){
+            pollTag=offered;
+            if(reader)syncTranscripts(readerSnapshotSession);
+            return;
+        }
+        let busy=false;
         if(reader){
             const error=await readerResponseError(response);
             if(!current()||retireReaderScene(error))return;
+            busy=error==='scene_busy';
             if(error==='snapshot_too_large'){
                 showReaderSnapshotLimit(status);
                 syncTranscripts(null);
                 return;
             }
-        }else if(response.status===503){
+        }else if(response.status===503||response.status===409){
             const result=await response.json();
             if(!current())return;
+            busy=result?.error==='scene_busy';
             if(controllerSceneRetired(response.status,result)){
                 retireControllerScene();
                 return;
             }
+        }
+        if(busy){
+            if(!reader)update(null);
+            const stale=reader&&readerVisibleAnswer?' · 下方为上次读取内容':'';
+            showFeedback(status,'电脑暂时繁忙 · 正在恢复同步'+stale,'is-warning');
+            return;
         }
         if(response.status===403){
             retry=false;
@@ -230,15 +288,20 @@ async function poll(){
         if(reader)readerSceneError='';
         update(snapshot);
         syncTranscripts(snapshot.session_id);
+        pollTag=response.headers?.get?.('ETag')||'';
     }catch(e){
         if(!current()||(reader?readerSceneError:retiredControllerSession!==undefined))return;
         update(null);
         syncTranscripts(null);
-        const label='正在重连 · 若电脑换网，请重新扫码或打开新链接';
+        const label=reader&&readerVisibleAnswer?'正在重连 · 下方为上次读取内容'
+            :'正在重连 · 若电脑换网，请重新扫码或打开新链接';
         showFeedback(status,label,'is-warning');
     }finally{
         clearTimeout(timeout);
-        if(retry&&(!reader||readerSceneError!=='forbidden'))setTimeout(poll,500);
+        pollActive=false;
+        pollStopped=!retry||(reader&&readerSceneError==='forbidden');
+        if(!pollStopped)pollTimer=setTimeout(poll,pollWake?0:document.hidden?3000:500);
+        pollWake=false;
     }
 }
 poll();"""
@@ -254,7 +317,7 @@ function clearReaderHold(){
 }
 async function readerResponseError(response){
     if(response.status===403)return 'forbidden';
-    if(response.status===503)return (await response.json())?.error;
+    if(response.status===503||response.status===409)return (await response.json())?.error;
     return '';
 }
 function retireReaderScene(error){
@@ -303,12 +366,12 @@ function update(s,retired=false){
         applyReaderAppearance(s.reader_preferences);
         setReaderTranscriptsVisible(s.reader_preferences.show_transcripts===true);
     }
-    const terminalLabels={failed:'回答准备失败',answer_truncated:'回答已截断',answer_failed:'回答失败'};
-    const terminalLabel=terminalLabels[s.phase];
+    const terminal=['failed','answer_truncated','answer_failed'].includes(s.phase);
     const recoveryPreview=lastComplete && s.previous_session_id===lastComplete.session_id && !s.raw_text
+        && !s.previous_answer_html && !s.answer_updating
         && Array.isArray(s.previous_answer_ids) && s.previous_answer_ids.includes(lastComplete.answer_id);
     if(!recoveryPreview && lastComplete && lastComplete.session_id!==s.session_id)lastComplete=null;
-    const previous=recoveryPreview && !terminalLabel;
+    const previous=recoveryPreview && !terminal;
     if(s.complete===true && s.raw_text){
         lastComplete=s;
     }
@@ -317,10 +380,11 @@ function update(s,retired=false){
     const incoming=display.answer_id||'';
     const viewport=document.getElementById('viewport');
     if(s.reader_preferences?.update_mode==='hold'&&sameSession&&sameNavigation
-            &&incoming!==readerVisibleAnswer&&s.recent_answer_ids.includes(readerVisibleAnswer)
+            &&incoming!==readerVisibleAnswer&&s.recent_answer_ids?.includes(readerVisibleAnswer)
             &&(readerPendingAnswer||viewport.scrollTop>0)){
         // Local reading position only. Phone B's explicit navigation still wins.
         readerPendingAnswer=s;
+        showFeedback(status,'正在查看上一份答案','is-pending');
         const button=document.getElementById('reader-latest');
         button.hidden=false;
         button.onclick=()=>{
@@ -332,14 +396,17 @@ function update(s,retired=false){
         return;
     }
     clearReaderHold();
-    const label=previous?'上一场完整答案 · 等待本场答案':(terminalLabel||s.phase||'已连接');
-    showFeedback(status,label,previous?'is-warning':phaseTone(s.phase));
+    const phase=s.answer_updating?'updating':s.phase;
+    const failedUpdate=s.previous_answer_html&&!s.answer_updating;
+    const label=previous?'上一场完整答案 · 等待本场答案':
+        failedUpdate?'更新未完成 · 仍为上一版':phaseLabel(phase);
+    showFeedback(status,label,previous||failedUpdate?'is-warning':phaseTone(phase));
     presentReaderAnswer(display,s.session_id);
-    readerVisibleAnswer=display.raw_text?incoming:'';
+    readerVisibleAnswer=display.raw_text||display.previous_answer_html?incoming:'';
 }
 function presentReaderAnswer(display,session,retired=false){
     const key=JSON.stringify([display.session_id,display.selected_answer_id,display.answer_id,
-                              display.question,display.raw_text,display.complete,
+                              display.question,display.raw_text,display.complete,display.previous_answer_html,
                               display.fixed_card_label,display.basis_label,display.local_references]);
     const streaming=Boolean(display.raw_text)&&display.complete!==true
         &&(display.phase==='answering'||display.phase==='answering_image');
@@ -386,16 +453,18 @@ function presentReaderAnswer(display,session,retired=false){
             const tail=blocks.slice(prefix);
             for(let index=0;index<prefix;index++)blocks[index].remove();
             answer.append(template.content);
-            updateReaderTools(answer,display.raw_text,tail);
+            updateReaderTools(answer,tail);
             readerStream={scope,raw:display.raw_text,markup};
         }else{
             readerStream=null;
-            answer.innerHTML=display.html;
-            updateReaderTools(answer,display.raw_text);
+            answer.innerHTML=display.previous_answer_html||display.html;
+            updateReaderTools(answer,null,Boolean(display.previous_answer_html));
         }
         view.scrollTop=before;
         shown=key;
+        if(typeof rememberReaderAnchor==='function')rememberReaderAnchor();
     }
+    if(display.previous_answer_html)return;
     // Explicit navigation can return to the same block between polls.
     const next=JSON.stringify([display.session_id,display.selected_answer_id,display.answer_id,
                               display.block_order,display.reading_revision]);
@@ -411,6 +480,41 @@ function presentReaderAnswer(display,session,retired=false){
 }"""
 
 _READER_CONTROLS = """let readerAppearance='';
+// Remember where the reader was before rotation reflows the paragraphs.
+// Preserve the fraction read inside a long block as its line count changes.
+let readerAnchor=null;
+const readerView=document.getElementById('viewport');
+function rememberReaderAnchor(){
+    readerAnchor=null;
+    if(!readerView?.scrollTop||!readerView.clientWidth)return;
+    const top=readerView.getBoundingClientRect().top;
+    const blocks=document.getElementById('answer').children;
+    let lo=0,hi=blocks.length;
+    while(lo<hi){
+        const mid=(lo+hi)>>1;
+        if(blocks[mid].getBoundingClientRect().bottom<=top+2)lo=mid+1;
+        else hi=mid;
+    }
+    while(lo<blocks.length&&blocks[lo].dataset?.readingSpacer==='true')lo++;
+    const block=blocks[lo];
+    if(!block)return;
+    const rect=block.getBoundingClientRect();
+    if(rect.height)readerAnchor={block,width:readerView.clientWidth,offset:Math.max(0,rect.top-top),
+        fraction:Math.max(0,(top-rect.top)/rect.height)};
+}
+if(readerView&&typeof ResizeObserver==='function'){
+    readerView.addEventListener('scroll',()=>{
+        if(!readerAnchor||readerAnchor.width===readerView.clientWidth)rememberReaderAnchor();
+    },{passive:true});
+    new ResizeObserver(()=>{
+        if(readerAnchor&&readerAnchor.width!==readerView.clientWidth&&readerAnchor.block.isConnected){
+            const {block,offset,fraction}=readerAnchor;
+            const rect=block.getBoundingClientRect();
+            readerView.scrollTop+=rect.top-readerView.getBoundingClientRect().top-offset+fraction*rect.height;
+        }
+        rememberReaderAnchor();
+    }).observe(readerView);
+}
 function keepReaderPosition(change){
     const view=document.getElementById('viewport');
     const answer=document.getElementById('answer');
@@ -423,6 +527,7 @@ function keepReaderPosition(change){
     if(anchor)view.scrollTop+=anchor.getBoundingClientRect().top-before;
 }
 function applyReaderAppearance(preferences){
+    // Older profiles may disable soft wrapping. Phone A always fits code to the visible width.
     const {theme='system',font_size=18,line_height=116}=preferences||{};
     const key=JSON.stringify([theme,font_size,line_height]);
     if(key===readerAppearance)return;
@@ -433,7 +538,7 @@ function applyReaderAppearance(preferences){
     });
     readerAppearance=key;
 }
-let readerPlain='',readerMarkdown='',readerCopyTimer,readerCopySession,readerCopyRevision=0;
+let readerCopyTimer,readerCopySession,readerCopyRevision=0;
 let readerCopyRequest=0;
 function updateReaderCopyScope(session,retired,presentationChanged){
     // A pending copy may settle after phone B selects another answer.
@@ -484,60 +589,40 @@ async function readerCopy(text,revision=readerCopyRevision){
     const ok=await copyReaderText(text,isCurrent);
     if(isCurrent())announceCopy(ok?'已复制':'复制未完成',ok?'is-good':'is-error');
 }
-function readerCopyButton(label,text,streamAnswer){
+function readerCopyButton(text,streamAnswer){
+    const label='复制代码';
     const button=document.createElement('button');
     button.type='button';
     button.className='reader-copy';
     button.textContent=label;
+    button.title=label;
+    button.setAttribute?.('aria-label',label);
     const revision=readerCopyRevision;
     button.onclick=()=>streamAnswer
         ? (streamAnswer.contains(button)&&readerCopy(text)) : readerCopy(text,revision);
     return button;
 }
-function readStreamPlain(answer){
-    // Keep button space and exclude button labels from the text copied on demand.
-    answer.classList.add('reader-copying-plain');
-    try{return answer.innerText}finally{answer.classList.remove('reader-copying-plain')}
-}
-function updateReaderTools(answer,markdown,tail=null){
-    const streamAnswer=tail?answer:null;
-    readerPlain=streamAnswer?null:answer.innerText;
-    readerMarkdown=markdown||'';
-    const copyPlain=document.getElementById('reader-copy-plain');
-    copyPlain.disabled=streamAnswer?!answer.children.length:!readerPlain;
-    copyPlain.onclick=()=>readerCopy(streamAnswer?readStreamPlain(streamAnswer):readerPlain);
-    document.getElementById('reader-copy-markdown').disabled=!readerMarkdown;
+function updateReaderTools(answer,tail=null,preview=false){
     for(const block of tail||[...answer.children]){
-        const points=[...block.querySelectorAll('li')];
-        if(points.length){
-            // Read each item before adding controls and exclude child lists.
-            const copies=points.map(point=>[point,[...point.childNodes]
-                .filter(node=>node.nodeName!=='UL'&&node.nodeName!=='OL')
-                .map(node=>node.innerText??node.textContent).join('').trim()]);
-            for(const [point,text] of copies){
-                if(text)point.append(readerCopyButton('复制此项',text,streamAnswer));
-            }
-        }else if(block.tagName!=='HR'){
-            const isCode=block.tagName==='PRE';
-            const text=isCode?(block.querySelector('code')?.textContent||block.textContent):block.innerText;
-            if(!text.trim())continue;
-            const wrapper=document.createElement('div');
-            wrapper.className='reader-block';
-            block.replaceWith(wrapper);
-            wrapper.append(block,readerCopyButton(isCode?'复制代码':'复制此段',text,streamAnswer));
-        }
+        if(block.tagName!=='PRE')continue;
+        const text=block.querySelector('code')?.textContent||block.textContent;
+        if(!text.trim())continue;
+        const wrapper=document.createElement('div');
+        wrapper.className='reader-block';
+        block.replaceWith(wrapper);
+        wrapper.append(block);
+        if(!preview)wrapper.append(readerCopyButton(text,tail?answer:null));
     }
-}
-document.getElementById('reader-copy-plain').onclick=()=>readerCopy(readerPlain);
-document.getElementById('reader-copy-markdown').onclick=()=>readerCopy(readerMarkdown);"""
+}"""
 
 _READER_TRANSCRIPTS = """const transcriptPanel=document.getElementById('reader-transcripts');
 const transcriptList=transcriptPanel.querySelector('ul');
-let readerTranscriptsVisible=false,transcriptSession=null,transcriptRequest=null,transcriptShown='';
+let readerTranscriptsVisible=false,transcriptSession=null,transcriptRequest=null,transcriptShown='',transcriptTag='';
 function clearReaderTranscripts(){
     transcriptRequest?.abort();
     transcriptRequest=null;
     transcriptShown='';
+    transcriptTag='';
     keepReaderPosition(()=>transcriptList.replaceChildren());
 }
 function setReaderTranscriptsVisible(enabled){
@@ -556,16 +641,18 @@ async function syncReaderTranscripts(session,token){
     const timeout=setTimeout(()=>controller.abort(),2500);
     try{
         const response=await fetch('/transcripts?token='+encodeURIComponent(token),
-            {cache:'no-store',signal:controller.signal});
+            {cache:'no-store',signal:controller.signal,headers:transcriptTag?{'If-None-Match':transcriptTag}:{}});
         if(transcriptRequest!==controller)return;
+        if(response.status===304&&transcriptTag)return;
         if(!response.ok){
             const error=await readerResponseError(response);
-            if(transcriptRequest!==controller||retireReaderScene(error))return;
+            if(transcriptRequest!==controller||retireReaderScene(error)||error==='scene_busy')return;
             throw Error('转写未就绪');
         }
         const payload=await response.json();
         if(transcriptRequest!==controller)return;
         if(payload.session_id!==session){clearReaderTranscripts();return}
+        transcriptTag=response.headers?.get?.('ETag')||'';
         const rows=payload.transcripts;
         const key=JSON.stringify(rows);
         if(key===transcriptShown)return;
@@ -704,8 +791,8 @@ function update(s,revoked=false){
     refreshControls();
     if(s){
         const status=document.getElementById('status');
-        const phase=s.phase==='screenshot_capacity'?'本场题答容量已满，排队截图未发送':s.phase;
-        const label=waiting?phase:(phase||'已连接')+' · 已截图 '+(s.screenshot_count||0)
+        const phase=phaseLabel(s.phase);
+        const label=waiting?phase:phase+' · 已截图 '+(s.screenshot_count||0)
             +(screenshotWarnings.length?' · '+reviewText():'');
         showFeedback(status,label,screenshotWarnings.length?'is-warning':phaseTone(s.phase));
         if(session&&pendingReceipt&&screenshotSendRevision===null&&automaticReceiptPasses<maxAutomaticReceiptPasses){
@@ -736,7 +823,9 @@ async function send(command,revision=connectionRevision,batchId=screenshotBatchI
     const authorization='?token='+encodeURIComponent(token);
     const lookup='/receipt'+authorization+'&session_id='+encodeURIComponent(session)
         +'&request_id='+encodeURIComponent(request_id);
-    const labels={screenshot_capture:'截图已保存到待发批次',screenshot_submit_batch:'截图批次已进入解题队列'};
+    const labels={screenshot_capture:'截图已保存到待发批次',screenshot_submit_batch:'截图批次已进入解题队列',
+        reading_previous_block:'上一段',reading_next_block:'下一段',
+        reading_previous_question:'上一题',reading_latest_question:'最新题'};
     const reasons={image_not_ready:'请先截图，并等待截图完成',image_capacity:'截图已满，请先发送',
         image_capture_busy:'正在截图，请等待本次截图完成',
         'SCREEN-CAPTURE-FAILED':'当前屏幕截图失败','SCREEN-CAPTURE-CAPACITY':'截图已达大小上限',
@@ -754,6 +843,7 @@ async function send(command,revision=connectionRevision,batchId=screenshotBatchI
         'WORKER-COMMAND-TIMEOUT':'截图超时，请等待电脑端恢复',
         stale_session:'场次已变化，请等待同步',stale_reading:'答案已变化，请等待同步',
         requests_busy:'翻阅请求繁忙，请稍后再试',
+        scene_busy:'电脑暂时繁忙，请核对当前状态',
         screenshot_receipts_full:'本场截图回执记录已满，请在电脑端操作截图',
         request_not_admitted:'未收到原请求，可以重新操作',
         forbidden:'连接凭证无效，请在电脑重新扫码'};
@@ -834,6 +924,9 @@ async function send(command,revision=connectionRevision,batchId=screenshotBatchI
                 return;
             }
             const executed=response.ok&&result.accepted===true;
+            if(command==='screenshot_capture'&&Number.isSafeInteger(result.screenshot_count)){
+                labels[command]='第 '+result.screenshot_count+' 张截图已加入待发批次';
+            }
             const message=executed?'已执行'+(labels[command]?' · '+labels[command]:'')
                 :response.status>=500?'执行结果未确认':'未执行 · '+(reasons[result.error]||'请检查当前状态');
             showFeedback(feedback,message+suffix,executed?'is-good':response.status>=500?'is-warning':'is-error');
@@ -923,10 +1016,7 @@ captureButton.ondblclick=e=>e.preventDefault();captureButton.oncontextmenu=e=>e.
 
 
 def _reader_actions() -> str:
-    return ('<div id="reader-actions">'
-            '<button class="reader-copy" id="reader-copy-plain" disabled>复制纯文本</button> '
-            '<button class="reader-copy" id="reader-copy-markdown" disabled>复制 Markdown</button>'
-            '</div><span id="reader-copy-result" role="status"></span>'
+    return ('<span id="reader-copy-result" role="status"></span>'
             '<button id="reader-latest" hidden>有新答案 · 返回最新</button>')
 
 
@@ -937,7 +1027,7 @@ def _page(controller: bool) -> str:
                '<button data-command="reading_next_block" disabled>下一段</button>'
                '<button data-command="reading_previous_question" disabled>上一题</button>'
                '<button data-command="reading_latest_question" disabled>最新题</button>'
-               '<button id="capture" disabled>截图<br><small>长按／快双击<br>发送批次</small></button></div>'
+               '<button id="capture" disabled>截图</button></div>'
                '<div class="controller-feedback"><span id="hint" aria-live="polite">轻触截图 · 长按发送全部截图（快双击也可）</span>'
                ' <button id="receipt-retry" hidden style="font-size:13px;padding:3px 8px">核对上一笔截图</button>'
                '<span id="reading-hint" aria-live="polite"></span></div>' if controller else
@@ -987,6 +1077,7 @@ class _PhoneSnapshot:
     projection: dict
     encoded: bytes
     answer_html: dict[tuple[str, str, bool], str]
+    etag: str
 
 
 class SessionPhoneServer:
@@ -1017,6 +1108,7 @@ class SessionPhoneServer:
         self._writers: dict[asyncio.StreamWriter, _PhoneWriter] = {}
         self._probes = {role: _PhoneProbe() for role in ("a", "b")}
         self._screenshot_requests: dict[tuple[str, str], _PhoneRequest] = {}
+        self._submitted_batches: dict[tuple[str, int, str], asyncio.Task] = {}
         self._reading_requests: dict[tuple[str, str], _PhoneRequest] = {}
         self._snapshot_cache: dict[tuple[str, bool], _PhoneSnapshot] = {}
         self._browser_poll_generation = tokens.controller_generation
@@ -1025,6 +1117,7 @@ class SessionPhoneServer:
     def retire_scene(self) -> None:
         """Revoke per-scene state and buffered replies while keeping the listener."""
         self._snapshot_cache.clear()
+        self._submitted_batches.clear()
         for requests in (self._reading_requests, self._screenshot_requests):
             for entry in requests.values():
                 if not entry.task.done():
@@ -1200,6 +1293,7 @@ class SessionPhoneServer:
                 _, pending = await asyncio.wait(commands, timeout=max(0, command_deadline - loop.time()))
                 if not pending:
                     self._screenshot_requests.clear()
+                    self._submitted_batches.clear()
                     self._reading_requests.clear()
                 elif stopped:
                     raise TimeoutError("phone command close timed out")
@@ -1344,6 +1438,11 @@ class SessionPhoneServer:
                                                             "reading_navigation_revision",
                                                             "previous_session_id", "previous_answer_ids")})
             result.update(provenance(source))
+            if not result.get("selected_answer_id") and not result.get("raw_text") and not result.get("scene_idle"):
+                if source.get("answer_updating") is True:
+                    result["answer_updating"] = True
+                if source.get("previous_answer_text"):
+                    result["previous_answer_text"] = source["previous_answer_text"]
             if not selected_only:
                 result["recent_answers"] = [{**{key: answer.get(key) for key in answer_fields},
                                              **provenance(answer)}
@@ -1365,7 +1464,7 @@ class SessionPhoneServer:
         answer_html = {}
 
         def with_html(answer):
-            raw = str(answer.get("raw_text") or "")
+            raw = str(answer.get("raw_text") or answer.get("previous_answer_text") or "")
             complete = bool(answer.get("complete"))
             key = (str(answer.get("answer_id") or ""), raw, complete)
             html = answer_html.get(key, previous_html.get(key))
@@ -1375,6 +1474,10 @@ class SessionPhoneServer:
                     html = html.replace("<table ", '<div class="reader-table-scroll"><table ').replace(
                         "</table>", "</table></div>")
             answer_html[key] = html
+            if "previous_answer_text" in answer:
+                preview = dict(answer)
+                del preview["previous_answer_text"]
+                return {**preview, "raw_text": "", "html": "", "previous_answer_html": html}
             return {**answer, "raw_text": raw, "html": html}
 
         payload = result if role == "b" else with_html(result)
@@ -1384,7 +1487,8 @@ class SessionPhoneServer:
             return _STOPPED_RESPONSE[2]
         encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if len(encoded) <= MAX_RESPONSE:
-            self._snapshot_cache[cache_key] = _PhoneSnapshot(result, encoded, answer_html)
+            etag = _poll_tag(encoded)
+            self._snapshot_cache[cache_key] = _PhoneSnapshot(result, encoded, answer_html, etag)
         else:
             self._snapshot_cache.pop(cache_key, None)
         return encoded
@@ -1434,6 +1538,22 @@ class SessionPhoneServer:
         if payload.get("receipt_only") is True:
             return {"accepted": False, "error": "request_not_admitted"}
         return await self.command(payload)
+
+    async def _recheck_submitted_batch(self, payload: dict, controller_generation: int, accepted: dict) -> dict:
+        # Only a new request ID reaches this check. Reserve its receipt before
+        # awaiting the desktop gateway so concurrent retries share the result.
+        observed = self.controller_snapshot()
+        if isinstance(observed, Awaitable):
+            observed = await observed
+        if self._scene_stopped() or observed.get("session_id") != payload["session_id"]:
+            return {"accepted": False, "error": "stale_session"}
+        if observed.get("error"):
+            return {"accepted": False, "error": "scene_busy"}
+        current = observed.get("screenshot_batch_id")
+        if not current or current == payload["screenshot_batch_id"]:
+            return accepted
+        # A different pending batch needs the worker's current review result.
+        return await self._run_authorized_command(payload, controller_generation)
 
     async def _dispatch(self, payload: dict, controller_generation: int) -> tuple[int, dict]:
         session, request = payload.get("session_id"), payload.get("request_id")
@@ -1487,9 +1607,25 @@ class SessionPhoneServer:
                 del self._reading_requests[completed]
             # A receipt-only command wins the existing request slot if the
             # original has not arrived. Any late original then shares its refusal.
-            task = asyncio.create_task(self._run_authorized_command(payload, controller_generation))
+            # Different transport IDs (two tabs, fast gestures) may still be
+            # sending the same ordered image batch. A refused attempt must
+            # remain retryable after the user reviews the current images.
+            batch = payload.get("screenshot_batch_id")
+            batch_key = None
+            if (not receipt_only and payload["command"] == "screenshot_submit_batch"
+                    and isinstance(batch, str) and 0 < len(batch) <= 128):
+                batch_key = (session, controller_generation, batch)
+            task = self._submitted_batches.get(batch_key) if batch_key else None
+            if task is None or (task.done() and (task.cancelled() or task.exception() is not None
+                                                 or task.result().get("accepted") is not True)):
+                task = asyncio.create_task(self._run_authorized_command(payload, controller_generation))
+                task.add_done_callback(_observe_task_failure)
+                if batch_key:
+                    self._submitted_batches[batch_key] = task
+            elif task.done():
+                task = asyncio.create_task(self._recheck_submitted_batch(payload, controller_generation, task.result()))
+                task.add_done_callback(_observe_task_failure)
             entry = _PhoneRequest(fingerprint, task, controller_generation)
-            entry.task.add_done_callback(_observe_task_failure)
             requests[key] = entry
         if screenshot:
             result = await self._wait_screenshot_receipt(entry.task, session, request)
@@ -1524,6 +1660,8 @@ class SessionPhoneServer:
                 return 403, "application/json", {"error": "forbidden"}
             if self._active_session_id is not None and observed.get("session_id") != self._active_session_id():
                 return 409, "application/json", {"error": "stale_session"}
+            if observed.get("error") == "scene_busy":
+                return 503, "application/json", {"error": "scene_busy"}
             return 200, "application/json", self._snapshot(role, selected_only=selected_only, source=observed)
         if method == "GET" and path == "/transcripts" and role == "a" and self.confirmed_transcripts is not None:
             observed = self.confirmed_transcripts()
@@ -1533,6 +1671,8 @@ class SessionPhoneServer:
                 return 403, "application/json", {"error": "forbidden"}
             if self._active_session_id is not None and observed.get("session_id") != self._active_session_id():
                 return 409, "application/json", {"error": "stale_session"}
+            if observed.get("error") == "scene_busy":
+                return 503, "application/json", {"error": "scene_busy"}
             return 200, "application/json", observed
         if method == "GET" and path == "/receipt" and role == "b":
             status, result = await self._receipt_status(parse_qs(parsed.query), controller_generation)
@@ -1600,12 +1740,25 @@ class SessionPhoneServer:
                 if len(data) > MAX_RESPONSE:
                     status, kind, data = 503, "application/json", b'{"error":"snapshot_too_large"}'
                 role = urlsplit(target).path[1:] if status == 200 and kind == "text/html" else ""
-                response = _response_bytes(status, kind, data, role=role)
+                # Always reauthorize and ask the worker before validating an
+                # in-memory browser copy. Never return 304 for a retired scene.
+                cached = self._snapshot_cache.get((browser_role, browser_role == "a")) if browser_role else None
+                etag = ""
+                if status == 200 and cached is not None and cached.encoded is data:
+                    etag = cached.etag
+                elif status == 200 and method == "GET" and parsed.path == "/transcripts":
+                    etag = _poll_tag(data)
+                if etag:
+                    if headers.get("if-none-match") == etag:
+                        status, data = 304, b""
+                    response = _response_bytes(status, kind, data, etag=etag)
+                else:
+                    response = _response_bytes(status, kind, data, role=role)
                 if self._scene_stopped():
                     response = _STOPPED_FRAME if self._explicit_end() else _UNAVAILABLE_FRAME
                 writer.write(response)
                 await writer.drain()
-                if (browser_role is not None and status == 200 and not self._scene_stopped()
+                if (browser_role is not None and status in (200, 304) and not self._scene_stopped()
                         and self.endpoints and browser_generation == self.tokens.controller_generation):
                     if self._browser_poll_generation != browser_generation:
                         self._browser_polls.clear()

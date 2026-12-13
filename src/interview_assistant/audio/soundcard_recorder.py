@@ -69,7 +69,7 @@ class _SoundCardOpenError(RuntimeError):
 
 
 class _CapturePacketReader:
-    _pending_packet = (None, None)
+    _pending_packet = (None, None, False)
     _previous_packet_end = None
 
     def _padding_for_gap(self, frames, clock_delta):
@@ -145,11 +145,13 @@ class _CapturePacketReader:
                 quality_warning=(not self._native_loopback and self._pad_frames > 0
                                  and self._microphone_quality_warning(self._pad_frames, start)),
             )
-        self._packet = bounds, gap
+        # Timestamp errors and AUDCLNT_BUFFERFLAGS_SILENT do not make a
+        # packet synthetic. Only a non-empty GetBuffer supplies device PCM.
+        self._packet = bounds, gap, bool(frames)
         return data[0], frames, flags & ~_DATA_DISCONTINUITY
 
     def _record_chunk(self):
-        self._packet = None, None
+        self._packet = None, None, False
         chunk = self._read_native_or_silence(sys.modules["soundcard.mediafoundation"])
         # SoundCard can synthesize silence without ever calling GetBuffer.
         if self._packet[0] is None:
@@ -206,22 +208,23 @@ class _CapturePacketReader:
         samples = self.record(numframes=numframes)
         # A tail retains the entire native packet's evidence. The portion
         # preceding a sampling boundary may have carried the only gap marker.
-        self._pending_packet = None, None
+        self._pending_packet = None, None, False
         if self._pending_chunk.size:
-            packet_bounds, packet_gap = packets[-1]
+            packet_bounds, packet_gap, native = packets[-1]
             # Report a padded gap once. A damaged tail must still carry its fault.
-            self._pending_packet = packet_bounds, None if packet_gap and packet_gap.padded_frames else packet_gap
+            self._pending_packet = packet_bounds, None if packet_gap and packet_gap.padded_frames else packet_gap, native
+        has_device_pcm = any(native for _, _, native in packets)
         bounds = None
-        if packets and all(packet_bounds is not None for packet_bounds, _ in packets):
-            bounds = min(packet_bounds[0] for packet_bounds, _ in packets), max(packet_bounds[1] for packet_bounds, _ in packets)
+        if packets and all(packet is not None for packet, _, _ in packets):
+            bounds = min(packet[0] for packet, _, _ in packets), max(packet[1] for packet, _, _ in packets)
         repaired = None
-        for _, gap in packets:
+        for _, gap, _ in packets:
             if gap is not None:
                 if not gap.padded_frames:
-                    return samples, True, bounds, gap
+                    return samples, True, bounds, gap, has_device_pcm
                 if repaired is None or gap.quality_warning:
                     repaired = gap
-        return samples, False, bounds, repaired
+        return samples, False, bounds, repaired, has_device_pcm
 
 
 @lru_cache(maxsize=1)
@@ -232,10 +235,14 @@ def _tracked_recorder_type(base):
     return TrackedRecorder
 
 
-def read_soundcard_block(recorder, *, numframes: int):
+def read_soundcard_frame(recorder, *, numframes: int):
     if isinstance(recorder, _CapturePacketReader):
         return recorder.read_block(numframes)
-    return recorder.record(numframes=numframes), False, None, None
+    return recorder.record(numframes=numframes), False, None, None, True
+
+
+def read_soundcard_block(recorder, *, numframes: int):
+    return read_soundcard_frame(recorder, numframes=numframes)[:4]
 
 
 def soundcard_failure(error: BaseException, stage: str) -> dict:

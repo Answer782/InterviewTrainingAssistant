@@ -11,6 +11,7 @@ from ..asr.cloud_protocol import current_pack_hints
 from .context_pack import ContextPackError
 from .context_retriever import DEFAULT_COMPOUND_EVIDENCE_LIMIT
 from .context_retriever_factory import build_context_pack_retriever
+from .fact_review import FactReview
 from .material_versions import (
     RollbackObservation, observe_rollback, pending_version_retirements, prepare_version,
     read_local_catalog, retry_version_retirement, select_version, stage_version,
@@ -52,6 +53,7 @@ class PackPreview:
     index_digest: str = ""
     personal_sources: tuple[str, ...] = ()
     source_directory: Path | None = None
+    fact_review: FactReview | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,7 +119,7 @@ class PersonalMaterials:
             library.fixed_card_index(), ("knowledge/interview_context.md", *dossier_paths, *priority_notes),
             tuple(term for term, _weight in hints), tuple(aliases[:256]),
             bool(row.get("staged")), rollback_observation is not None, rollback_observation, rollback_error,
-            str(index_digest or ""), personal_sources, root,
+            str(index_digest or ""), personal_sources, root, prepared.fact_review,
         )
 
     def stage(self, source_dir: Path, *, keep=3, hotwords=None, cancelled=None) -> PackPreview:

@@ -1,6 +1,8 @@
 # Windows 便携包的第三方组件
 
-本次预览版的项目自有内容以[个人学习许可](../LICENSE)提供。既有 MIT 授权继续按[历史 MIT 许可](licenses/legacy-application-MIT.txt)行使。便携候选包含 Python 及其依赖的第三方运行时，第三方文件适用各自的声明和许可。`notices/runtime-dependencies.json` 记录已收集文件对应的顶层 wheel 及 PyInstaller 版本。`notices/runtime-setuptools-vendored-dependencies.json` 记录同一构建中从 `setuptools` 内嵌目录收集的依赖，这些依赖的许可文件位于 `notices/setuptools-vendored/`。两份清单各自保留对应来源和版本，同名包可以出现在两份清单中。`notices/native-runtime.json` 记录 Qt、PySide6、Shiboken 和 Visual C++ 运行库在 ZIP 中的路径、文件版本、SHA-256 及能匹配到的 wheel 文件。 [应用许可](../LICENSE)
+本次预览版的项目自有内容以[个人学习许可](../LICENSE)提供。既有 MIT 授权继续按[历史 MIT 许可](licenses/legacy-application-MIT.txt)行使。第三方文件适用各自的声明和许可。
+
+`notices/runtime-dependencies.json` 记录已收集文件对应的顶层 wheel 及 PyInstaller 版本。`notices/runtime-setuptools-vendored-dependencies.json` 记录同一构建中从 `setuptools` 内嵌目录收集的依赖，这些依赖的许可文件位于 `notices/setuptools-vendored/`。两份清单各自保留对应来源和版本，同名包可以出现在两份清单中。`notices/native-runtime.json` 记录随包原生组件的路径、文件版本、SHA-256 及能匹配到的 wheel 文件。
 
 | 组件 | 随包材料 |
 | --- | --- |
@@ -35,7 +37,7 @@
 
 构建锁定 `PySide6`、`PySide6-Essentials` 和 `shiboken6` 的 Windows x64 wheel，版本均为 `6.8.3`。此工程从上游 wheel 提取所列文件，构建时未对 Qt 或绑定源码打补丁。完整 GPL／LGPL 文本直接取自 PySide 上游 `v6.8.3` 对应的提交 `3ae6c97953d563c33ff630f259716b01b81aa531`。原 wheel 附带的商业许可引用文件作为上游声明原样保留。 [Qt 源码校验值](https://download.qt.io/archive/qt/6.8/6.8.3/submodules/qtbase-everywhere-src-6.8.3.tar.xz.mirrorlist) · [PySide 源码校验值](https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-6.8.3-src/pyside-setup-everywhere-src-6.8.3.tar.xz.mirrorlist)
 
-公开提供二进制前，需随同一发布记录提供相应完整源码和构建脚本的等价下载，核对实际 wheel 构建所用的配置、任何上游补丁和 QtBase 内嵌第三方声明。上表提供经上游索引核实的源码版本和校验值，实际 wheel 的完整构建输入仍待确认。 [LGPL v3 第 4 条](licenses/qt/LGPL-3.0-only.txt) · [GPL v3 第 6 条](licenses/qt/GPL-3.0-only.txt) · [Qt 第三方许可及 SBOM](https://doc.qt.io/qt-6.8/licensing.html)
+[下载与本版对应的 Qt 6.8.3 源码和构建资料](https://github.com/Answer782/InterviewTrainingAssistant/tree/qt-6.8.3-source)。上表列出上游索引中的源码版本和校验值。 [LGPL v3 第 4 条](licenses/qt/LGPL-3.0-only.txt) · [GPL v3 第 6 条](licenses/qt/GPL-3.0-only.txt) · [Qt 第三方许可及 SBOM](https://doc.qt.io/qt-6.8/licensing.html)
 
 ### 替换和重建
 
@@ -47,6 +49,17 @@
 
 ## Microsoft Visual C++ 运行库
 
-Windows 公开包使用 Windows 系统安装的 Microsoft Visual C++ v14 x64 运行库。首次使用或遇到运行库缺失时，请[从微软官方下载页](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/)安装或更新 x64 版本。
+**公开 ZIP 从系统加载 Microsoft Visual C++ v14 x64 运行库，包内不附带该运行库。** 启动前请从 [Microsoft 官方下载页](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) 安装或更新 x64 版。Windows API set 与 UCRT 使用操作系统提供的版本。
 
-公开包的 NumPy 2.4.6 从官方同版本源码构建，使用标准系统 DLL 名称。Qt 6.8.3、PySide6 与 Shiboken 的对应源码、公开构建脚本与版本校验随同发布提供。从锁定的官方 Python wheel 自行构建的是本地构建产物，软件的公开 Windows 包以发布页校验为准。
+公开 ZIP 使用针对标准 CRT 名称重制的 NumPy 2.4.6 wheel。开发环境按 `requirements.lock` 获取的上游 wheel 可能含有改名的 DLL。两种构建的二进制内容和摘要会有差别。以下是开发包中涉及的文件及来源，供自行构建时核对。 [Microsoft 确定要再分发的 DLL](https://learn.microsoft.com/en-us/cpp/windows/determining-which-dlls-to-redistribute) · [Visual Studio 2022 可再分发清单](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
+
+| 文件 | 核对结果 |
+| --- | --- |
+| `msvcp140.dll`、`MSVCP140_1.dll`、`MSVCP140_2.dll`、`vcruntime140.dll`、`vcruntime140_1.dll` | 开发包中的 14.39.33520.0 来自 PySide6／Shiboken 的锁定 wheel，签名显示 The Qt Company Oy。Microsoft 的公开清单以许可及所列来源目录为条件。 |
+| `msvcp140-a4c2229bdc2a2a630acdc095b4d86008.dll` | NumPy 2.4.6 wheel 的 `numpy.libs` 内为 14.40.33810.0，签名显示 Microsoft Windows Hardware Compatibility Publisher。NumPy 的 `_pocketfft_umath` 和 `_multiarray_umath` 按该改名导入。官方 x64 安装包提供标准名称的运行库，当前记录没有该改名文件的再分发依据。 |
+
+语义模型、用户资料、设置、密钥、手机令牌和诊断由用户另行管理。另行引入模型时，以所选模型自身的许可和模型卡为准。
+
+## 可选 4B 安装包
+
+独立安装包使用 Qwen 官方发布的 Qwen3-Embedding-4B Q4_K_M GGUF，许可为 Apache-2.0。随包的 llama.cpp Windows Vulkan 运行组件来自 b13043，许可为 MIT。ZIP 内附两份许可和运行组件原附的 LLVM OpenMP 许可。模型与运行组件的来源及 SHA-256 写入安装包回执。 [Qwen GGUF 模型卡](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF/tree/f4602530db1d980e16da9d7d3a70294cf5c190be) · [llama.cpp b13043](https://github.com/ggml-org/llama.cpp/releases/tag/b13043)

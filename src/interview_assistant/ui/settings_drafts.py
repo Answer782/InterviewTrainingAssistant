@@ -8,6 +8,22 @@ from PySide6.QtWidgets import (
 )
 
 from .theme import DESKTOP_COLORS, DESKTOP_PALETTES, refresh_widget_property
+from ..config import LIVE_ANSWER_SETTINGS, LIVE_DISPLAY_SETTINGS
+
+
+def change_timing(field):
+    """Use the same save scope in the footer and in the detailed preview."""
+    if field == "interviewer_final_delay_ms":
+        return "下一轮计时"
+    if field in LIVE_DISPLAY_SETTINGS:
+        return "保存后"
+    if field in LIVE_ANSWER_SETTINGS:
+        return "下一道新题"
+    if field in {"auto_start_training", "guardian_max_reopens"}:
+        return "下次启动"
+    if field in {None, "credential_draft", "provider_draft"}:
+        return "另行保存"
+    return "下次开场"
 
 
 class SettingsDrafts:
@@ -17,6 +33,8 @@ class SettingsDrafts:
         self._admit_popup = admit_popup
         self._labels = tuple(self._navigation.item(index).text() for index in range(self._navigation.count()))
         self._tracked = [[] for _ in self._labels]
+        self._last_summary = ""
+        self._changed_fields = set()
         self._refresh_later = QTimer(dialog)
         self._refresh_later.setSingleShot(True)
         self._refresh_later.timeout.connect(self.refresh)
@@ -32,7 +50,7 @@ class SettingsDrafts:
                        + draft_metrics.horizontalAdvance(f"{label} *") - option.fontMetrics.horizontalAdvance(label)
                        for row, label in enumerate(self._labels))
         chrome = 2 * self._navigation.frameWidth() + self._navigation.verticalScrollBar().sizeHint().width()
-        self._navigation.setMaximumWidth(max(168, captions + chrome))
+        self._navigation.setFixedWidth(max(160, captions + chrome))
 
     def watch(self, row, read, *signals, saved=None, field=None, widgets=()) -> None:
         if saved is None:
@@ -68,6 +86,14 @@ class SettingsDrafts:
                      if any(field not in ignore and read() != saved()
                             for field, read, saved, _widgets in self._tracked[row]))
 
+    def changed_values(self):
+        """Read the same baselines as the draft marks without running save or validation."""
+        for row in self._tracked:
+            for field, read, saved, widgets in row:
+                before, after = saved(), read()
+                if before != after:
+                    yield field, before, after, widgets
+
     def refresh(self) -> None:
         scheme = self._dialog.reading_controls["desktop_color_scheme"].currentData()
         danger = DESKTOP_PALETTES.get(scheme, DESKTOP_COLORS)["danger"]
@@ -77,11 +103,14 @@ class SettingsDrafts:
             if (buddy := label.buddy()) is not None:
                 labels.setdefault(buddy, []).append(label)
         dirty_controls = {}
+        dirty_fields = set()
         for row, label in enumerate(self._labels):
             row_dirty = False
             for _field, read, saved, widgets in self._tracked[row]:
                 changed = read() != saved()
                 row_dirty |= changed
+                if changed:
+                    dirty_fields.add((_field, None if _field else id(read)))
                 for widget in widgets:
                     for target in (widget, *labels.get(widget, ())):
                         dirty_controls[target] = dirty_controls.get(target, False) or changed
@@ -96,6 +125,28 @@ class SettingsDrafts:
             if bool(widget.property("unsaved")) != changed:
                 refresh_widget_property(widget, "unsaved", changed)
         self._refresh_category_picker()
+        self._show_change_summary(dirty_fields)
+
+    def show_empty_preview(self):
+        """Let the next edit replace this status just as it replaces the draft count."""
+        self._changed_fields = set()
+        self._last_summary = "没有待保存的变更。"
+        self._dialog.message.setText(self._last_summary)
+
+    def _show_change_summary(self, dirty_fields):
+        dialog = self._dialog
+        # Keep validation, write failures and repair notices visible.
+        if dialog.write_active or self._changed_fields == dirty_fields or dialog.message.toolTip() != self._last_summary:
+            return
+        self._changed_fields = dirty_fields
+        groups = {}
+        for field, _ in dirty_fields:
+            when = change_timing(field)
+            groups[when] = groups.get(when, 0) + 1
+        parts = [f"{count} 项{when}" + ("" if when == "另行保存" else "生效")
+                 for when, count in sorted(groups.items())]
+        self._last_summary = (f"已修改 {len(dirty_fields)} 项，" + "，".join(parts)) if parts else ""
+        dialog.message.setText(self._last_summary)
 
     def confirm_discard(self, proceed, *, rows=None, ignore=(), saving=False) -> bool:
         """Return whether an unsaved draft diverted the requested action to a prompt."""

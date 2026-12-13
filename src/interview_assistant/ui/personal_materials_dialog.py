@@ -10,18 +10,19 @@ from threading import Event
 from PySide6.QtCore import QRunnable, QThreadPool, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFormLayout, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPlainTextEdit, QPushButton, QSpinBox, QVBoxLayout, QWidget,
+    QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
+    QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
 )
 
 from ..answer_preferences import AnswerExpressionPreferences
 from ..knowledge.context_pack import ContextPackError
+from ..knowledge.fact_review import FACT_KINDS
 from ..knowledge.material_versions import MaterialVersionCleanupError, MaterialVersionPublicationError
 from ..knowledge.pack_provenance import read_reference
 from ..knowledge.personal_materials import MaterialVersionPreviewError, PersonalMaterials
 from ..knowledge.project_registry import PackRegistryError
 from .capture_protection import choose_sensitive_path
-from .dialog_geometry import FittedTextView, WorkAreaDialog, scroll_dialog_body
+from .dialog_geometry import ActionRows, FittedTextView, WorkAreaDialog, scroll_dialog_body
 
 
 class _LocalOperation(QRunnable):
@@ -53,15 +54,33 @@ class _LocalOperation(QRunnable):
             pass
 
 
+def _review_notice(value):
+    review = getattr(value, "fact_review", None)
+    if review is not None and review.warning_count:
+        return f" 有 {review.warning_count} 条事实核对提示，可继续试用。"
+    return ""
+
+
 def _preview_text(value):
     fixed = "\n".join(f"{card_id} · {category}" for card_id, category in value.fixed_cards)
     aliases = "\n".join(f"{term} · {'、'.join(forms)}" + (f" · {expansion}" if expansion else "")
                         for term, forms, expansion in value.aliases)
     personal = "\n".join(value.personal_sources) or "没有可识别的本人优先来源，涉及个人事实时按待核实处理。"
     index = f"已加载并核对 · {value.index_digest[:12]}" if value.index_digest else "未核对到索引摘要"
+    review = getattr(value, "fact_review", None)
+    facts = ""
+    if review is not None:
+        counts = "、".join(f"{FACT_KINDS.get(kind, '未分类')} {count} 条" for kind, count in review.counts)
+        if review.warning_count:
+            facts = "事实待核对 · 按编号查看事实账本或冲突报告，核实前请勿采用有争议的数字和职责。\n"
+            facts += "\n".join(review.warnings) + "\n"
+            if review.warning_count > len(review.warnings):
+                facts += f"以上仅列出前 {len(review.warnings)} 条，请复核完整账本。\n"
+        if counts:
+            facts += f"事实分类 · {counts}\n\n"
     return (
         f"{value.company} · {value.role}\n{value.project_id}\n版本 {value.version or value.epoch[:12]}\n"
-        f"更新时间 {value.updated_at}\n\n固定稿 ({len(value.fixed_cards)})\n{fixed or '无'}\n\n"
+        f"更新时间 {value.updated_at}\n\n{facts}固定稿 ({len(value.fixed_cards)})\n{fixed or '无'}\n\n"
         + f"语义索引\n{index}\n\n本人资料来源\n{personal}\n\n"
         + "项目笔记与知识参考\n" + "\n".join(value.notes)
         + "\n\n热词\n" + ("、".join(value.hotwords) or "无")
@@ -182,7 +201,7 @@ class ProjectSelectionPreview(WorkAreaDialog):
         delta = _pack_delta(previous, value)
         preferences = _answer_preference_delta(self.compare_from, self.compare_to, value.project_id)
         self.details.setPlainText("\n\n".join(part for part in (delta, preferences, _preview_text(value)) if part))
-        self.status.setText("已核对当前版本。确认后将在下次开场使用此项目。")
+        self.status.setText("已核对当前版本。确认后将在下次开场使用此项目。" + _review_notice(value))
         self.confirm_button.setEnabled(True)
         self.fit_content_height()
 
@@ -193,7 +212,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
     _finished = Signal(object, str)
 
     def __init__(self, paths, current_project_id, hotwords_for_project, parent=None, *,
-                 admit_popup=None, retirement_projects=(), retirement_handles_unconfirmed=False):
+                 admit_popup=None, retirement_projects=(), retirement_handles_unconfirmed=False, preview_current=True):
         super().__init__(parent)
         self._admit_popup = admit_popup
         self.service = PersonalMaterials(paths, isolate_models=True)
@@ -211,30 +230,34 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         self._finished.connect(self._receive, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle("本地项目资料")
         outer = QVBoxLayout(self)
-        guide = QPushButton("制作说明与 AI 提示词")
+        guide = self.guide_button = QPushButton("制作说明与 AI 提示词")
         guide.clicked.connect(self._open_pack_guide)
         outer.addWidget(guide, alignment=Qt.AlignmentFlag.AlignLeft)
         layout = QVBoxLayout(scroll_dialog_body(outer, fit_dialog=self))
         layout.setContentsMargins(0, 0, 0, 0)
         form = QFormLayout()
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.project = QComboBox()
-        self.keep = QSpinBox()
-        self.keep.setRange(2, 5)
-        self.keep.setValue(3)
+        self.project.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.project.setMinimumContentsLength(6)
+        self.keep = QComboBox()
+        for count in range(2, 6):
+            self.keep.addItem(str(count), count)
+        self.keep.setCurrentIndex(self.keep.findData(3))
         self.keep.setEnabled(paths.portable)
         form.addRow("预览项目", self.project)
         form.addRow("此操作保留版本数", self.keep)
         layout.addLayout(form)
-        actions = QGridLayout()
+        actions = ActionRows(fill_width=True)
         self.import_button = QPushButton("导入到试用区")
         self.current_button = QPushButton("预览当前版")
         self.staged_button = QPushButton("预览待试用版")
         self.activate_button = QPushButton("确认启用本版")
         self.rollback_button = QPushButton("回退上次可用版")
         self.retirement_button = QPushButton("重试清理退役版本")
-        for index, button in enumerate((self.import_button, self.current_button, self.staged_button,
-                                        self.activate_button, self.rollback_button)):
-            actions.addWidget(button, index // 2, index % 2)
+        for button in (self.import_button, self.current_button, self.staged_button,
+                       self.activate_button, self.rollback_button):
+            actions.addWidget(button)
         layout.addLayout(actions)
         layout.addWidget(self.retirement_button)
         self.choose_button = QPushButton("选择这个项目")
@@ -246,12 +269,12 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         layout.addWidget(self.status)
         self.details = FittedTextView(self, collapse_empty=True)
         layout.addWidget(self.details)
-        check_row = QHBoxLayout()
+        check_row = ActionRows(fill_width=True)
         self.question = QLineEdit()
         self.question.setMaxLength(4096)
         self.question.setPlaceholderText("留空运行包内样例，也可输入一个本地自检问题")
         self.check_button = QPushButton("运行本地自检")
-        check_row.addWidget(self.question, 1)
+        check_row.addWidget(self.question)
         check_row.addWidget(self.check_button)
         layout.addLayout(check_row)
         self.results = FittedTextView(self, collapse_empty=True)
@@ -260,7 +283,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         self.source_button.setEnabled(False)
         self.source_button.clicked.connect(self._open_source_directory)
         layout.addWidget(self.source_button)
-        close = QPushButton("关闭")
+        close = self.close_button = QPushButton("关闭")
         close.clicked.connect(self.reject)
         outer.addWidget(close)
         self.project.currentIndexChanged.connect(lambda: self._preview(False))
@@ -276,7 +299,12 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         except (OSError, ValueError):
             self._retirement_directory_unconfirmed = True
         self._list_projects(current_project_id)
-        self._preview(False)
+        # A walkthrough can move on immediately without opening a pack or starting a worker.
+        if preview_current:
+            self._preview(False)
+        else:
+            self.status.setText("请选择要预览的版本。" if self.project.count() else "尚无本地资料包，可以先浏览后续步骤。")
+            self._set_buttons()
         if self._retirement_directory_unconfirmed:
             self.status.setText("退役版本清理状态未确认，请重新检查目录。")
         elif self._retirement_handles_unconfirmed and not self.project.currentText():
@@ -442,6 +470,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
     def _show_preview(self, staged, value, previous=None):
         self.preview = staged, value
         status = "已核对待试用版本。" if staged else "已核对当前版本。"
+        status += _review_notice(value)
         if value.rollback_error:
             status += f" {value.rollback_error}"
         if self._retirement_directory_unconfirmed:
@@ -495,7 +524,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
             admit_popup=self._admit_popup, stop_requested=self._stop_requested.is_set)
         if not choice or self._stop_requested.is_set():
             return
-        path, keep = Path(choice), self.keep.value()
+        path, keep = Path(choice), self.keep.currentData()
         terms = self.hotwords_for_project(path.name)
 
         def stage():
@@ -522,7 +551,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
     def _activate(self):
         if self.preview is None or not self.preview[0]:
             return
-        value, keep = self.preview[1], self.keep.value()
+        value, keep = self.preview[1], self.keep.currentData()
         terms = self.hotwords_for_project(value.project_id)
         self._run(lambda: self.service.activate(value.project_id, expected_epoch=value.epoch,
                                                 expected_version=value.fingerprint,
@@ -532,7 +561,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
     def _rollback(self):
         if self.preview is None or self.preview[1].rollback_observation is None:
             return
-        value, keep = self.preview[1], self.keep.value()
+        value, keep = self.preview[1], self.keep.currentData()
         terms = self.hotwords_for_project(value.project_id)
         self._run(lambda: self.service.rollback(value.project_id, rollback_observation=value.rollback_observation,
                                                 keep=keep, hotwords=terms,

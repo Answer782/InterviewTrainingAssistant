@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
-from .. import __version__
+from .. import DISPLAY_VERSION
 from ..application.user_data_management import (
     PORTABLE_PREFERENCE_LABELS,
     UserDataCancelled,
@@ -70,7 +70,8 @@ def portable_preferences_draft(dialog, settings):
 def stage_portable_preferences(dialog, values):
     """Put previewed changes in the existing draft; Save owns the transaction."""
     controls = _portable_controls(dialog)
-    dialog.imported_preferences = getattr(dialog, "imported_preferences", {}) | dict(values)
+    values = {field: value for field, value in values.items() if field in controls}
+    dialog.imported_preferences = getattr(dialog, "imported_preferences", {}) | values
     for field, value in values.items():
         control = controls.get(field)
         if isinstance(control, QComboBox) and (index := control.findData(value)) >= 0:
@@ -98,7 +99,7 @@ def add_data_locations(layout, parent, paths, *, build=None):
     digest = build.get("sha256", "")
     identity = f" · 构建 {digest[:12]}" if digest else ""
     form = "独立便携数据" if paths.portable else "本机数据"
-    version = QLabel(f"程序 {__version__}{identity} · {form}", parent)
+    version = QLabel(f"程序 {DISPLAY_VERSION}{identity} · {form}", parent)
     version.setWordWrap(True)
     version.setToolTip(digest)
     layout.addWidget(version)

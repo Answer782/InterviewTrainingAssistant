@@ -18,7 +18,15 @@ from typing import TypeVar
 
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QPlatformSurfaceEvent, QWindow
-from PySide6.QtWidgets import QApplication, QDialog, QFileDialog, QLabel, QPushButton, QWidget
+from PySide6.QtWidgets import (
+    QApplication,
+    QDialog,
+    QFileDialog,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QWidget,
+)
 from shiboken6 import isValid
 
 from ..diagnostic_events import (
@@ -88,9 +96,98 @@ class WindowsCaptureApi:
         user.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
         user.GetAncestor.restype = wintypes.HWND
         self.user32 = user
+        self._enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        user.EnumThreadWindows.argtypes = [wintypes.DWORD, self._enum_proc, wintypes.LPARAM]
+        user.EnumThreadWindows.restype = wintypes.BOOL
+        user.IsWindowVisible.argtypes = [wintypes.HWND]
+        user.IsWindowVisible.restype = wintypes.BOOL
+        user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        user.GetClassNameW.restype = ctypes.c_int
+        user.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+        user.GetWindowLongW.restype = wintypes.LONG
         self.dwm = ctypes.WinDLL("dwmapi", use_last_error=True)
         self.dwm.DwmIsCompositionEnabled.argtypes = [ctypes.POINTER(wintypes.BOOL)]
         self.dwm.DwmIsCompositionEnabled.restype = ctypes.c_long
+
+    def observe_native_popups(self, app: QApplication, before_show: Callable[[int], None]) -> bool:
+        """Handle synchronous popup creation only on the calling Qt GUI thread."""
+        from threading import get_native_id
+
+        user = self.user32
+        if user is None:
+            return False
+
+        class Message(ctypes.Structure):
+            _fields_ = [("param", wintypes.LPARAM), ("value", wintypes.WPARAM),
+                        ("kind", wintypes.UINT), ("hwnd", wintypes.HWND)]
+
+        callback = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM)
+        user.SetWindowsHookExW.argtypes = [ctypes.c_int, callback, wintypes.HINSTANCE, wintypes.DWORD]
+        user.SetWindowsHookExW.restype = wintypes.HANDLE
+        user.CallNextHookEx.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.WPARAM, wintypes.LPARAM]
+        user.CallNextHookEx.restype = ctypes.c_ssize_t
+        user.UnhookWindowsHookEx.argtypes = [wintypes.HANDLE]
+        name = ctypes.create_unicode_buffer(256)
+        applying = False
+
+        @callback
+        def observe(code, flags, address):
+            nonlocal applying
+            if code == 0 and not applying:
+                message = Message.from_address(address)
+                # WM_SHOWWINDOW and WM_WINDOWPOSCHANGING. SetWindowPos can
+                # show an input-method popup without a Qt event or WM_SHOWWINDOW.
+                if message.kind in (0x18, 0x46):
+                    hwnd = message.hwnd
+                    if (hwnd and not user.IsWindowVisible(hwnd) and user.GetAncestor(hwnd, 2) == hwnd
+                            and user.GetClassNameW(hwnd, name, len(name)) and not name.value.startswith("Qt")):
+                        applying = True
+                        try:
+                            before_show(hwnd)
+                        finally:
+                            applying = False
+            return user.CallNextHookEx(None, code, flags, address)
+
+        # WH_CALLWNDPROC without a DLL, limited to this app's UI thread.
+        self._observer = observe
+        hook = user.SetWindowsHookExW(4, observe, None, get_native_id())
+        if hook:
+            app.aboutToQuit.connect(lambda: user.UnhookWindowsHookEx(hook))
+        else:
+            LOG.warning("CAPTURE-PROTECTION-NATIVE-OBSERVER-UNAVAILABLE")
+        return bool(hook)
+
+    def native_popups(self) -> list[int]:
+        """Include hidden native popups to cover their next show after a preference change."""
+        if self.user32 is None:
+            return []
+        from threading import get_native_id
+
+        handles = []
+        name = ctypes.create_unicode_buffer(256)
+
+        @self._enum_proc
+        def visit(hwnd, _):
+            if self.user32.IsWindowVisible(hwnd) or self.user32.GetWindowLongW(hwnd, -16) & 0x80000000:
+                # Qt surfaces have their own pre-show and recreation checks.
+                if self.user32.GetClassNameW(hwnd, name, len(name)) and not name.value.startswith("Qt"):
+                    handles.append(hwnd)
+            return True
+
+        self.user32.EnumThreadWindows(get_native_id(), visit, 0)
+        return handles
+
+    def cloak(self, hwnd: int, hidden: bool) -> bool:
+        """Keep a rejected popup out of composition while Qt finishes Show."""
+        if not hwnd or self.user32 is None:
+            return False
+        pid = wintypes.DWORD()
+        if (not self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                or pid.value != os.getpid() or self.user32.GetAncestor(hwnd, 2) != hwnd):
+            return False
+        value = wintypes.BOOL(hidden)
+        return self.dwm.DwmSetWindowAttribute(
+            wintypes.HWND(hwnd), 13, ctypes.byref(value), ctypes.sizeof(value)) == 0  # DWMWA_CLOAK
 
     def apply(self, hwnd: int, enabled: bool = True) -> CaptureResult:
         target = WDA_EXCLUDEFROMCAPTURE if enabled else WDA_NONE
@@ -141,11 +238,51 @@ class CaptureProtection(QObject):
         self.sink = sink
         self.enabled = True
         self._busy = False
+        self._applying: set[QObject] = set()
+        self._withdrawals = weakref.WeakKeyDictionary()
+        # QWidget children alone cannot conceal self-painted menus, tooltips
+        # or a window frame. Enforce fail-closed presentation on real HWNDs.
+        self._native_windows = app.platformName() == "windows"
+        self._native_results: dict[int, CaptureResult] = {}
+        self._native_cloaked: set[int] = set()
+        self._native_refresh = QTimer(self)
+        self._native_refresh.setSingleShot(True)
+        self._native_refresh.timeout.connect(self._refresh_native_popups)
+        if self._native_windows:
+            # Qt otherwise snapshots transient content in separate QRollEffect
+            # and QFadeEffect windows. Avoid those surfaces even across toggles.
+            for effect in (Qt.UIEffect.UI_AnimateMenu, Qt.UIEffect.UI_FadeMenu,
+                           Qt.UIEffect.UI_AnimateCombo, Qt.UIEffect.UI_FadeTooltip,
+                           Qt.UIEffect.UI_AnimateTooltip):
+                app.setEffectEnabled(effect, False)
+        self._blocked_opacity: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._results: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         self._destruction_observed: weakref.WeakSet = weakref.WeakSet()
         self._sensitive_windows: weakref.WeakSet = weakref.WeakSet()
         self._concealed_bodies: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
         app.installEventFilter(self)
+        self._observer_ready = True
+        if self._native_windows and isinstance(self.api, WindowsCaptureApi):
+            self._observer_ready = self.api.observe_native_popups(app, self._before_native_show)
+
+    def _before_native_show(self, hwnd: int) -> None:
+        if not isValid(self):
+            return
+        self._native_results[hwnd] = self._check_native_popup(hwnd)
+        self._queue_native_refresh()
+
+    def _check_native_popup(self, hwnd: int) -> CaptureResult:
+        result = self.api.apply(hwnd, self.enabled)
+        if self.enabled and (result.state != "applied" or result.affinity != WDA_EXCLUDEFROMCAPTURE):
+            if self.api.cloak(hwnd, True):
+                self._native_cloaked.add(hwnd)
+        elif hwnd in self._native_cloaked and self.api.cloak(hwnd, False):
+            self._native_cloaked.discard(hwnd)
+        return result
+
+    def _queue_native_refresh(self) -> None:
+        if isValid(self) and not self._native_refresh.isActive():
+            self._native_refresh.start(0)
 
     def _prune_destroyed(self) -> None:
         """Forget dead C++ objects even when their Python wrappers remain held."""
@@ -166,13 +303,27 @@ class CaptureProtection(QObject):
                 owner._results.pop(original, None)
                 owner._destruction_observed.discard(original)
                 owner._concealed_bodies.pop(original, None)
+                owner._blocked_opacity.pop(original, None)
         window.destroyed.connect(destroyed)
         self._destruction_observed.add(window)
+
+    def _refresh_native_popups(self) -> None:
+        if not self._native_windows:
+            return
+        # Native input methods can add a window after Qt's FocusIn event.
+        # Stay within this thread. apply() checks PID and top-level ownership.
+        old = self._native_results
+        self._native_results = {hwnd: self._check_native_popup(hwnd) for hwnd in self.api.native_popups()}
+        self._native_cloaked.intersection_update(self._native_results)
+        if self._native_results != old:
+            self.statusChanged.emit(self.status_text)
 
     @property
     def status_text(self) -> str:
         self._prune_destroyed()
-        rows = list(self._results.values())
+        rows = [*self._results.values(), *self._native_results.values()]
+        if self.enabled and not self._observer_ready:
+            return "屏幕捕获保护：原生弹窗保护未确认，请重启应用后重试"
         for state in ("failed", "unsupported", "unverified", "applied", "disabled"):
             for row in rows:
                 if row.state == state:
@@ -182,7 +333,10 @@ class CaptureProtection(QObject):
     @property
     def needs_retry(self) -> bool:
         self._prune_destroyed()
-        return any(row.state not in ("applied", "disabled") for row in self._results.values())
+        if self.enabled and not self._observer_ready:
+            return True
+        return any(row.state not in ("applied", "disabled")
+                   for row in (*self._results.values(), *self._native_results.values()))
 
     def set_enabled(self, enabled: bool, *, force: bool = False) -> None:
         """Apply a committed preference to existing handles and future surfaces."""
@@ -204,10 +358,18 @@ class CaptureProtection(QObject):
             if hwnd and hwnd not in seen:
                 seen.add(hwnd)
                 self._protect(window, lambda hwnd=hwnd: hwnd)
-        for window, old in previous:
-            if isValid(window) and isinstance(window, QWindow) and old.hwnd not in seen:
-                seen.add(old.hwnd)
-                self._protect(window, lambda hwnd=old.hwnd: hwnd)
+        # A visible QWindow may have been created during another apply call.
+        # Only query winId on a live surface. A hidden, destroyed QWindow
+        # must not be recreated by a preference change.
+        handles = {w: row.hwnd for w, row in previous if isValid(w) and isinstance(w, QWindow)}
+        for window in app.topLevelWindows():
+            if isValid(window) and window.isVisible():
+                handles[window] = int(window.winId())
+        for window, hwnd in handles.items():
+            if isValid(window) and hwnd and hwnd not in seen:
+                seen.add(hwnd)
+                self._protect(window, lambda hwnd=hwnd: hwnd)
+        self._refresh_native_popups()
         self.statusChanged.emit(self.status_text)
 
     def check_current(self, expected_enabled: bool) -> CaptureProtectionCheck:
@@ -219,14 +381,15 @@ class CaptureProtection(QObject):
             return CaptureProtectionCheck(expected_enabled, False, 0, "CAPTURE-PROTECTION-BUSY")
         self.set_enabled(expected_enabled, force=True)
         self._prune_destroyed()
-        rows = list(self._results.values())
+        rows = [*self._results.values(), *self._native_results.values()]
         count = len({row.hwnd for row in rows if row.hwnd})
         target = WDA_EXCLUDEFROMCAPTURE if expected_enabled else WDA_NONE
         state = "applied" if expected_enabled else "disabled"
-        confirmed = bool(rows) and len(rows) <= 256 and all(
+        monitored = not expected_enabled or self._observer_ready
+        confirmed = monitored and bool(self._results) and len(rows) <= 256 and all(
             type(row) is CaptureResult and row.hwnd > 0 and row.enabled is expected_enabled
             and row.state == state and row.affinity == target for row in rows)
-        code = ("" if confirmed else "CAPTURE-PROTECTION-NO-WINDOW" if not rows
+        code = ("" if confirmed else "CAPTURE-PROTECTION-NO-WINDOW" if not self._results
             else "CAPTURE-PROTECTION-ENABLE-UNCONFIRMED" if expected_enabled
             else "CAPTURE-PROTECTION-DISABLE-UNCONFIRMED")
         return CaptureProtectionCheck(expected_enabled, confirmed, count, code)
@@ -237,6 +400,7 @@ class CaptureProtection(QObject):
             return False
         self._sensitive_windows.add(window)
         if not self.enabled:
+            self._guard_native_visibility(window)
             self._restore_sensitive_body(window)
             return True  # The user explicitly permits capture in this mode.
         self._protect(window, lambda: int(window.winId()))
@@ -269,12 +433,24 @@ class CaptureProtection(QObject):
                 child.show()
 
     def _withdraw_unconfirmed_show(self, window: QWidget, *, reject_dialog=False) -> None:
-        # Qt-created selector windows can have no other Python owner after Show.
+        # One queued withdrawal per native handle, cancelled on successful
+        # admission or a change of policy. Qt owns some selector wrappers.
+        hwnd = int(window.internalWinId())
+        pending = self._withdrawals.get(window)
+        if pending is not None and pending[0] == hwnd and (pending[1] or not reject_dialog):
+            return
+        ticket = self._withdrawals[window] = (hwnd, reject_dialog)
+
         def withdraw():
-            if (isValid(window) and self.enabled
+            if not isValid(window) or self._withdrawals.get(window) is not ticket:
+                return
+            self._withdrawals.pop(window, None)
+            if (hwnd == int(window.internalWinId()) and self.enabled
                     and not self._sensitive_window_confirmed(window)):
                 if reject_dialog:
-                    window.reject()
+                    # Hidden native handles can be recreated after a completed dialog.
+                    if not isinstance(window, QMessageBox) or window.isVisible():
+                        window.reject()
                 else:
                     window.hide()
                 if not isValid(window):
@@ -284,6 +460,40 @@ class CaptureProtection(QObject):
                     handle.hide()
 
         QTimer.singleShot(0, window, withdraw)
+
+    def _guard_native_visibility(self, window: QWidget) -> None:
+        """Keep an unverified native surface out of the first painted frame."""
+        if not self._native_windows or not isValid(window):
+            return
+        hwnd = int(window.internalWinId())
+        if not self.enabled or self._sensitive_window_confirmed(window):
+            self._withdrawals.pop(window, None)
+            previous = self._blocked_opacity.pop(window, None)
+            if previous is not None:
+                if previous[3]:
+                    window.setEnabled(True)
+                window.setWindowOpacity(previous[1])
+                if previous[0] == hwnd and previous[2]:
+                    self.api.cloak(hwnd, False)
+            return
+        blocked = self._blocked_opacity.get(window)
+        if blocked is None or blocked[0] != hwnd:
+            opacity = window.windowOpacity() if blocked is None else blocked[1]
+            # Qt can reset WS_EX_LAYERED when showing a menu for the first
+            # time. Block the compositor as well as setting Qt opacity.
+            cloak = getattr(self.api, "cloak", None)
+            cloaked = bool(cloak and cloak(hwnd, True))
+            # A queued button click is still possible before the queued rejection.
+            restore_input = (isinstance(window, QMessageBox) and window.isEnabled()
+                             if blocked is None else blocked[3])
+            self._blocked_opacity[window] = (hwnd, opacity, cloaked, restore_input)
+            if restore_input:
+                window.setEnabled(False)
+            window.setWindowOpacity(0.0)
+        self._withdraw_unconfirmed_show(window, reject_dialog=isinstance(window, QDialog))
+
+    def visibility_blocked(self, window: QWidget) -> bool:
+        return self.enabled and window in self._blocked_opacity
 
     def _is_sensitive_selector_child(self, window: QWidget) -> bool:
         # Qt gives combo box and completion lists their own popup surfaces.
@@ -305,6 +515,12 @@ class CaptureProtection(QObject):
             self._concealed_bodies.pop(watched, None)
             return False
         kind = event.type()
+        # Windows gives Qt tooltip shadows an extra, independently captured
+        # SysShadow HWND. Request a shadowless surface before its first show,
+        # also when first created with protection off and reused after a toggle.
+        if (self._native_windows and kind == QEvent.Type.Polish and isinstance(watched, QWidget)
+                and watched.windowType() in (Qt.WindowType.ToolTip, Qt.WindowType.Popup)):
+            watched.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint, True)
         if self.enabled and kind == QEvent.Type.ToolTip and isinstance(watched, QWidget):
             # Qt renders path tooltips in a parentless window.
             ancestor = watched
@@ -314,6 +530,9 @@ class CaptureProtection(QObject):
                 ancestor = ancestor.parentWidget()
         widget_surface = (kind in (QEvent.Type.Show, QEvent.Type.WinIdChange)
                           and isinstance(watched, QWidget) and watched.isWindow())
+        if self._native_windows and (widget_surface or kind in (
+                QEvent.Type.FocusIn, QEvent.Type.FocusOut, QEvent.Type.WindowActivate, QEvent.Type.InputMethod)):
+            self._queue_native_refresh()
         selector_child = widget_surface and self._is_sensitive_selector_child(watched)
         if selector_child:
             self._sensitive_windows.add(watched)
@@ -322,7 +541,9 @@ class CaptureProtection(QObject):
                 # every time Qt opens it to display paths or completion rows.
                 self._results.pop(watched, None)
         reject_dialog = selector_child and isinstance(watched, QDialog)
-        if self._busy:
+        if self._busy and (not self._applying or watched in self._applying):
+            if widget_surface and kind == QEvent.Type.Show:
+                self._guard_native_visibility(watched)
             if self.enabled and selector_child and not self._sensitive_window_confirmed(watched):
                 self._conceal_sensitive_body(watched)
                 if kind == QEvent.Type.Show or watched.isVisible():
@@ -352,6 +573,7 @@ class CaptureProtection(QObject):
                 if (watched not in self._sensitive_windows or not self.enabled
                         or not self._sensitive_window_confirmed(watched)):
                     self._protect(watched, lambda: int(watched.winId()), defer_withdrawal=selector_child)
+                self._guard_native_visibility(watched)
                 if (isValid(watched) and self.enabled and watched in self._sensitive_windows
                         and not self._sensitive_window_confirmed(watched)):
                     self._withdraw_unconfirmed_show(watched, reject_dialog=reject_dialog)
@@ -378,10 +600,18 @@ class CaptureProtection(QObject):
             self._results.pop(window, None)
             self._destruction_observed.discard(window)
             return
+        if window in self._applying:
+            return
+        # A hidden message box never emits finished and blocks the next prompt.
+        # Let the native guard conceal and reject it; preserve editable dialogs.
+        if self._native_windows and isinstance(window, QMessageBox):
+            defer_withdrawal = True
+        self._applying.add(window)
         self._busy = True
         try:
             sensitive = window in self._sensitive_windows
-            if sensitive and self.enabled and not self._sensitive_window_confirmed(window):
+            if (sensitive and self.enabled and not self._sensitive_window_confirmed(window)
+                    and not (self._native_windows and window.isVisible() and window.internalWinId())):
                 self._conceal_sensitive_body(window)
             hwnd = get_handle()
             if not hwnd or not isValid(window):
@@ -396,6 +626,8 @@ class CaptureProtection(QObject):
                 return
             old = self._results.get(window)
             self._results[window] = result
+            if isinstance(window, QMessageBox) and window.isVisible():
+                self._guard_native_visibility(window)
             if sensitive:
                 if not self.enabled or self._sensitive_window_confirmed(window):
                     self._restore_sensitive_body(window)
@@ -444,6 +676,8 @@ class CaptureProtection(QObject):
             )
             if isValid(window):
                 self._results[window] = CaptureResult(0, "failed", enabled=self.enabled)
+                if isinstance(window, QMessageBox) and window.isVisible():
+                    self._guard_native_visibility(window)
                 if self.enabled and window in self._sensitive_windows:
                     self._conceal_sensitive_body(window)
                     if window.isVisible() and not defer_withdrawal:
@@ -453,7 +687,16 @@ class CaptureProtection(QObject):
                 self._results.pop(window, None)
                 self._destruction_observed.discard(window)
         finally:
-            self._busy = False
+            self._applying.discard(window)
+            self._busy = bool(self._applying)
+        if isinstance(window, QWidget) and isValid(window) and (
+                window.isVisible() or window in self._blocked_opacity):
+            self._guard_native_visibility(window)
+        elif (self._native_windows and isinstance(window, QWindow) and isValid(window)
+              and not window.inherits("QWidgetWindow") and self.enabled):
+            result = self._results.get(window)
+            if not result or result.state != "applied" or result.affinity != WDA_EXCLUDEFROMCAPTURE:
+                window.hide()
 
 
 def install_capture_protection(app: QApplication, *, sink=None, enabled: bool | None = None) -> CaptureProtection:
@@ -521,15 +764,34 @@ def choose_sensitive_path(
 class _CaptureStatusLabel(QLabel):
     """Own the global manager subscription with the dialog's Qt lifetime."""
 
-    def __init__(self, manager, parent, *, compact=False):
+    def __init__(self, manager, parent, button, *, compact=False):
         super().__init__(parent)
         self._manager = manager
+        self._button = button
         self._compact = compact
         if compact:
             self.setObjectName("captureProtectionStatus")
         self.setWordWrap(True)
+        button.toggled.connect(self.refresh_button)
         manager.statusChanged.connect(self.refresh_status)
         self.refresh_status(manager.status_text)
+
+    @Slot()
+    def refresh_button(self):
+        button = self._button
+        enabled = button.isChecked()
+        action = "开启" if enabled else "关闭"
+        title = f"窗口隐身：{action}"
+        if self._compact:
+            # A toggle can precede the settings commit or roll back without a native event.
+            state = self.property("state") if enabled == self._manager.enabled else "warning"
+            if state == "warning":
+                title = f"隐身{action}未确认"
+            refresh_widget_property(button, "state", state)
+            button.setToolTip(self.toolTip())
+            button.setAccessibleDescription(self.toolTip())
+        button.setText(title)
+        button.setAccessibleName(title)
 
     @Slot(str)
     def refresh_status(self, text):
@@ -545,6 +807,7 @@ class _CaptureStatusLabel(QLabel):
         else:
             color = {"warning": "#9A6700", "success": "#237A45", "danger": "#B42318"}[state]
             self.setStyleSheet(f"color: {color}; font-weight: bold;")
+        self.refresh_button()
 
 
 def add_capture_protection_controls(dialog, layout=None, *, compact=False):
@@ -553,23 +816,18 @@ def add_capture_protection_controls(dialog, layout=None, *, compact=False):
     checkbox = QPushButton(dialog)
     checkbox.setObjectName("captureProtectionEnabled")
     checkbox.setCheckable(True)
-    # Keep text as well as color: a selected preference is not native proof.
-    # The separate status label continues to show the original readback.
     checkbox.setStyleSheet("""
         QPushButton { background-color: #B42318; color: white;
             border: 2px solid #8F1C13; border-radius: 8px;
             padding: 4px 10px; font-weight: bold; }
         QPushButton:checked { background-color: #237A45; border-color: #185B32; }
+        QPushButton[state="warning"] { background-color: #9A6700; border-color: #704A00; }
         QPushButton:disabled { background-color: #777777; border-color: #555555; }
     """)
-    def show_choice(enabled):
-        checkbox.setText("窗口隐身：开启" if enabled else "窗口隐身：关闭")
-        checkbox.setAccessibleName(checkbox.text())
-    checkbox.toggled.connect(show_choice)
     checkbox.setChecked(manager.enabled)
-    show_choice(manager.enabled)
-    checkbox.setToolTip("点击切换开启／关闭；本机窗口仍正常显示。以下状态说明实际生效结果。")
-    label = _CaptureStatusLabel(manager, dialog, compact=compact)
+    if not compact:
+        checkbox.setToolTip("点击切换开启／关闭；本机窗口仍正常显示。以下状态说明实际生效结果。")
+    label = _CaptureStatusLabel(manager, dialog, checkbox, compact=compact)
     if layout is not None:
         layout.addWidget(checkbox)
         layout.addWidget(label, 1)

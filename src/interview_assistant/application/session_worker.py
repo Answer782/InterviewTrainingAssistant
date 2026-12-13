@@ -22,9 +22,9 @@ from ..answer.deepseek_provider import (
     DeepSeekProviderUnavailable,
 )
 from ..answer.prompt_builder import candidate_free_request, completed_turn_message
-from ..answer.topic_window import topic_window_is_usable
+from ..answer.topic_window import TOPIC_WINDOW_MAX_EVIDENCE, topic_window_is_usable
 from ..answer_preferences import AnswerExpressionPreferences
-from ..discourse import effective_final_text, is_feedback_only, is_open_clause
+from ..discourse import is_feedback_only
 from ..domain import AnswerSection, AnswerStatus, CompletedConversationTurn, ImageAttachment
 from ..pipeline.question_assembler import (
     AsrEndpoint,
@@ -69,14 +69,12 @@ class SessionWorker:
     _RECENT_ANSWERS_LIMIT = 8
     _SUMMARY_BATCH_LIMIT = 12
     _SUMMARY_RETRY_DELAY_NS = 60_000_000_000
-    _VOICE_CONTINUATION_GAP_NS = 2_000_000_000
-    _VOICE_ONSET_REPORT_MARGIN_NS = 800_000_000
-    _VOICE_CONTINUATION_TIMEOUT_NS = 10_000_000_000
 
     def __init__(self, requests, provider, *, emit: Callable[[dict], None],
                  clock: Callable[[], int] = monotonic_ns, retry_answers: bool = True,
                  candidate_context_enabled: bool = True, candidate_muted: bool = False,
                  candidate_mute_requested: Callable[[], bool] | None = None,
+                 read_final_delay_ms: Callable[[], int] = lambda: 500,
                  read_answer_preferences: Callable[[], AnswerExpressionPreferences] | None = None,
                  capacity: CapacityProfile = CAPACITY_PROFILES["standard"],
                  summarize_earlier_speech: bool = True,
@@ -87,6 +85,7 @@ class SessionWorker:
         self._candidate_muted = candidate_muted
         self._candidate_mute_requested = candidate_mute_requested
         self._read_answer_preferences = read_answer_preferences
+        self._read_final_delay_ms = read_final_delay_ms
         self._summarize_earlier_speech = summarize_earlier_speech
         self.capacity = capacity
         self.memory = InMemorySessionStore(max_transcript_bytes=capacity.transcript_bytes,
@@ -120,7 +119,8 @@ class SessionWorker:
         self._transcript_turn = 0
         self._candidate_open: dict[str, int] = {}
         self._interviewer_open: dict[str, int] = {}
-        self._interviewer_settled = asyncio.Event()
+        # A queued final keeps its receipt-time delay across live settings saves.
+        self._pending_deadlines: dict[tuple, int] = {}
         self._interviewer_source_gap = False
         self._pending_finals: list[ConfirmedTranscript] = []
         self._image_batches: list[_ImageBatch] = []
@@ -130,8 +130,12 @@ class SessionWorker:
         self._image_voice_through_ns = -1
         self._ignore_voice_through_ns = -1
         self._last_body_ns: int | None = None
+        # Routing spans retries of one answer. First-body latency only
+        # describes the current physical attempt.
+        self._answer_has_body = False
         self._answer_timing: tuple[int | None, int, int | None] | None = None
         self._first_body_ns: int | None = None
+        self._previous_answer_text = ""
         self._finished_boundaries = deque(maxlen=4)
         # Exact source ownership lasts as long as stored questions in this
         # uninterrupted lane. Only acoustic inference uses the last four bounds.
@@ -147,6 +151,7 @@ class SessionWorker:
         self._topic_sources: dict[str, int] = {}
         self._topic_expiry: asyncio.TimerHandle | None = None
         self._request_topic_sequence = 0
+        self._downgraded_topic = None
         self.phase = "preparing"
 
     async def initialize(self) -> None:
@@ -318,7 +323,17 @@ class SessionWorker:
         if self.requests.downgrade_full_pack():
             self.emit({"kind": "material_strategy_downgraded", "session_id": self.scope.session_id})
             self.requests.start_semantic_model()
-        return await self.requests.broaden_full_pack(request)
+        broad = await self.requests.broaden_full_pack(request)
+        # Keep the original answer identity for retry and dispatch callbacks.
+        # Retain just the local admission decision for its terminal topic.
+        if (self._accepts_work() and self._live_request is not None
+                and self._live_request.answer_id == request.answer_id):
+            self._downgraded_topic = replace(broad.evidence, query="", hits=())
+            if (self._downgraded_topic.retrieval_mode == "EXCLUDED"
+                    and self._request_topic_sequence == self._topics.state.sequence):
+                self._topics.clear_automatic()
+                self._set_topic_expiry()
+        return broad
 
     def _prepare_answer_attempt(self, request):
         if request.topic_window is not None and request.topic_window is not self._usable_topic():
@@ -332,6 +347,10 @@ class SessionWorker:
     def _topic_request(self, request, sequence):
         state = self._topics.state
         if state.sequence != sequence or state.manual_topic_id or request.image_attachments:
+            return request
+        if request.evidence.retrieval_mode == "EXCLUDED":
+            self._topics.clear_automatic()
+            self._set_topic_expiry()
             return request
         window = self._usable_topic()
         if window is None:
@@ -349,10 +368,11 @@ class SessionWorker:
         self._set_topic_expiry()
         return request
 
-    def _remember_topic(self, request) -> None:
+    def _remember_topic(self, request, local_references) -> None:
         state = self._topics.state
+        selection = self._downgraded_topic or request.evidence
         if (self._request_topic_sequence != state.sequence or state.manual_topic_id
-                or request.image_attachments):
+                or request.image_attachments or selection.retrieval_mode == "EXCLUDED"):
             return
         matches = self._topics.matching_topics(request.question)
         if len(matches) > 1:
@@ -360,11 +380,28 @@ class SessionWorker:
         topic = matches[0] if matches else None
         window = self._usable_topic()
         previous = window if window is request.topic_window else None
-        evidence = replace(request.evidence, hits=tuple(
-            hit for hit in request.evidence.hits if hit.source_kind in {"CONTEXT_PACK", "CONTEXT_PACK_PRIORITY"}))
+        if request.broad_pack_evidence or request.full_pack_material:
+            # A full-pack request may have downgraded in the answer pump.
+            # Only the terminal receipt knows which complete excerpts fit.
+            sent_ids = tuple(identifier for kind, identifier, _ in local_references
+                             if kind in {"context", "priority"})
+            try:
+                hits = self.requests.retriever.resolve_evidence_ids(
+                    sent_ids, maximum=TOPIC_WINDOW_MAX_EVIDENCE) if sent_ids else ()
+            except ValueError:
+                # Inconsistent receipts cannot seed future turns or hide this answer.
+                self._topics.clear_automatic()
+                self._set_topic_expiry()
+                return
+        else:
+            hits = tuple(hit for hit in request.evidence.hits
+                         if hit.source_kind in {"CONTEXT_PACK", "CONTEXT_PACK_PRIORITY"})
+        evidence = replace(selection, hits=hits)
         if topic is not None:
             evidence = replace(evidence, topic_anchors=tuple(dict.fromkeys((topic.label, *evidence.topic_anchors))))
-        if previous is not None or evidence.topic_anchors or request.fixed_candidate_ids:
+        supported = bool(hits and evidence.evidence_sufficient and (
+            request.broad_pack_evidence or self._downgraded_topic is not None))
+        if previous is not None or evidence.topic_anchors or request.fixed_candidate_ids or supported:
             updated = self._topics.build_automatic(
                 question=request.question, question_id=request.question_id,
                 question_revision=request.question_revision, evidence=evidence,
@@ -438,7 +475,6 @@ class SessionWorker:
             self._candidate_changed.set()
         else:
             self._interviewer_open.pop(record.utterance_id, None)
-            self._interviewer_settled.set()
             if self.image_busy:
                 self._remember_image_voice(record)
             # Manual submission/cancel discard old input. An ended picture
@@ -454,21 +490,19 @@ class SessionWorker:
             if (eligible and not corrected_previous and not self.image_busy
                     and record.start_ns > self._image_voice_through_ns):
                 can_merge = self._can_merge_voice
-                open_clause_end = None
-                if (can_merge and self._prepare is not None and self._live_request is None
-                        and self._last_body_ns is None and (current := self._live_logical) is not None
-                        and self._open_voice_clause(current)):
-                    open_clause_end = max(item.acoustic_end_ns for item in current.segments if not item.feedback_only)
-                if (open_clause_end is not None
-                        and 0 <= record.start_ns - open_clause_end <= self._VOICE_CONTINUATION_GAP_NS):
-                    self._assemble((record,), merge=True, open_clause_merge=True)
-                elif self._streaming and (not can_merge or self._last_body_ns is None
-                                        or record.start_ns > self._last_body_ns):
+                # Before the first body character, cancel and revise immediately.
+                # Once text is visible, wait only for its publication boundary.
+                if self._streaming and can_merge and not self._answer_has_body:
+                    self._assemble((record,), merge=True, before_first_body=True)
+                elif self._streaming and (not can_merge or record.start_ns > self._last_body_ns):
+                    self._pending_finals = [item for item in self._pending_finals
+                                            if item.source_key != record.source_key]
                     if len(self._pending_finals) >= 64:
                         # The transcript is already stored. Refuse only new question work.
                         self.emit({"kind": "error", "code": "ASR-QUESTION-CAPACITY"})
                     else:
                         self._pending_finals.append(record)
+                        self._pending_deadlines[record.source_key] = self._voice_deadline(record)
                 else:
                     merge = (can_merge and self._last_body_ns is not None
                              and record.start_ns <= self._last_body_ns)
@@ -487,15 +521,14 @@ class SessionWorker:
                 self._candidate_changed.set()
         else:
             self._interviewer_open.pop(utterance_id, None)
-            self._interviewer_settled.set()
             self._try_images()
         self.emit({"kind": "transcript_empty", "speaker": speaker.value, "utterance_id": utterance_id})
 
     def discard_interviewer_input(self) -> None:
         """Revoke open and queued voice input while preserving dispatched work."""
         self._interviewer_open.clear()
-        self._interviewer_settled.set()
         self._pending_finals.clear()
+        self._pending_deadlines.clear()
         self.assembler.clear_pending()
         self._try_images()
 
@@ -513,7 +546,15 @@ class SessionWorker:
             self._voice_questions.clear()
             self.discard_interviewer_input()
 
-    def _assemble(self, records, *, merge: bool, open_clause_merge: bool = False) -> bool:
+    def _voice_deadline(self, record: ConfirmedTranscript) -> int:
+        return record.received_ns + self._read_final_delay_ms() * 1_000_000
+
+    def _assemble(self, records, *, merge: bool, before_first_body: bool = False) -> bool:
+        deadline = self._pending_deadlines.get(records[-1].source_key)
+        if deadline is None:
+            deadline = self._voice_deadline(records[-1])
+        for item in records:
+            self._pending_deadlines.pop(item.source_key, None)
         if not self._accepts_work():
             return False
         try:
@@ -537,8 +578,8 @@ class SessionWorker:
         self.assembler.adopt_submission(logical)
         if logical.relation == "correction":
             voice_boundary = "voice_exact_transcript_source"
-        elif open_clause_merge:
-            voice_boundary = "voice_open_clause_append"
+        elif before_first_body:
+            voice_boundary = "voice_before_first_body"
         elif logical.relation == "append":
             voice_boundary = "voice_onset_at_or_before_body"
         elif self._interviewer_source_gap:
@@ -551,7 +592,7 @@ class SessionWorker:
         self._interviewer_source_gap = False
         # Eligibility uses the acoustic end of the whole revision. Its
         # receipt deadline still comes from the finals that triggered it.
-        self._publish_dispatch(logical, records[-1].received_ns,
+        self._publish_dispatch(logical, records[-1].received_ns, submit_at_ns=deadline,
                                speech_end_ns=max(item.acoustic_end_ns for item in logical.segments
                                                  if not item.feedback_only),
                                interviewer_submission=True, invalidated_answer_id=invalidated_answer_id,
@@ -577,6 +618,7 @@ class SessionWorker:
 
     def _withdraw_feedback_source(self, record: ConfirmedTranscript) -> None:
         """Apply a higher revision of this exact source before filtering feedback."""
+        self._pending_deadlines.pop(record.source_key, None)
         self._pending_finals = [item for item in self._pending_finals
                                 if item.source_key != record.source_key]
         segment = replace(self._segment(record), feedback_only=True)
@@ -603,7 +645,7 @@ class SessionWorker:
             self.assembler.current = updated
         if visible and updated.text and not self.image_busy:
             self._publish_dispatch(
-                updated, record.received_ns,
+                updated, record.received_ns, submit_at_ns=self._voice_deadline(record),
                 speech_end_ns=max(item.acoustic_end_ns for item in updated.segments if not item.feedback_only),
                 interviewer_submission=True,
                 invalidated_answer_id=invalidated_answer_id, voice_boundary="voice_exact_transcript_source")
@@ -733,6 +775,7 @@ class SessionWorker:
             self._commit_topic(topic)
         self.assembler.adopt_manual(logical)
         self._pending_finals.clear()
+        self._pending_deadlines.clear()
         self._ignore_voice_through_ns = now
         self._image_batches.clear()
         self._image_active = False
@@ -871,17 +914,28 @@ class SessionWorker:
 
     def _publish_dispatch(self, logical: LogicalQuestion, received_ns: int, *, speech_end_ns: int,
                           invalidated_answer_id: str, images=(), hint="", interviewer_submission=False,
-                          manual=False, candidate_context_allowed=True, voice_boundary=None) -> None:
+                          manual=False, candidate_context_allowed=True, voice_boundary=None, submit_at_ns=None) -> None:
         self.answers.cancel()
         cancel_open_request_task(self._prepare)
         # Invalidate old answer writes before waiting for retrieval/500ms join.
         self.conversation.invalidate_question(logical.question_id, logical.revision)
         self._retire_topic_source(logical.question_id, logical.revision)
-        if self._live_logical is None or self._live_logical.question_id != logical.question_id:
+        same_question = self._live_logical is not None and self._live_logical.question_id == logical.question_id
+        # Retain the old rendering only. It is never the current answer,
+        # a source of facts or a completed conversation turn.
+        if same_question and interviewer_submission and logical.relation == "append":
+            prior = "\n\n".join(text for section, text in self._live_sections.items()
+                                if section is not AnswerSection.FOLLOW_UP and text.strip())
+            self._previous_answer_text = prior or self._previous_answer_text
+        else:
+            self._previous_answer_text = ""
+        if not same_question:
             self._last_body_ns = None
         # A supplement to the same question still uses its last published
         # body as the cutoff while the replacement request is being prepared.
         self._live_logical = logical
+        self._answer_has_body = False
+        self._first_body_ns = None
         self._live_request = None
         self._streaming = True
         self._live_sections = {section: "" for section in AnswerSection}
@@ -894,7 +948,8 @@ class SessionWorker:
         admitted = self.memory.question(self.scope, logical.question_id)
         self._prepare = asyncio.create_task(self._prepare_request(
             logical, received_ns, speech_end_ns, images, hint, topic,
-            interviewer_submission=interviewer_submission, answer_preferences=admitted.answer_preferences,
+            interviewer_submission=interviewer_submission, submit_at_ns=submit_at_ns,
+            answer_preferences=admitted.answer_preferences,
             include_candidate=candidate_context_allowed and self._uses_candidate_context))
         self._prepare.add_done_callback(self._prepared_done)
 
@@ -917,32 +972,18 @@ class SessionWorker:
             except TimeoutError:
                 return
 
-    @staticmethod
-    def _open_voice_clause(logical: LogicalQuestion) -> bool:
-        return (logical.edited_text is None and bool(logical.segments)
-                and len(effective_final_text(logical.text)) > 5 and is_open_clause(logical.text))
-
-    async def _wait_for_voice_completion(self, speech_end_ns: int, received_ns: int) -> None:
-        # Give a syntactically open clause time for another onset. If it is
-        # already being spoken, wait for that final within an absolute limit.
-        cutoff = speech_end_ns + self._VOICE_CONTINUATION_GAP_NS
-        deadline = received_ns + self._VOICE_CONTINUATION_TIMEOUT_NS
-        first_wait = (min(cutoff + self._VOICE_ONSET_REPORT_MARGIN_NS, deadline) - self.clock()) / 1_000_000_000
-        if first_wait > 0:
-            await asyncio.sleep(first_wait)
-        remaining = (deadline - self.clock()) / 1_000_000_000
-        if remaining <= 0:
-            return
-        try:
-            async with asyncio.timeout(remaining):
-                while any(speech_end_ns <= start <= cutoff for start in self._interviewer_open.values()):
-                    self._interviewer_settled.clear()
-                    await self._interviewer_settled.wait()
-        except TimeoutError:
-            return
+    async def _wait_until_final_deadline(self, deadline_ns: int) -> None:
+        remaining = deadline_ns - self.clock()
+        # Windows asyncio can release timer handles one coarse tick early.
+        # Measure elapsed sleep against the monotonic timer, even when the
+        # input timestamps come from a replay clock that has stopped moving.
+        due = monotonic_ns() + remaining
+        while remaining > 0:
+            await asyncio.sleep(max(0.001, remaining / 1_000_000_000))
+            remaining = due - monotonic_ns()
 
     async def _prepare_request(self, logical, received_ns, speech_end_ns, images, hint, topic,
-                               *, interviewer_submission: bool,
+                               *, interviewer_submission: bool, submit_at_ns: int | None,
                                answer_preferences: AnswerExpressionPreferences | None,
                                include_candidate: bool) -> None:
         task = asyncio.current_task()
@@ -950,10 +991,15 @@ class SessionWorker:
             if not self._accepts_work() or self._prepare is not task:
                 return
             deadline = received_ns + MAX_JOIN_WAIT_NS
-            if include_candidate:
+            if submit_at_ns is not None:
+                # The microphone join budget runs within the user's delay.
+                deadline = min(deadline, submit_at_ns)
+            if include_candidate and (interviewer_submission or images):
                 await self._wait_for_candidate(speech_end_ns, deadline)
-            if interviewer_submission and self._open_voice_clause(logical):
-                await self._wait_for_voice_completion(speech_end_ns, received_ns)
+            if submit_at_ns is not None:
+                await self._wait_until_final_deadline(submit_at_ns)
+                if not self._accepts_work() or self._prepare is not task:
+                    return
             async with self._request_build_lock:
                 # Optional research can still be closing after an earlier
                 # preparation was replaced. The next request cannot pass it.
@@ -968,16 +1014,12 @@ class SessionWorker:
                 candidate_allowed = include_candidate
                 interviewer_only_summary = False
                 interviewer_speech = None
-                interviewer_limit = (SUMMARY_INTERVIEWER_SOURCE_LIMIT if self._summarize_earlier_speech
-                                     else RECENT_INTERVIEWER_SOURCE_LIMIT)
                 current_sources = self._question_transcript_sources(logical)
 
                 async def freeze_spoken_context() -> tuple[tuple[ConfirmedTranscript, ...], str]:
                     nonlocal candidate_allowed, interviewer_only_summary, interviewer_speech
-                    # The independent microphone can report earlier acoustic
-                    # speech while evidence is in flight. Reuse the same deadline.
-                    if include_candidate and onset_deadline is not None:
-                        await self._wait_for_candidate(onset_deadline, deadline)
+                    # The absolute receipt cutoff still applies to callbacks
+                    # delivered in flight. Do not open another join window.
                     if (not self._accepts_work() or self._prepare is not task
                             or self._live_logical is not logical):
                         return (), ""
@@ -987,7 +1029,7 @@ class SessionWorker:
                         candidate_receipt_deadline_ns=deadline,
                         candidate_onset_deadline_ns=onset_deadline,
                         include_summary=self._summarize_earlier_speech,
-                        interviewer_limit=interviewer_limit,
+                        interviewer_limit=RECENT_INTERVIEWER_SOURCE_LIMIT,
                         interviewer_onset_deadline_ns=onset_deadline,
                         excluded_interviewer_sources=current_sources,
                     )
@@ -1011,6 +1053,7 @@ class SessionWorker:
             if self._accepts_work() and self._prepare is task and self._live_logical is logical:
                 request = self._topic_request(request, topic.sequence)
                 self._request_topic_sequence = topic.sequence
+                self._downgraded_topic = None
                 self._live_request = request
                 self.phase = "answering_image" if images else "answering"
                 self._answer_timing = (speech_end_ns if interviewer_submission else None,
@@ -1062,6 +1105,8 @@ class SessionWorker:
         if not delta.text.strip() or delta.section is AnswerSection.FOLLOW_UP:
             return
         self._last_body_ns = self.clock()  # Publication, never DOM/Qt rendering.
+        self._answer_has_body = True
+        self._previous_answer_text = ""
         if self._first_body_ns is None:
             self._first_body_ns = self._last_body_ns
         if not self._can_merge_voice:
@@ -1106,11 +1151,12 @@ class SessionWorker:
             AnswerStatus.FAILED: "answer_failed",
         }.get(result.status, "listening")
         if result.status is AnswerStatus.COMPLETE:
-            self._remember_topic(request)
+            self._remember_topic(request, result.local_references)
             if self._summary_retry_at_ns is None and not request.image_attachments:
                 self._summary_retry_at_ns = 0
                 self._schedule_summary()
         timing = self._answer_timing
+        self._downgraded_topic = None
         self._answer_timing = None
         first_body, self._first_body_ns = self._first_body_ns, None
         latency = {}
@@ -1169,7 +1215,11 @@ class SessionWorker:
                     "local_references": item.local_references, "manual": item.manual,
                     "answer_basis": item.answer_basis.value} if item else {}
 
-        return {"session_id": self.scope.session_id, "phase": self.phase,
+        preview = {}
+        if (self._previous_answer_text and not complete and current is not None and logical is not None
+                and current.question_id == logical.question_id and current.revision == logical.revision):
+            preview = {"previous_answer_text": self._previous_answer_text, "answer_updating": self._streaming}
+        return {"session_id": self.scope.session_id, "phase": self.phase, **preview,
                 "project_id": self.scope.project_id, "pack_epoch": self.scope.pack_epoch,
                 "question": current.display_text if current else "",
                 "question_id": current.question_id if current else "",
@@ -1183,6 +1233,7 @@ class SessionWorker:
                                    for item in complete_answers]}
 
     def _retire_live_answer(self) -> None:
+        self._previous_answer_text = ""
         self.answers.cancel()
         self._streaming = False
         # Revoke publishing before touching the task, which may finish its
@@ -1190,15 +1241,18 @@ class SessionWorker:
         self._live_logical = None
         cancel_open_request_task(self._prepare)
         self._live_request = None
+        self._downgraded_topic = None
         self._answer_timing = None
         self._first_body_ns = None
         self._live_sections = {section: "" for section in AnswerSection}
         self._last_body_ns = None
+        self._answer_has_body = False
         self.phase = "listening"
 
     def cancel(self, *, publish: bool = True) -> None:
         logical = self._live_logical
         self._pending_finals.clear()
+        self._pending_deadlines.clear()
         self._image_batches.clear()
         self._image_active = False
         self._ignore_voice_through_ns = self.clock()
@@ -1229,6 +1283,7 @@ class SessionWorker:
         self._finished_boundaries.clear()
         self._voice_questions.clear()
         self._live_request = None
+        self._downgraded_topic = None
         self._live_sections.clear()
         self.phase = "stopped"
 

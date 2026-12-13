@@ -32,6 +32,7 @@ from ..native_http_budget import flush_response_usage, observe_response_usage
 from ..security import DeepSeekKeyStoreError
 from .native_compatible_routes import native_chat_route
 from .openai_ultrafast_route import openai_ultrafast_route
+from .request_usage import UsageTotals, probe_totals
 from .service_profile import normalize_answer_endpoint
 
 
@@ -562,6 +563,7 @@ class DeepSeekApiClient:
         post_json: Callable[[str, dict[str, object], str, float], object] | None = None,
         stream_events: Callable[[str, dict[str, object], str, float], object] | None = None,
         on_native_request_dispatch: Callable[[], object] | None = None,
+        usage_totals: UsageTotals | None = None,
         observe_answer_refusal: Callable[[str | None], bool] | None = None,
         permit_optional_research: Callable[[], bool] | None = None,
         stop_requested: Callable[[], bool] | None = None,
@@ -588,6 +590,7 @@ class DeepSeekApiClient:
         self._post_json_override = post_json
         self._stream_events_override = stream_events
         self._on_native_request_dispatch = on_native_request_dispatch
+        self.usage_totals = usage_totals
         self._observe_answer_refusal = observe_answer_refusal
         self._permit_optional_research = permit_optional_research
         self._stop_requested = stop_requested
@@ -948,6 +951,7 @@ class DeepSeekApiClient:
                     payload,
                     key,
                     cleanup=cleanup,
+                    usage_purpose=purpose,
                     on_request_dispatch=on_request_dispatch,
                     on_first_content=on_first_content,
                     first_content_timeout_seconds=first_content_timeout_seconds,
@@ -989,6 +993,7 @@ class DeepSeekApiClient:
         key,
         *,
         cleanup: _CleanupTracker,
+        usage_purpose: str,
         on_request_dispatch: Callable[[], object] | None = None,
         on_first_content: Callable[[], object] | None = None,
         first_content_timeout_seconds: float | None = None,
@@ -998,6 +1003,14 @@ class DeepSeekApiClient:
         )
         task_affine = _task_affine_transport(client)
         route = native_answer_route(self.base_url, path, payload) if self._compatible else None
+        attempt = self.usage_totals and self.usage_totals.start(
+            usage_purpose, model=payload.get("model"), official=not self._compatible)
+
+        def native_dispatch():
+            _notify(self._on_native_request_dispatch)
+            if attempt:
+                attempt.dispatch()
+
         response_handle: _ManagedResponse | None = None
         chunks: AsyncIterator[bytes] | None = None
         body = bytearray()
@@ -1016,7 +1029,7 @@ class DeepSeekApiClient:
                         client, url, body_payload, headers, budget,
                         cleanup_timeout_seconds=self.cleanup_timeout_seconds,
                         cleanup_task_registry=self._cleanup_tasks,
-                        on_native_request_dispatch=self._on_native_request_dispatch,
+                        on_native_request_dispatch=native_dispatch,
                     )
                     cleanup.response_created = True
                     response = response_handle.response
@@ -1064,6 +1077,8 @@ class DeepSeekApiClient:
                             primary_error = outcome.caller_cancelled
                     try:
                         result = _require_object(json.loads(body))
+                        if attempt:
+                            attempt.observe(result)
                         if route:
                             result = route.response(result)
                         observe_response_usage(response, result)
@@ -1077,6 +1092,8 @@ class DeepSeekApiClient:
             except BaseException as exc:
                 primary_error = _classify_native_error(exc, stream=False)
         finally:
+            if attempt:
+                _notify(attempt.finish)
             if chunks is None:
                 cleanup.generator_closed = True
             if response_handle is None:
@@ -1122,6 +1139,7 @@ class DeepSeekApiClient:
         *,
         owner_id: str | None = None,
         purpose: str = "stream",
+        usage_kind: str | None = None,
         first_content_timeout_seconds: float | None = None,
         use_first_content_read_timeout: bool = False,
         sse_response_limit_bytes: int = MAX_SSE_RESPONSE_BYTES,
@@ -1265,7 +1283,14 @@ class DeepSeekApiClient:
         def native_dispatch() -> None:
             _notify(on_native_request_dispatch)
             _notify(self._on_native_request_dispatch)
+            if attempt:
+                attempt.dispatch()
 
+        totals = probe_totals.get() if purpose == "settings_probe" else self.usage_totals
+        if purpose == "settings_probe" and totals and not self._compatible:
+            payload = dict(payload, stream_options={"include_usage": True})
+        attempt = totals and totals.start(
+            usage_kind or purpose, model=payload.get("model"), official=not self._compatible)
         route = native_answer_route(self.base_url, path, payload) if self._compatible else None
         translator = route.stream() if route else None
 
@@ -1273,6 +1298,8 @@ class DeepSeekApiClient:
             if data == "[DONE]":
                 return None, translator is None
             event = _parse_sse_event(data)
+            if attempt:
+                attempt.observe(event)
             return translator.receive(event) if translator else (event, False)
 
         try:
@@ -1452,6 +1479,8 @@ class DeepSeekApiClient:
                     _notify(on_response_closed)
                 if primary_error is None and outcome.caller_cancelled is not None:
                     primary_error = outcome.caller_cancelled
+            if attempt:
+                _notify(attempt.finish)
             usage_cancel = await flush_response_usage(cleanup.usage_response)
             receipt = self.release_lease(
                 client,
@@ -3393,6 +3422,38 @@ def _parse_sse_event(data: str) -> dict[str, object]:
             'DeepSeek API 流式事件不是 JSON 对象。', retryable=True, code='invalid_sse_json',
         )
     return value
+
+
+def wire_choices(event) -> tuple[tuple[str | None, str], ...]:
+    choices = event.get("choices")
+    if choices is None:
+        return ()  # Usage-only events can omit the choice list.
+    if not isinstance(choices, list) or len(choices) > 1:
+        raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+    decoded = []
+    for choice in choices:
+        if not isinstance(choice, dict):
+            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+        # The request has one answer. Older streams may omit its index.
+        index = choice.get("index", 0)
+        if type(index) is not int or index != 0:
+            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+        reason = choice.get("finish_reason")
+        if reason is not None and not isinstance(reason, str):
+            raise DeepSeekApiUnavailable(
+                "DeepSeek 回答终态格式无效。", code="invalid_sse_finish_reason",
+            )
+        delta = choice.get("delta")
+        if delta is None:
+            delta = {}
+        if not isinstance(delta, dict):
+            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+        content = delta.get("content")
+        # An unreadable tail cannot count as an empty, complete answer fragment.
+        if content is not None and not isinstance(content, str):
+            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+        decoded.append((reason, content or ""))
+    return tuple(decoded)
 
 
 def classify_sse_error(event: dict[str, object]) -> tuple[str, bool]:

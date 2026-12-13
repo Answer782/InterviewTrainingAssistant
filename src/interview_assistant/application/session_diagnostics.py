@@ -73,6 +73,15 @@ ACTION_STATUSES = {
     "cancelled": "操作已撤销",
 }
 _AUDIO_ROLES = {"INTERVIEWER": "面试官回环", "CANDIDATE": "本人麦克风"}
+_STARTUP_AUDIO_STEPS = {
+    "devices_selected": ("enumerate", "枚举音频设备完成"),
+    "capture_buffering": ("capture", "采音设备已打开，云识别连接中"),
+    "waiting_pcm": ("", "开场超过 1 秒，仍在等待首帧"),
+    "first_pcm": ("first_pcm", "开场至收到首帧"),
+    "verifying_network": ("", "核验云识别连接"),
+    "recognition_started": ("asr", "云识别连接完成"),
+    "capture_opened": ("capture", "打开采音设备完成"),
+}
 _AUDIO_STATUSES = {
     "reconnecting": "正在重连", "resumed": "已恢复采音", "suspended": "已暂停本人识别", "padded": "短缺口已补静音",
 }
@@ -85,6 +94,7 @@ _AUTOMATIC_REPORT_NAME = re.compile(r"session-diagnostic-\d{8}-\d{6}-[0-9a-f]{32
 _REPORT_READ_LIMIT = 256 * 1024
 _THIRTY_DAYS = 30 * 24 * 60 * 60
 _CAPTURE_STATUS_LABELS = {
+    "waiting_pcm": "设备已打开，等待首帧",
     "quiet": "采音中，当前静音",
     "sound_sent": "已送出声音",
     "waiting_final": "等待识别确认",
@@ -115,7 +125,7 @@ _PENDING_CLEANUP_LABELS = {
     "teardown": "工作进程退出收尾",
 }
 _QUESTION_STAGES = {
-    "voice_open_clause_append": "未完整的起句已与紧接的语音合并",
+    "voice_before_first_body": "首字前收到补充发言，合并后重新计时",
     "voice_explicit_append": "相邻语音明确补充当前题，沿用题号",
     "voice_explicit_new_question": "语音明确转入独立问题，另起一题",
     "voice_onset_at_or_before_body": "起音未越过最后正文发布时间，合入当前题",
@@ -497,6 +507,33 @@ def safe_asr_disconnect(value: object) -> dict:
     return result
 
 
+def safe_audio_startup(event: dict) -> dict:
+    step = event.get("audio_step")
+    if type(step) is not str or step not in _STARTUP_AUDIO_STEPS:
+        return {}
+    suffix, _ = _STARTUP_AUDIO_STEPS[step]
+    timings = event.get("audio_startup_ms")
+    result = {"audio_step": step}
+    if suffix and isinstance(timings, dict):
+        values = {}
+        for role in _AUDIO_ROLES:
+            key = f"{role.lower()}_{suffix}"
+            if type(value := timings.get(key)) is int and 0 <= value <= 600_000:
+                values[key] = value
+                if step == "capture_opened":
+                    # Parallel opening can finish in either order. Keep only
+                    # the counters belonging to this confirmed capture.
+                    for extra in ("asr", "first_pcm"):
+                        other = f"{role.lower()}_{extra}"
+                        if type(ms := timings.get(other)) is int and 0 <= ms <= 600_000:
+                            values[other] = ms
+        if values:
+            result["audio_startup_ms"] = values
+    if step == "first_pcm" and "audio_startup_ms" not in result:
+        return {}
+    return result
+
+
 def safe_audio_queue(value: object) -> dict[str, int]:
     if not isinstance(value, dict):
         return {}
@@ -530,6 +567,17 @@ def reproduction_step(safe: dict) -> str:
             label += " · " + ACTION_STATUSES[safe["status"]]
     elif safe["kind"] == "question" and safe.get("stage") in _QUESTION_STAGES:
         label = "已归属本题语音"
+    elif safe["kind"] == "phase" and safe.get("audio_step") in _STARTUP_AUDIO_STEPS:
+        suffix, label = _STARTUP_AUDIO_STEPS[safe["audio_step"]]
+        for role, name in _AUDIO_ROLES.items():
+            elapsed = safe.get("audio_startup_ms", {}).get(f"{role.lower()}_{suffix}")
+            if type(elapsed) is int:
+                label += f" · {name} {elapsed} ms"
+            if safe["audio_step"] == "capture_opened":
+                for extra, title in (("asr", "连接"), ("first_pcm", "开场至首帧")):
+                    value = safe.get("audio_startup_ms", {}).get(f"{role.lower()}_{extra}")
+                    if type(value) is int:
+                        label += f" · {name}{title} {value} ms"
     elif safe["kind"] == "screenshot_pending" and safe.get("screenshot_backend"):
         label = "截图已加入待发批次"
     else:
@@ -544,7 +592,15 @@ def reproduction_step(safe: dict) -> str:
             label = "收音断续"
         elif safe.get("code") == "ASR-AUDIO-QUEUE-FULL":
             label = "收音积压"
+        elif safe.get("code") == "ASR-AUDIO-SOURCE":
+            label = "收音设备失去连接"
+        elif safe.get("code") == "ASR-LANE-RECOVERY-FAILED":
+            label = "声道恢复失败"
         label += " · " + _AUDIO_ROLES[safe["speaker"]] + " · " + _AUDIO_STATUSES[safe["status"]]
+        if safe.get("temporary_output") is True:
+            label += " · 已临时切换系统默认输出"
+        if type(duration := safe.get("recovery_ms")) is int:
+            label += f" · 恢复耗时 {duration} ms"
     elif safe["kind"] != "diagnostic_action":
         keys += ("status",)
     if safe["kind"] == "stop_result" and type(pid := safe.get("worker_pid")) is int:

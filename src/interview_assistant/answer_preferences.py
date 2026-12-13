@@ -10,7 +10,7 @@ from .discourse import _INLINE_CODE_SPAN
 
 ANSWER_DETAIL_LEVELS = ("concise", "standard", "deep")
 ANSWER_TONES = ("natural", "technical")
-ANSWER_STRUCTURES = ("outline_then_explain", "point_by_point")
+ANSWER_STRUCTURES = ("outline_then_explain", "point_by_point", "conclusion_first")
 ANSWER_LANGUAGE_PREFERENCES = ("auto", "zh", "en", "zh_with_english_terms")
 DEFAULT_ANSWER_LANGUAGE_PREFERENCE = "zh_with_english_terms"
 ANSWER_ORAL_DURATIONS = ("auto", "30s", "60s", "detailed")
@@ -443,7 +443,7 @@ class AnswerExpressionPreferences:
 
     detail_level: str = "standard"
     tone: str = "natural"
-    structure: str = "outline_then_explain"
+    structure: str = "conclusion_first"
     language_preference: str = "auto"
     code_language: str = "auto"
     oral_duration: str = "auto"
@@ -493,7 +493,7 @@ class AnswerExpressionPreferences:
         return cls(
             detail_level=project.get("detail_level", getattr(settings, "answer_detail_level", "standard")),
             tone=getattr(settings, "answer_tone", "natural"),
-            structure=project.get("structure", getattr(settings, "answer_structure", "outline_then_explain")),
+            structure=project.get("structure", getattr(settings, "answer_structure", "conclusion_first")),
             language_preference=project.get("language_preference", getattr(settings, "answer_language_preference", "auto")),
             code_language=project_languages.get(project_id, "auto"),
             oral_duration=getattr(settings, "answer_oral_duration", "auto"),
@@ -515,13 +515,21 @@ class AnswerPreferenceSlot:
     _INDEX_BITS = 16
     _INDEX_MASK = (1 << _INDEX_BITS) - 1
 
-    def __init__(self, context, initial: AnswerExpressionPreferences) -> None:
+    def __init__(self, context, initial: AnswerExpressionPreferences, *, final_delay_ms: int = 500) -> None:
+        # Speech timing is sampled per admitted final, independently of the
+        # expression preferences frozen for the entire logical question.
+        self._final_delay = context.RawValue("I", final_delay_ms)
         width = 4 * (MAX_CUSTOM_CODE_LANGUAGE_LENGTH + len(CUSTOM_CODE_LANGUAGE_PREFIX)) + 1
         self._custom = (context.RawArray("c", width), context.RawArray("c", width))
         self._state = context.RawValue("I", 0)
         self.write(initial)
 
-    def write(self, preferences: AnswerExpressionPreferences) -> None:
+    def read_final_delay_ms(self) -> int:
+        return self._final_delay.value
+
+    def write(self, preferences: AnswerExpressionPreferences, *, final_delay_ms: int | None = None) -> None:
+        if final_delay_ms is not None:
+            self._final_delay.value = final_delay_ms
         version = ((self._state.value >> self._INDEX_BITS) + 1) & self._INDEX_MASK
         code_language = preferences.code_language
         custom = code_language.encode("utf-8") if code_language.startswith(CUSTOM_CODE_LANGUAGE_PREFIX) else b""
@@ -617,6 +625,9 @@ def expression_rules(preferences: AnswerExpressionPreferences) -> str:
         "detailed": "普通动态题可完整展开。按所选详略决定保留多少步骤、例子和边界。",
     }[preferences.oral_duration]
     structure = (
+        "第一句用口语直接回答最重要的问题，再用短段说明原因和依据。简单追问一两句就能答清时直接结束。"
+        "只有复杂多问题才编号，按照面试官提问的顺序讲，省去目录和重复总结。"
+        if preferences.structure == "conclusion_first" else
         "多要点题先用简短编号完整句交代答案骨架。开头集中列完所有关键结论，提纲阶段先留出解释。"
         "空一行后再按同一顺序解释原因、条件或例子。单一结论直接说，后文避免逐字复述提纲。"
         if preferences.structure == "outline_then_explain" else

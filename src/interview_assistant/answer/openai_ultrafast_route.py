@@ -2,14 +2,19 @@
 
 from hashlib import sha256
 
-_OPENAI_BASE = "https://api.openai.com/v1"
-_MODEL = "gpt-5.6-sol"
+from .service_presets import ANSWER_SERVICE_PRESETS, OPENAI_ENDPOINT
+
+_ULTRAFAST_MODELS = frozenset(
+    item.model for item in ANSWER_SERVICE_PRESETS
+    if item.endpoint == OPENAI_ENDPOINT and any(tier == "ultrafast" for _, tier in item.service_tiers)
+)
 
 
 def openai_ultrafast_route(base_url, path, payload):
     """Admit only the official, access-controlled GPT-5.6 Sol Responses route."""
-    if (base_url == _OPENAI_BASE and path == "/chat/completions"
-            and payload.get("model") == _MODEL and payload.get("service_tier") == "ultrafast"):
+    if (base_url == OPENAI_ENDPOINT and path == "/chat/completions"
+            and isinstance(payload.get("model"), str) and payload["model"] in _ULTRAFAST_MODELS
+            and payload.get("service_tier") == "ultrafast"):
         return _OpenAIUltrafastRoute()
     return None
 
@@ -17,7 +22,7 @@ def openai_ultrafast_route(base_url, path, payload):
 class _OpenAIUltrafastRoute:
     def wire_request(self, payload, key):
         body = {
-            "model": _MODEL,
+            "model": payload["model"],
             "input": [_input_message(message) for message in payload["messages"]],
             "stream": payload["stream"],
             "service_tier": "ultrafast",
@@ -36,7 +41,7 @@ class _OpenAIUltrafastRoute:
             "Authorization": f"Bearer {key}",
             "Content-Type": "application/json",
         }
-        return f"{_OPENAI_BASE}/responses", body, headers
+        return f"{OPENAI_ENDPOINT}/responses", body, headers
 
     def response(self, native_json):
         """Adapt a completed text response to the existing one-answer shape."""
@@ -49,9 +54,6 @@ class _OpenAIUltrafastRoute:
             "message": {"role": "assistant", "content": text if reason == "stop" else ""},
             "finish_reason": reason,
         }]
-        reasoning = native_json.get("reasoning")
-        if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
-            result["reasoning_effort"] = reasoning["effort"]
         return result
 
     def stream(self):
@@ -148,6 +150,9 @@ def _read_response(response):
 def _metadata(response):
     result = {name: response[name] for name in ("id", "model", "service_tier")
               if isinstance(response.get(name), str)}
+    reasoning = response.get("reasoning")
+    if isinstance(reasoning, dict) and isinstance(reasoning.get("effort"), str):
+        result["reasoning_effort"] = reasoning["effort"]
     usage = response.get("usage")
     if isinstance(usage, dict):
         fields = {

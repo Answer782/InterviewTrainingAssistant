@@ -514,10 +514,13 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
     monkeypatch.delenv(RUNTIME_ROOT_ENV, raising=False)
     paths = RuntimePaths.default(portable_root=tmp_path / "全新 便携目录")
     observed = []
+    pending = []
 
     class StubApplication:
         def exec(self):
             observed.append("event loop")
+            assert len(pending) == 1
+            pending.pop()()
             return 0
 
         def quit(self):
@@ -540,11 +543,19 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
         def request_start(self):
             pytest.fail("First launch requested a session")
 
+        def show_first_use_guide(self):
+            observed.append("first use guide")
+
+    def schedule_guide(delay, window, callback):
+        assert delay == 0 and isinstance(window, StubWindow)
+        assert callback == window.show_first_use_guide
+        pending.append(callback)
+
     with monkeypatch.context() as local:
         local.setattr(QtWidgets, "QApplication", lambda args: StubApplication())
         local.setattr(qt_language, "install_chinese_qt", lambda app: observed.append("locale"))
         local.setattr(QtCore.QTimer, "start", lambda timer: None)
-        local.setattr(QtCore.QTimer, "singleShot", lambda *args: pytest.fail("Unexpected session auto-start"))
+        local.setattr(QtCore.QTimer, "singleShot", schedule_guide)
         local.setattr(session_desktop, "SessionDesktop", StubWindow)
         local.setattr(session_desktop_runtime, "SessionDesktopRuntime",
                       lambda *args, **kwargs: SimpleNamespace(
@@ -560,7 +571,8 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
         simplified_app._desktop(Event(), None, Event(), paths)
 
     assert observed == ["locale", "window", "start Qwen owner", "start phone owner",
-                        "START-PORTABLE-PROJECT-REQUIRED", "event loop", "stop Qwen owner", "stop phone owner"]
+                        "START-PORTABLE-PROJECT-REQUIRED", "event loop", "first use guide",
+                        "stop Qwen owner", "stop phone owner"]
     assert paths.config.is_dir() and paths.projects.is_dir()
     assert not paths.settings_file.exists()
     assert not (paths.logs / "automatic-diagnostics").exists()

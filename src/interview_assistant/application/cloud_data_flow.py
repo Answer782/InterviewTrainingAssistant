@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+from ..answer.service_profile import DEFAULT_DEEPSEEK_MODEL
 from ..config import AppSettings
 
 
@@ -66,9 +67,17 @@ def cloud_data_flow(settings: AppSettings) -> tuple[CloudDataFlow, ...]:
                       ("从当前问题提取的公开技术词", "问题中提到的当前项目公司名称（如适用）", deepseek_key),
                       ("已配置官方 DeepSeek 密钥，并且文字问题符合公开资料研究条件时发送。"
                        if answer_profile else "文字问题符合公开资料研究条件时发送。")),
-        CloudDataFlow("answer_probe", "会前模型自测", "DeepSeek", deepseek and not answer_profile,
-                      ("固定测试消息", deepseek_key),
-                      "打开本机检查且已保存内置 DeepSeek 密钥时发送一次，不包含面试内容。"),
+        CloudDataFlow("screenshot_research", "截图题公开搜索", "DeepSeek",
+                      deepseek and settings.web_research_enabled and not screenshot_profile
+                      and settings.deepseek_model == DEFAULT_DEEPSEEK_MODEL,
+                      ("截图题相关搜索词", "公开网页地址"),
+                      "内置 Flash 可按题目需要搜索公开资料、读取网页。关闭公开搜索后不提供这两项工具。"),
+        CloudDataFlow("answer_probe", "文字模型自测", answer_recipient, deepseek,
+                      ("固定测试消息", answer_key),
+                      "手动自测或内置服务自动检查时发送，不包含面试内容。"),
+        CloudDataFlow("image_probe", "看图模型自测", screenshot_recipient, deepseek,
+                      ("合成测试图片", screenshot_key),
+                      "手动测试看图能力时发送，不截取当前屏幕。"),
         CloudDataFlow("balance", "DeepSeek 余额刷新", "DeepSeek", True, (deepseek_key,),
                       "手动刷新且保存了密钥时发送。"),
     )

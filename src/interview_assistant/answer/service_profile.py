@@ -6,13 +6,11 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from .context_window import DEFAULT_MATERIAL_CHARACTERS
-from .service_presets import find_answer_preset
-
-_KIMI_TIER_MODELS = {"standard": "kimi-k3.1-pro", "highspeed": "kimi-k3.1-pro-highspeed"}
+from .service_presets import DEEPSEEK_FLASH_PRESET, KIMI_TIER_MODELS, find_answer_preset
 
 
-DEFAULT_DEEPSEEK_MODEL = "deepseek-flash"
-DEEPSEEK_REASONING_EFFORTS = ("low", "high", "max")
+DEFAULT_DEEPSEEK_MODEL = DEEPSEEK_FLASH_PRESET.model
+DEEPSEEK_REASONING_EFFORTS = DEEPSEEK_FLASH_PRESET.reasoning_efforts
 _RETIRED_DEEPSEEK_FLASH_NAMES = ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp")
 ANSWER_PROFILE_LIMITS = {
     "context_window_tokens": (4_096, 2_097_152),
@@ -114,12 +112,12 @@ def screenshot_reasoning_profile(
         screenshot_service_tier = answer_profile.get("service_tier", "")
         source_preset = find_answer_preset(answer_profile)
         if preset:
-            if preset.model in _KIMI_TIER_MODELS.values():
-                if source_preset and source_preset.model in _KIMI_TIER_MODELS.values():
+            if preset.speed_field == "model":
+                if source_preset and source_preset.speed_field == "model":
                     if not screenshot_service_tier:
-                        screenshot_service_tier = ("highspeed" if source_preset.model.endswith("-highspeed")
+                        screenshot_service_tier = ("highspeed" if source_preset.model == KIMI_TIER_MODELS["highspeed"]
                                                    else "standard")
-                elif screenshot_service_tier in _KIMI_TIER_MODELS:
+                elif screenshot_service_tier in KIMI_TIER_MODELS:
                     screenshot_service_tier = ""
             screenshot_service_tier = _preset_tier(preset, screenshot_service_tier, source_preset)
     selected = {**profile, "reasoning_effort": screenshot_reasoning_effort}
@@ -154,17 +152,10 @@ def compatible_payload(
     if preset:
         effort = effort if effort in preset.reasoning_efforts else ""
         tier = _preset_tier(preset, tier)
-        if preset.model == "qwen4-max" and effort:
-            result["enable_thinking"] = effort == "enabled"
-            effort = ""
-        if preset.model in _KIMI_TIER_MODELS.values() and tier:
-            result["model"] = _KIMI_TIER_MODELS[tier]
-            tier = ""
-        if preset.model.startswith("claude-") and tier:
-            result["speed"] = tier
-            tier = ""
     if effort:
-        result["reasoning_effort"] = effort
+        field = preset.effort_field if preset else "reasoning_effort"
+        result[field] = effort == "enabled" if field == "enable_thinking" else effort
     if tier:
-        result["service_tier"] = tier
+        field = preset.speed_field if preset else "service_tier"
+        result[field] = KIMI_TIER_MODELS[tier] if field == "model" else tier
     return result

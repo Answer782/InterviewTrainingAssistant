@@ -6,15 +6,15 @@ admission, dispatch, timeouts, usage accounting, and transport cleanup.
 
 from __future__ import annotations
 
-ANTHROPIC_BASE_URL = "https://api.anthropic.com/v1"
-ANTHROPIC_MODELS = frozenset({
-    "claude-haiku-5-5",
-    "claude-sonnet-5-5",
-    "claude-opus-5-5",
-    "claude-fable-5-2",
-})
-ANTHROPIC_FAST_MODELS = frozenset({"claude-opus-5-5", "claude-fable-5-2"})
-ANTHROPIC_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+from .service_presets import ANSWER_SERVICE_PRESETS, ANTHROPIC_BASE_URL, ANTHROPIC_EFFORTS
+
+ANTHROPIC_FAST_MODELS = frozenset(
+    item.model for item in ANSWER_SERVICE_PRESETS
+    if item.endpoint == ANTHROPIC_BASE_URL and item.speed_field == "speed"
+    and any(tier == "fast" for _, tier in item.service_tiers)
+)
+# Retain legacy manual profiles independently of the selectable premium presets.
+ANTHROPIC_MODELS = ANTHROPIC_FAST_MODELS | {"claude-haiku-5-5", "claude-sonnet-5-5"}
 _IMAGE_TYPES = frozenset({"image/jpeg", "image/png", "image/gif", "image/webp"})
 _STOP_REASONS = {
     "end_turn": "stop",
@@ -178,13 +178,17 @@ class AnthropicMessagesStream:
     def __init__(self):
         self._usage: dict = {}
         self._finish_reason: str | None = None
+        self._model: str | None = None
 
     def receive(self, event: dict) -> tuple[dict | None, bool]:
         kind = event.get("type")
         if kind == "message_start":
             message = event.get("message")
-            if isinstance(message, dict) and isinstance(usage := message.get("usage"), dict):
-                self._usage.update(usage)
+            if isinstance(message, dict):
+                if isinstance(usage := message.get("usage"), dict):
+                    self._usage.update(usage)
+                if isinstance(model := message.get("model"), str):
+                    self._model = model
         elif kind == "message_delta":
             delta = event.get("delta")
             if isinstance(delta, dict) and (reason := _finish_reason(delta.get("stop_reason"))) is not None:
@@ -193,6 +197,8 @@ class AnthropicMessagesStream:
                 self._usage.update(usage)
         elif kind == "message_stop":
             terminal = {"choices": [{"index": 0, "delta": {}, "finish_reason": self._finish_reason}]}
+            if self._model:
+                terminal["model"] = self._model
             _append_usage(terminal, self._usage)
             return terminal, True
         elif kind == "error":

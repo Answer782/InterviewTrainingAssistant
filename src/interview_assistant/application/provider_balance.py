@@ -11,6 +11,7 @@ from enum import StrEnum
 
 import httpx
 
+from ..answer.compatible_service import probe_answer_stream, synthetic_image_check
 from ..answer.deepseek_api import (
     DEEPSEEK_API_BASE_URL,
     DeepSeekApiClient,
@@ -19,7 +20,7 @@ from ..answer.deepseek_api import (
     DeepSeekTransportCleanupError,
     deepseek_failure_message,
 )
-from ..answer.service_profile import official_deepseek_model
+from ..answer.service_profile import DEEPSEEK_REASONING_EFFORTS, official_deepseek_model
 
 DEEPSEEK_BALANCE_URL = f"{DEEPSEEK_API_BASE_URL}/user/balance"
 ALIYUN_ACCOUNT_CONSOLE_URL = "https://billing-cost.console.aliyun.com/fortune/billing-account"
@@ -99,22 +100,32 @@ DEEPSEEK_MODEL_PROBE_READY = "当前模型可用"
 
 
 async def probe_deepseek_model(key: str, model: str, *, client_factory=DeepSeekApiClient,
-                               stop_requested=None, on_cleanup_failure=None) -> str:
+                               stop_requested=None, on_cleanup_failure=None, image=False,
+                               reasoning_effort="none") -> str:
     """Explicit smoke test; no interview input or project materials are sent."""
     _require_active_check(stop_requested)
     if not key:
         return "请先保存 DeepSeek 密钥"
+    expected, content = synthetic_image_check() if image else ("ok", "Reply with OK.")
+    thinking = reasoning_effort in DEEPSEEK_REASONING_EFFORTS
+    payload = {
+        "model": official_deepseek_model(model), "messages": [{"role": "user", "content": content}],
+        "stream": True, "max_tokens": 1024 if thinking else 12,
+        "thinking": {"type": "enabled" if thinking else "disabled"},
+    }
+    if thinking:
+        payload["reasoning_effort"] = reasoning_effort
     client = client_factory(key_getter=lambda: key, timeout_seconds=12)
-    dispatch = ({"before_request_dispatch": lambda: _require_active_check(stop_requested)}
-                if stop_requested is not None else {})
     failure = ""
     cleanup_unconfirmed = False
     try:
         async with asyncio.timeout(12):
-            result = await client.post_json("/chat/completions", {
-                "model": official_deepseek_model(model), "messages": [{"role": "user", "content": "Reply with OK."}],
-                "stream": False, "max_tokens": 12, "thinking": {"type": "disabled"},
-            }, purpose="settings_probe", **dispatch)
+            valid, metadata, *_ = await probe_answer_stream(
+                client, payload, expected, timeout=12, check_active=lambda: _require_active_check(stop_requested),
+            )
+            if model_echo := metadata.get("model"):
+                if official_deepseek_model(model_echo) != payload["model"]:
+                    failure = "probe_model_mismatch"
     except asyncio.CancelledError as error:
         if getattr(error, "cleanup_errors", ()) and on_cleanup_failure is not None:
             on_cleanup_failure()
@@ -138,15 +149,16 @@ async def probe_deepseek_model(key: str, model: str, *, client_factory=DeepSeekA
             cleanup_unconfirmed = True
     if failure or cleanup_unconfirmed:
         message = "DeepSeek 自测失败。"
-        if failure:
+        if failure == "probe_model_mismatch":
+            message += "服务返回了不同的模型，请检查配置。"
+        elif failure:
             message += deepseek_failure_message(failure)
         if cleanup_unconfirmed:
             message += deepseek_failure_message("resource_close_unconfirmed")
         return message
-    choices = result.get("choices")
-    if isinstance(choices, list) and choices:
+    if valid:
         return DEEPSEEK_MODEL_PROBE_READY
-    return "DeepSeek 返回结果缺少答案"
+    return "DeepSeek 自测未收到完整的预期答案。"
 
 
 async def query_deepseek_balance(

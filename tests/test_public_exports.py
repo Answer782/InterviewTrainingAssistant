@@ -17,6 +17,7 @@ assert not web.__all__
 assert not hasattr(web, 'MobileWebServer')
 assert not hasattr(web, 'DualPhoneWebServer')
 assert not hasattr(mobile, 'MobileGatewayState')
+assert not hasattr(mobile, 'ChildRuntimeBridge')
 assert set(mobile.__all__) == set(mobile._EXPORTS)
 namespace = {}
 exec('from interview_assistant.mobile import *', namespace)
@@ -29,6 +30,7 @@ assert not {
     'interview_assistant.web.mobile_server',
     'interview_assistant.web.dual_phone_server',
     'interview_assistant.mobile.gateway',
+    'interview_assistant.mobile.child_bridge',
     'interview_assistant.mobile.reading_transport',
 } & sys.modules.keys()
 """

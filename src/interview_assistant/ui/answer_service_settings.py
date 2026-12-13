@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from PySide6.QtCore import Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtGui import QBrush, QColor, QFont
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QStyleOptionViewItem,
 )
 
-from ..answer.compatible_service import CompatibleAnswerKeyStore, CompatibleAnswerProbe
+from ..answer.compatible_service import CompatibleAnswerKeyStore, CompatibleAnswerProbe, model_echo_matches
 from ..answer.service_presets import (
     ANSWER_SERVICE_PRESETS,
     ULTRAFAST_ACCESS_NOTE,
@@ -36,8 +36,8 @@ from ..answer.service_profile import (
 )
 from ..security import DeepSeekKeyStoreError
 from .answer_service_options import AnswerServiceOption
-from .dialog_geometry import FittedTextView
-from .settings_controls import SettingsComboBox, settings_note
+from .dialog_geometry import ActionRows, FittedTextView
+from .settings_controls import ServiceKeyEdit, SettingsComboBox, SettingsExplanations, settings_note
 from .theme import DESKTOP_COLORS, DESKTOP_PALETTES, _blend, color_contrast, refresh_widget_property
 
 _PROFILE_ERRORS = {
@@ -56,10 +56,18 @@ _PROBE_ERRORS = {
     "http_401": "服务拒绝当前密钥。",
     "http_403": "当前账户没有权限。",
     "http_404": "找不到接口或模型，请核对地址和模型名称。",
+    "http_415": "服务不支持这种输入格式，请核对看图能力。",
     "http_429": "服务暂时限制请求，请稍后重试。",
+    "first_content_timeout": "等候首字超时，请核对网络或调整推理档位。",
+    "stream_eof": "回答流提前断开，未收到完整结束标记。",
+    "invalid_sse_finish_reason": "服务返回的回答未正常结束。",
+    "invalid_sse_choices": "流式响应的正文格式不符合要求。",
+    "answer_event_after_terminal": "服务在结束后仍返回正文或第二个结束标记。",
     "request_timeout": "服务未在自测时限内返回。",
     "resource_close_unconfirmed": "自测连接尚未确认关闭，请完全退出后重新打开。",
     "probe_bad_ack": "服务未返回符合要求的完整测试结果。",
+    "probe_model_mismatch": "服务返回了不同的模型，请核对模型名及服务路由。",
+    "": "上次自测未通过，请重新检查。",
 }
 
 
@@ -126,8 +134,7 @@ class _ProfileEditor(QGroupBox):
         self._shown_results = {}
         self._generation = 0
         self._visible_key_version = None
-        form = QFormLayout(self)
-        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+        self._draft_endpoint = None
         self.enabled = QCheckBox(default_label)
         self.enabled.setObjectName(f"{slot}ServiceEnabled")
         self.enabled.setChecked(bool(profile))
@@ -135,6 +142,15 @@ class _ProfileEditor(QGroupBox):
         self.route.setObjectName(f"{slot}ServiceRoute")
         self.route.setTextFormat(Qt.TextFormat.PlainText)
         self.route.setWordWrap(True)
+        self.route.setMinimumWidth(200)
+        self.route.setContentsMargins(6, 0, 0, 0)
+        self.hide()
+
+    def build_fields(self, profile):
+        """Create this form once. Keep its draft alive across later toggles."""
+        slot = self.slot
+        form = QFormLayout(self)
+        form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.endpoint = QLineEdit(profile.get("endpoint", ""))
         self.endpoint.setObjectName(f"{slot}ServiceEndpoint")
         self.endpoint.setPlaceholderText("https://服务地址/v1")
@@ -143,41 +159,39 @@ class _ProfileEditor(QGroupBox):
         self.model.setObjectName(f"{slot}ServiceModel")
         self.model.setMaxLength(160)
         self.effort = AnswerServiceOption(
-            profile.get("reasoning_effort", ""), "留空由服务决定，也可输入接口档位原名", parent=self,
+            profile.get("reasoning_effort", ""), "服务默认", parent=self,
         )
         self.effort.setObjectName(f"{slot}ServiceEffort")
         self.effort_options = QLineEdit(profile.get("reasoning_efforts", ""), self)
         self.effort_options.setObjectName(f"{slot}ServiceEffortOptions")
         self.effort_options.setMaxLength(320)
-        self.effort_options.setPlaceholderText("按从低到高填写，如 low,medium,high,ultra")
-        self.effort_options.setToolTip("按服务文档填写实际档位名称，用英文逗号隔开。")
+        self.effort_options.setPlaceholderText("low,high")
+        self.effort_options.setToolTip("按服务文档从低到高填写实际档位名称，用英文逗号隔开，如 low,medium,high,ultra。")
         self.service_tier = AnswerServiceOption(
-            profile.get("service_tier", ""), "填写接口支持的速度档位，或留空", parent=self,
+            profile.get("service_tier", ""), "服务默认", parent=self,
         )
         self.service_tier.setObjectName(f"{slot}ServiceTier")
         self._manual_speed_note = settings_note(ULTRAFAST_ACCESS_NOTE, self)
         self.window_tokens = QLineEdit(profile.get("context_window_tokens", ""))
         self.window_tokens.setObjectName(f"{slot}ServiceWindowTokens")
-        self.window_tokens.setPlaceholderText("留空使用默认值，单位 token")
+        self.window_tokens.setPlaceholderText("默认 (token)")
         self.window_tokens.setMaxLength(7)
         self.window_tokens.setToolTip("按服务文档填写模型的总上下文上限。全包选材会按此值预留本题、历史和回答空间。")
         self.material_characters = QLineEdit(profile.get("material_max_characters", ""))
         self.material_characters.setObjectName(f"{slot}ServiceMaterialCharacters")
         self.material_characters.setPlaceholderText(
-            f"留空最多 {ANSWER_PROFILE_LIMITS['material_max_characters'][1]:,} 字符")
+            f"默认 {ANSWER_PROFILE_LIMITS['material_max_characters'][1]:,}")
+        for field in (self.window_tokens, self.material_characters, self.effort_options):
+            field.setMinimumWidth(180)
         self.material_characters.setMaxLength(5)
-        self.key = QLineEdit()
-        self.key.setObjectName(f"{slot}ServiceKey")
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setMaxLength(1024)
-        self.key.setPlaceholderText("输入新密钥")
-        self.key.setToolTip("同一官方预设地址可共用已保存的密钥。各栏单独保存的密钥优先。")
+        self.key = ServiceKeyEdit(f"{slot}ServiceKey", 1024)
+        self.key.setToolTip("普通题与截图题共用同一接口基址的密钥。原有两把不同的密钥仍分别保存。")
         self.key_save = QPushButton("保存密钥")
         self.key_save.setObjectName(f"{slot}ServiceSaveKey")
         self.key_status = QLabel()
         self.key_status.setWordWrap(True)
-        key_row = QHBoxLayout()
-        key_row.addWidget(self.key, 1)
+        key_row = ActionRows(fill_width=True)
+        key_row.addWidget(self.key)
         key_row.addWidget(self.key_save)
         key_row.addWidget(self.key_status)
         self.status = FittedTextView()
@@ -214,13 +228,14 @@ class _ProfileEditor(QGroupBox):
         if slot == "answer":
             form.addRow("本地资料字符上限", self.material_characters)
         form.addRow("服务密钥", key_row)
-        form.addRow(settings_note("服务密钥只保存在本机。"))
+        form.addRow(SettingsExplanations(self, f"{slot}ServiceKeyHelp", (
+            ("密钥仅存本机", "普通题与截图题同址共用密钥，标为独立时分别保存。"),
+        )))
         self.key_label = form.labelForField(key_row)
         self.key_label.setBuddy(self.key)
         form.addRow(tests)
         form.addRow(self.status)
-        self.enabled.toggled.connect(self._toggle_profile)
-        self.endpoint.textChanged.connect(self.key_status.clear)
+        self.endpoint.textChanged.connect(self._endpoint_changed)
         self.endpoint.textChanged.connect(self._invalidate_options)
         self.endpoint.textChanged.connect(self._sync_model_preset)
         self.endpoint.editingFinished.connect(self._show_key_status)
@@ -232,7 +247,7 @@ class _ProfileEditor(QGroupBox):
         self.service_tier.currentTextChanged.connect(self._refresh_manual_speed_note)
         self.window_tokens.textChanged.connect(self._invalidate)
         self.material_characters.textChanged.connect(self._invalidate)
-        self.key.textChanged.connect(self._invalidate_options)
+        self.key.textChanged.connect(self._key_changed)
         self.key_save.clicked.connect(self._save_key)
         self.test_text.clicked.connect(lambda: self._probe(image=False))
         self.test_image.clicked.connect(lambda: self._probe(image=True))
@@ -240,7 +255,7 @@ class _ProfileEditor(QGroupBox):
         self._sync_model_preset()
         for image in (False, True):
             tested = self._image_profile(profile, self.slot) if image and profile else profile
-            check = latest_answer_service_check(tested, paths, results, slot=slot, image=image)
+            check = latest_answer_service_check(tested, self.paths, self._results, slot=slot, image=image)
             if check is not None:
                 checked, report = check
                 self._show_result(image, report, checked)
@@ -266,10 +281,12 @@ class _ProfileEditor(QGroupBox):
         # A softer selected row preserves contrast for all three status inks.
         highlight = colors["surface_muted"]
         endpoints = {}
-        current_endpoint = self.endpoint.text()
+        current_endpoint = self._canonical_endpoint() or self.endpoint.text()
         current_model = self.model.text().strip()
         image = self.slot == "screenshot"
         names = {"success": "自测通过", "danger": "自测未通过", "warning": "尚未自测"}
+        font = QFont()
+        font.setBold(True)
         for row, preset in enumerate(ANSWER_SERVICE_PRESETS, 1):
             endpoint = current_endpoint if preset.matches_endpoint(current_endpoint) else preset.endpoint
             configured = False
@@ -313,13 +330,15 @@ class _ProfileEditor(QGroupBox):
             else:
                 description = "尚未配置密钥"
                 brush = selection = None
-            self.preset.setItemData(row, f"{label}。{description}", Qt.ItemDataRole.ToolTipRole)
+            self.preset.setItemData(row, f"{label}。{description}。{preset.capability_hint}", Qt.ItemDataRole.ToolTipRole)
             self.preset.setItemData(row, f"{label}。{description}", Qt.ItemDataRole.AccessibleTextRole)
             self.preset.setItemData(row, brush, Qt.ItemDataRole.ForegroundRole)
+            self.preset.setItemData(row, font if configured else None, Qt.ItemDataRole.FontRole)
             self.preset.setItemData(row, selection, _PRESET_HIGHLIGHT_ROLE)
 
     def _sync_model_preset(self):
-        preset = find_answer_preset({"endpoint": self.endpoint.text(), "model": self.model.text()})
+        preset = find_answer_preset({"endpoint": self._canonical_endpoint() or self.endpoint.text(),
+                                     "model": self.model.text()})
         self.preset.setCurrentIndex(self.preset.findData(preset.model) if preset else 0)
         self._show_model_preset(preset)
 
@@ -327,6 +346,7 @@ class _ProfileEditor(QGroupBox):
         self.endpoint.setPlaceholderText(preset.endpoint_example if preset and preset.endpoint_example
                                          else "https://服务地址/v1")
         self.preset_note.setText(preset.note if preset else "")
+        self.preset.setToolTip(preset.capability_hint if preset else "手动配置的可选档位以接口文档为准。")
         self.preset_note.setVisible(bool(preset and preset.note))
         if self.slot == "answer":
             self.effort.set_options(preset.effort_options if preset else None)
@@ -352,9 +372,7 @@ class _ProfileEditor(QGroupBox):
             return
         preset = ANSWER_SERVICE_PRESETS[index - 1]
         endpoint = self.endpoint.text()
-        if not preset.matches_endpoint(endpoint):
-            # A typed credential belongs to the previous endpoint.
-            self.key.clear()
+        if not preset.matches_endpoint(self._canonical_endpoint() or endpoint):
             self.endpoint.setText(preset.endpoint)
         changed = self.model.text().strip() != preset.model or endpoint != self.endpoint.text()
         if changed:
@@ -367,16 +385,20 @@ class _ProfileEditor(QGroupBox):
         self._show_key_status()
 
     def profile(self) -> dict[str, str]:
+        return normalize_answer_profile(self.draft_profile())
+
+    def draft_profile(self) -> dict[str, str]:
+        """Read the incomplete form for preview, excluding the separately saved key."""
         if not self.enabled.isChecked():
             return {}
-        return normalize_answer_profile({
+        return {
             "endpoint": self.endpoint.text(), "model": self.model.text(),
             "reasoning_effort": self.effort.value(),
             "reasoning_efforts": self.effort_options.text().strip(),
             "service_tier": self.service_tier.value(),
             "context_window_tokens": self.window_tokens.text().strip(),
             "material_max_characters": self.material_characters.text().strip(),
-        })
+        }
 
     def _toggle_profile(self):
         self.setVisible(self.enabled.isChecked())
@@ -405,6 +427,30 @@ class _ProfileEditor(QGroupBox):
             self.paths, endpoint or normalize_answer_endpoint(self.endpoint.text()), slot=self.slot,
         )
 
+    def _canonical_endpoint(self):
+        try:
+            return normalize_answer_endpoint(self.endpoint.text())
+        except ValueError:
+            return None
+
+    def _key_changed(self):
+        self._draft_endpoint = self._canonical_endpoint() if self.key.text().strip() else None
+        self._invalidate_options()
+
+    def _endpoint_changed(self):
+        self.key_status.clear()
+        if self.key.text().strip() and self._draft_endpoint != self._canonical_endpoint():
+            self.key.setText("")  # Drop the edit history as well as the visible draft.
+            self.key_status.setText("地址已变更，请重新输入密钥")
+
+    def _check_key_destination(self):
+        # Also check at dispatch and save in case the editor was updated with
+        # signals blocked. Never attach a draft to a different destination.
+        if self.key.text().strip() and self._draft_endpoint != self._canonical_endpoint():
+            self._endpoint_changed()
+            return False
+        return True
+
     def _show_key_status(self):
         if not self.enabled.isChecked():
             self.key_status.clear()
@@ -413,7 +459,10 @@ class _ProfileEditor(QGroupBox):
             store = self._key_store()
             configured = store.configured()
             version = store.credential_version() if configured else None
-            self.key_status.setText("已保存" if configured else "未保存")
+            if configured:
+                self.key_status.setText("已保存 · 独立" if store.independent() else "已保存")
+            else:
+                self.key_status.setText("未保存")
         except ValueError:
             self.key_status.setText("待填写地址")
             version = None
@@ -428,6 +477,8 @@ class _ProfileEditor(QGroupBox):
         if not self.enabled.isChecked() or not self._editable():
             self.status.setText("请在待开始时修改密钥。")
             return
+        if not self._check_key_destination():
+            return
         key = self.key.text().strip()
         if not key:
             self.key_status.setText("请输入密钥")
@@ -440,13 +491,15 @@ class _ProfileEditor(QGroupBox):
         except DeepSeekKeyStoreError:
             self.key_status.setText("保存失败")
             return
-        self.key.clear()
+        self.key.setText("")
         self.key_status.setText("已保存")
         self.credential_saved.emit()
 
     def _probe(self, *, image: bool):
         if not self._editable():
             self.status.setText("请在待开始时运行自测。")
+            return
+        if not self._check_key_destination():
             return
         try:
             profile = self.profile()
@@ -493,12 +546,18 @@ class _ProfileEditor(QGroupBox):
             text = f"{checked} · {kind}自测通过 · 配置 {result.configured_model}"
             if result.reported_model:
                 text += f" · 返回 {result.reported_model}"
+                if not model_echo_matches(result.requested_model or result.configured_model, result.reported_model):
+                    text += "（回显不同，模型身份未确认）"
+            elif result.elapsed_ms is not None:
+                text += " · 服务未回显模型，身份未确认"
+            if result.first_content_ms is not None and result.elapsed_ms is not None:
+                text += f" · 首字 {result.first_content_ms} ms · 完整接收 {result.elapsed_ms} ms"
             if result.speed_requested:
                 text += (f" · 已确认 {result.speed_requested}"
                          if result.speed_verified else f" · 服务未确认 {result.speed_requested}")
             if result.reasoning_effort:
                 text += (f" · 已报告档位 {result.reasoning_effort}" if result.reasoning_reported
-                         else f" · 请求档位 {result.reasoning_effort}，服务未报告实际档位")
+                         else f" · 请求档位 {result.reasoning_effort}，服务未报告实际档位或未确认该请求")
                 if (not image and result.reasoning_reported and self.effort.isEditable()
                         and self.effort.findText(result.reasoning_effort) < 0):
                     previous_signal_state = self.effort.blockSignals(True)
@@ -516,7 +575,8 @@ class _ProfileEditor(QGroupBox):
 
 
 def add_answer_service_settings(header, body, scroll, current_settings, *,
-                                paths, editable, save_profiles, run_probe, results, drafts=None, draft_row=None):
+                                paths, editable, save_profiles, run_probe, results, drafts=None, draft_row=None,
+                                credentials_changed=None):
     """Keep route selectors outside the scrolling and collapsible details."""
     settings = current_settings()
 
@@ -550,6 +610,15 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
     status.setObjectName("answerServiceSaveStatus")
     status.setTextFormat(Qt.TextFormat.PlainText)
     status.setWordWrap(True)
+    status.hide()
+
+    def show_status(message):
+        status.setText(message)
+        status.setVisible(bool(message))
+
+    # Include the gutter in the route itself. QFormLayout can otherwise
+    # omit its horizontal spacing when deciding to wrap a long row.
+    header.setHorizontalSpacing(0)
     header.addRow(text.enabled, text.route)
     header.addRow(vision.enabled, vision.route)
     for index, widget in enumerate((text, vision, note)):
@@ -559,13 +628,14 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
 
     def refresh_credentials():
         for editor in (text, vision):
-            editor._show_key_status()
-            editor._refresh_preset_status()
+            if editor.layout() is not None:
+                editor._show_key_status()
+                editor._refresh_preset_status()
+        if credentials_changed is not None:
+            credentials_changed()
 
     text.credential_saved.connect(refresh_credentials)
     vision.credential_saved.connect(refresh_credentials)
-    text._refresh_preset_status()
-    vision._refresh_preset_status()
 
     def show_route(editor, label, model, *, enabled, changed):
         suffix = " · 修改待保存" if changed else ""
@@ -581,6 +651,8 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
         active = current_settings()
 
         def mark_changed(editor, saved):
+            if editor.layout() is None:
+                return False
             checked = editor.enabled.isChecked()
             refresh_widget_property(editor.enabled, "unsaved", checked != bool(saved))
             endpoint = editor.endpoint.text().strip()
@@ -643,9 +715,9 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
         if checked:
             QTimer.singleShot(0, editor, lambda: scroll_to_details(editor))
 
-    for editor in (text, vision):
-        editor.enabled.toggled.connect(refresh_routes)
-        editor.enabled.toggled.connect(lambda checked, editor=editor: schedule_details(checked, editor))
+    def mount(editor, profile):
+        editor.build_fields(profile)
+        editor._refresh_preset_status()
         editor.endpoint.textChanged.connect(refresh_routes)
         editor.model.textChanged.connect(refresh_routes)
         editor.effort.currentTextChanged.connect(refresh_routes)
@@ -667,7 +739,7 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
                 except ValueError:
                     return True
 
-            drafts.watch(draft_row, changed, editor.enabled.toggled, editor.endpoint.textChanged,
+            drafts.watch(draft_row, changed, editor.endpoint.textChanged,
                          editor.model.textChanged, editor.effort.currentTextChanged, editor.effort_discovered,
                          editor.window_tokens.textChanged, editor.material_characters.textChanged,
                          editor.effort_options.textChanged, editor.service_tier.currentTextChanged,
@@ -676,16 +748,35 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
                          editor.key.textChanged, field="credential_draft", widgets=(editor.key,))
         else:
             editor.key.textChanged.connect(mark_key)
+
+    def toggle(checked, editor):
+        show_status("")
+        # Disabled services have no fields or credentials to load. Build on
+        # first use, before routing, draft tracking and guide positioning.
+        if editor.layout() is None:
+            mount(editor, {})
+        else:
+            editor._toggle_profile()
+        refresh_routes()
+        if drafts is not None:
+            drafts.refresh()
+        schedule_details(checked, editor)
+
+    for editor, profile in ((text, settings.answer_provider_profile),
+                            (vision, settings.screenshot_answer_provider_profile)):
+        if profile or drafts is None:
+            mount(editor, profile)
+        editor.enabled.toggled.connect(lambda checked, editor=editor: toggle(checked, editor))
     refresh_routes()
 
     def save_selected():
         try:
             profiles = text.profile(), vision.profile()
         except ValueError as error:
-            status.setText(_PROFILE_ERRORS[str(error)])
+            show_status(_PROFILE_ERRORS[str(error)])
             return
         if any(profile and editor.key.text().strip() for profile, editor in zip(profiles, (text, vision), strict=True)):
-            status.setText("请先保存已填写的服务密钥，再保存答题服务配置。")
+            show_status("请先保存已填写的服务密钥，再保存答题服务配置。")
             return
 
         def current():
@@ -695,7 +786,7 @@ def add_answer_service_settings(header, body, scroll, current_settings, *,
                 return False
 
         def show_save_result(message):
-            status.setText(message)
+            show_status(message)
             refresh_routes()
             if drafts is not None:
                 drafts.refresh()

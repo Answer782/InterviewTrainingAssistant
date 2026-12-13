@@ -39,7 +39,7 @@ from .configuration_compat import (
 )
 from .desktop_palettes import (
     DEFAULT_CHINESE_FONT, DEFAULT_FONT_SIZE, DESKTOP_CHINESE_FONTS, DESKTOP_ENGLISH_FONTS, DESKTOP_PALETTE_LABELS,
-    DESKTOP_TYPOGRAPHY_FIELDS, DESKTOP_UI_FONT_SIZES,
+    DESKTOP_TYPOGRAPHY_FIELDS, DESKTOP_UI_FONT_SIZES, current_desktop_scheme,
 )
 from .domain import ConsentRecord, SessionMode, normalize_session_mode
 from .mobile.auto_scroll import DEFAULT_AUTO_SCROLL_SPEED, normalize_auto_scroll_speed
@@ -389,6 +389,7 @@ LIVE_DISPLAY_SETTINGS = (
     "close_window_exits",
 )
 LIVE_ANSWER_SETTINGS = (
+    "interviewer_final_delay_ms",
     "answer_detail_level", "answer_tone", "answer_structure",
     "answer_language_preference", "answer_project_code_languages", "answer_project_overrides", "answer_oral_duration",
 )
@@ -439,6 +440,7 @@ class AppSettings:
     question_auto_trigger_threshold: float = 0.80
     question_confirmation_threshold: float = 0.55
     endpoint_pause_ms: int = 800
+    interviewer_final_delay_ms: int = 500
     unfinished_pause_ms: int = 800
     maximum_turn_wait_ms: int = 2500
     asr_chunk_target_ms: int = 13000
@@ -463,6 +465,8 @@ class AppSettings:
     # stop primary answer or speech requests.
     cloud_usage_deepseek_request_limit: int = 0
     cloud_usage_asr_seconds_limit: int = 0
+    # Only an explicit in-process request/duration guard can ask for approval.
+    # Never reactivate the retired reminder switch from saved preferences.
     cloud_usage_confirm_research: bool = False
     deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
     deepseek_answer_thinking_mode: str = "none"
@@ -493,7 +497,7 @@ class AppSettings:
     qwen_wait_seconds: float = DEFAULT_QWEN_WAIT_SECONDS
     qwen_keep_project_indexes: bool = False
     answer_tone: str = "natural"
-    answer_structure: str = "outline_then_explain"
+    answer_structure: str = "conclusion_first"
     strict_unverified_personal_facts: bool = False
     answer_language_preference: str = DEFAULT_ANSWER_LANGUAGE_PREFERENCE
     answer_project_code_languages: dict[str, str] = field(default_factory=dict)
@@ -1717,6 +1721,9 @@ class SettingsStore:
             if candidate.asr_model not in SUPPORTED_MODELS:
                 candidate.asr_model = MESSAGE_MODEL
             candidate.asr_device = "cloud"
+            if (type(candidate.interviewer_final_delay_ms) is not int
+                    or candidate.interviewer_final_delay_ms not in range(100, 2001, 100)):
+                raise ValueError("Invalid interviewer final delay")
             asr_options = dict(model=candidate.asr_model, silence_ms=candidate.cloud_asr_silence_ms,
                                vad_model=candidate.cloud_asr_vad_model, context=candidate.cloud_asr_context,
                                vocabulary=tuple((term, 3) for term in candidate.cloud_asr_vocabulary))
@@ -1948,6 +1955,8 @@ class SettingsStore:
             "asr_switch_deadline_seconds": (0.05, 300.0),
         }
         for name, default in ((name, getattr(defaults, name)) for name in AppSettings.__dataclass_fields__):
+            if name == "cloud_usage_confirm_research":
+                continue
             value = values.get(name, default)
             if name == 'cloud_asr_project_vocabulary':
                 # A malformed per-project authority must not silently become a
@@ -1987,6 +1996,10 @@ class SettingsStore:
                     accepted[name] = value
                 continue
             if isinstance(default, int):
+                if name == "interviewer_final_delay_ms":
+                    if type(value) is int and value in range(100, 2001, 100):
+                        accepted[name] = value
+                    continue
                 if isinstance(value, int) and not isinstance(value, bool):
                     low, high = ranges.get(name, (-2**31, 2**31 - 1))
                     if low <= value <= high:
@@ -2000,9 +2013,11 @@ class SettingsStore:
                         accepted[name] = numeric
                 continue
             if isinstance(default, str):
-                if name == "desktop_color_scheme" and value not in DESKTOP_COLOR_SCHEMES:
-                    continue
                 if isinstance(value, str) and len(value) <= 4096:
+                    if name == "desktop_color_scheme":
+                        value = current_desktop_scheme(value)
+                        if value not in DESKTOP_COLOR_SCHEMES:
+                            continue
                     accepted[name] = value
                 continue
             if isinstance(default, tuple):
@@ -2097,6 +2112,7 @@ class SettingsStore:
                 "show_candidate_transcript": settings.show_candidate_transcript,
                 "loopback_device_id": settings.loopback_device_id,
                 "endpoint_pause_ms": settings.endpoint_pause_ms,
+                "interviewer_final_delay_ms": settings.interviewer_final_delay_ms,
                 "unfinished_pause_ms": settings.unfinished_pause_ms,
                 "maximum_turn_wait_ms": settings.maximum_turn_wait_ms,
                 "asr_chunk_target_ms": settings.asr_chunk_target_ms,
@@ -2172,7 +2188,6 @@ class SettingsStore:
             "cloud_usage": {
                 "deepseek_request_limit": settings.cloud_usage_deepseek_request_limit,
                 "asr_seconds_limit": settings.cloud_usage_asr_seconds_limit,
-                "confirm_research": settings.cloud_usage_confirm_research,
             },
             "display": {
                 "desktop_color_scheme": settings.desktop_color_scheme,

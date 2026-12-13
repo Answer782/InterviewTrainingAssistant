@@ -22,6 +22,7 @@ from ..asr.cloud_protocol import MAX_CLOUD_TASK_FINALS
 from ..domain import AnswerBasis, AnswerStatus
 from ..session.speaker_transcripts import (
     RECENT_SPOKEN_SOURCE_LIMIT,
+    SUMMARY_INTERVIEWER_SOURCE_LIMIT,
     ConfirmedTranscript,
     TranscriptScope,
     TranscriptSpeaker,
@@ -463,7 +464,14 @@ class InMemorySessionStore:
         if interviewer_limit is None:
             chosen = tuple(islice(rows, RECENT_SPOKEN_SOURCE_LIMIT))
         else:
-            interviewers = tuple(islice(interviewer_rows(), interviewer_limit))
+            # Bound the original window before removing covered sources. An
+            # in-flight or partial summary can leave gaps at positions 4 and 5,
+            # but a gap must never pull a much older source into this prompt.
+            interviewers = tuple(
+                row for row in islice(self._interviewer_rows(excluded_interviewer_sources, interviewer_onset_ns),
+                                      interviewer_limit)
+                if not use_summary or row.item.raw not in self._summary_sources
+            )
             # Reserve the requested interviewer slots even in a long stretch
             # of candidate speech. Keep candidates from the existing mixed tail.
             candidate_tail = (row for row in islice(rows, RECENT_SPOKEN_SOURCE_LIMIT)
@@ -502,7 +510,7 @@ class InMemorySessionStore:
                     or (interviewer_limit is not None and any(
                         row.item.raw in self._summary_sources for row in islice(
                             self._interviewer_rows(excluded_interviewer_sources, interviewer_onset_deadline_ns),
-                            interviewer_limit)))):
+                            min(interviewer_limit, SUMMARY_INTERVIEWER_SOURCE_LIMIT))))):
                 # An old revision can make one of its summarized utterances
                 # current or recent again. Keep the exact source on this turn.
                 summary = None

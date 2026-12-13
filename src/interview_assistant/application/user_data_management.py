@@ -21,7 +21,7 @@ from zlib import error as DeflateError
 import yaml
 
 from ..config import PHONE_READER_FIELDS, AppSettings, SettingsLoadState, SettingsStore
-from ..desktop_palettes import DESKTOP_TYPOGRAPHY_FIELDS
+from ..desktop_palettes import DESKTOP_TYPOGRAPHY_FIELDS, current_desktop_scheme
 from ..knowledge.material_import_cache import is_import_cache_name
 from ..knowledge.material_versions import (
     FACT_AUDIT_FILE_LIMIT, MAX_FACT_SOURCE_RECORDS, _AUDIT_PATHS, audit_relative_path, is_archive_source_eligible,
@@ -78,7 +78,7 @@ _PREFERENCE_FIELDS = (
     "answer_detail_level", "answer_tone", "answer_structure", "answer_language_preference",
     "answer_project_code_languages", "strict_unverified_personal_facts", "show_candidate_transcript",
     "mobile_auto_scroll_speed", "recovery_mode", "cloud_usage_deepseek_request_limit",
-    "cloud_usage_asr_seconds_limit", "cloud_usage_confirm_research", "reading_font_size",
+    "cloud_usage_asr_seconds_limit", "reading_font_size",
     "reading_line_height", "reading_theme", "reading_layout", *_OPTIONAL_PREFERENCE_FIELDS,
 )
 PORTABLE_PREFERENCE_LABELS = {
@@ -609,6 +609,8 @@ def preview_plain_preferences(path: Path, current: AppSettings) -> PreferencesPr
         if type(value) is not type(expected):
             invalid.append(field)
             continue
+        if field == "desktop_color_scheme":
+            value = current_desktop_scheme(value)
         try:
             normalized = getattr(SettingsStore._validated_settings({field: value}), field)
         except ValueError:
@@ -1075,9 +1077,14 @@ def preview_restore(archive: Path, destination: Path, *, cancelled: Callable[[],
 
 def _restored_preferences(raw: bytes) -> str:
     values = _object(raw)
+    # Old archives may include the retired cost reminder and research pause.
+    for field in ("cloud_usage_confirm_research", "cloud_usage_cost_fen_limit"):
+        values.pop(field, None)
     fields = set(_PREFERENCE_FIELDS)
     if not fields.difference(_OPTIONAL_PREFERENCE_FIELDS) <= values.keys() <= fields:
         raise UserDataError("备份包含不受支持的偏好字段。")
+    if isinstance(values.get("desktop_color_scheme"), str):
+        values["desktop_color_scheme"] = current_desktop_scheme(values["desktop_color_scheme"])
     settings = SettingsStore._validated_settings(values)
     restored = SettingsStore._safe_onboarding_settings()
     # The saved file must be readable before the user imports a project, yet
