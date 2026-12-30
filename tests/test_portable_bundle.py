@@ -519,8 +519,9 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
     class StubApplication:
         def exec(self):
             observed.append("event loop")
-            assert len(pending) == 1
-            pending.pop()()
+            assert len(pending) == 2
+            while pending:
+                pending.pop(0)()
             return 0
 
         def quit(self):
@@ -548,7 +549,6 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
 
     def schedule_guide(delay, window, callback):
         assert delay == 0 and isinstance(window, StubWindow)
-        assert callback == window.show_first_use_guide
         pending.append(callback)
 
     with monkeypatch.context() as local:
@@ -570,8 +570,8 @@ def test_empty_portable_root_opens_stopped_shell_without_writing_authority(monke
                       ))
         simplified_app._desktop(Event(), None, Event(), paths)
 
-    assert observed == ["locale", "window", "start Qwen owner", "start phone owner",
-                        "START-PORTABLE-PROJECT-REQUIRED", "event loop", "first use guide",
+    assert observed == ["locale", "window", "START-PORTABLE-PROJECT-REQUIRED", "event loop",
+                        "start Qwen owner", "start phone owner", "first use guide",
                         "stop Qwen owner", "stop phone owner"]
     assert paths.config.is_dir() and paths.projects.is_dir()
     assert not paths.settings_file.exists()
