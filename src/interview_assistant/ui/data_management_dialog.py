@@ -42,7 +42,13 @@ from ..application.user_data_management import (
 from ..knowledge.material_import_cache import ImportCacheCloseError, ImportCacheError
 from ..knowledge.material_versions import confirm_import_cleanup, preview_import_cleanup
 from .capture_protection import choose_sensitive_path, read_sensitive_selection
-from .dialog_geometry import ActionRows, FittedTextView, WorkAreaDialog, WorkAreaInputDialog, scroll_dialog_body
+from .dialog_geometry import (
+    ActionRows,
+    FittedTextView,
+    WorkAreaDialog,
+    WorkAreaInputDialog,
+    scroll_dialog_body,
+)
 from .settings_controls import settings_note
 
 
@@ -134,6 +140,7 @@ class DataManagementDialog(WorkAreaDialog):
         self._stop_requested = Event()
         self._operation: tuple[Thread, Future[tuple[object, str, bool]]] | None = None
         self._cleanup_confirmed = True
+        self._close_after_write = self._writing = False
         self._finished.connect(self._receive, Qt.ConnectionType.QueuedConnection)
         self.setWindowTitle("数据占用与便携备份")
         outer = QVBoxLayout(self)
@@ -218,14 +225,22 @@ class DataManagementDialog(WorkAreaDialog):
         idle = self._operation is None and self._cleanup_confirmed and not self._stop_requested.is_set()
         for widget in (*self._actions, *self._preference_actions, self.preferences, self.projects):
             widget.setEnabled(idle)
-        self.close_button.setEnabled(self._operation is None)
         self.confirm.setEnabled(idle and self._confirmation is not None)
 
     def reject(self):
-        if self._operation is None:
-            super().reject()
+        if self._operation is not None:
+            # A confirmed write owns its outcome. Never interrupt publication
+            # or hide an error just because the user pressed Escape.
+            if self._writing:
+                self._close_after_write = True
+                self.status.setText("正在完成文件操作，成功后自动关闭。")
+                return
+            # Read-only previews may retire immediately. The desktop still
+            # checks the original thread and staging receipt via stop_status.
+            self.request_stop()
+        super().reject()
 
-    def _run(self, operation, callback, description, *, report_on_stop=False):
+    def _run(self, operation, callback, description, *, writing=False):
         if self._operation is not None or not self._cleanup_confirmed or self._stop_requested.is_set():
             return
         completion: Future[tuple[object, str, bool]] = Future()
@@ -237,9 +252,9 @@ class DataManagementDialog(WorkAreaDialog):
                     raise UserDataCancelled("已取消本地文件操作。")
                 completion.set_result((operation(), "", True))
             except (UserDataCleanupError, ImportCacheCloseError) as exc:
-                completion.set_result((None, str(exc), False))
+                completion.set_result((None, str(exc) or "文件清理未确认。", False))
             except (UserDataCancelled, UserDataError, ImportCacheError) as exc:
-                completion.set_result((None, str(exc), True))
+                completion.set_result((None, str(exc) or "文件操作未完成。", True))
             except Exception:
                 completion.set_result((None, "无法访问相应的本地文件，请检查路径、文件格式和权限。", True))
             finally:
@@ -251,10 +266,10 @@ class DataManagementDialog(WorkAreaDialog):
 
         thread = Thread(target=run, name="user-data-operation", daemon=False)
         self._operation = (thread, completion)
-        self._callback = (callback, report_on_stop)
+        self._callback, self._writing = callback, writing
         self._update_buttons()
         self.status.setText(description)
-        self.fit_content_height()
+        self.queue_content_fit()
         try:
             thread.start()
         except RuntimeError:
@@ -274,14 +289,18 @@ class DataManagementDialog(WorkAreaDialog):
             value, error, self._cleanup_confirmed = completion.result()
         else:
             value, error, self._cleanup_confirmed = None, "本地文件操作未确认结束。", False
-        callback, report_on_stop = self._callback
+        callback, writing = self._callback, self._writing
+        close, self._close_after_write = self._close_after_write, False
         self._operation = self._callback = None
         if error:
             self.status.setText(error)
-        elif not self._stop_requested.is_set() or report_on_stop:
+        elif not self._stop_requested.is_set() or writing:
             callback(value)
         self._update_buttons()
-        self.fit_content_height()
+        if close and not error and self._cleanup_confirmed:
+            super().reject()
+        else:
+            self.queue_content_fit()
 
     def _show_projects(self, values):
         for project in values:
@@ -342,7 +361,7 @@ class DataManagementDialog(WorkAreaDialog):
         self._invalidate()
         self._run(lambda: confirm_import_cleanup(self.paths, plan),
                   lambda _: self.status.setText(f"已清理所选缓存，共 {_size(plan.size)}。"),
-                  "正在重新核对和清理所选缓存…")
+                  "正在重新核对和清理所选缓存…", writing=True)
 
     def _preview_backup(self):
         self._invalidate()
@@ -402,7 +421,7 @@ class DataManagementDialog(WorkAreaDialog):
     def _write_backup(self, plan, archive):
         self._invalidate()
         self._run(lambda: write_backup(plan, archive, cancelled=self._stop_requested.is_set),
-                  lambda _: self.status.setText(f"已保存 {archive}"), "正在写入便携备份…", report_on_stop=True)
+                  lambda _: self.status.setText(f"已保存 {archive}"), "正在写入便携备份…", writing=True)
 
     def _export_preferences(self):
         path = choose_sensitive_path(
@@ -414,7 +433,7 @@ class DataManagementDialog(WorkAreaDialog):
             settings = self._current_preferences()
             self._run(lambda: export_plain_preferences(Path(path), settings, cancelled=self._stop_requested.is_set),
                       lambda _: self.status.setText(f"已导出普通偏好到 {path}"), "正在导出普通偏好…",
-                      report_on_stop=True)
+                      writing=True)
 
     def _preview_preferences(self):
         path = choose_sensitive_path(
@@ -499,7 +518,7 @@ class DataManagementDialog(WorkAreaDialog):
         self._invalidate()
         self._run(lambda: restore_backup(plan, cancelled=self._stop_requested.is_set),
                   lambda _: self.status.setText(f"已恢复到 {plan.destination}"), "正在校验和恢复文件…",
-                  report_on_stop=True)
+                  writing=True)
 
     def _commit(self):
         if self._confirmation is not None and not self._stop_requested.is_set():

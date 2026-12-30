@@ -35,10 +35,12 @@ class SemanticHit:
     score: float
 
 
-def sha256_file(path: Path) -> str:
+def sha256_file(path: Path, *, check_cancelled=None) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
+            if check_cancelled is not None:
+                check_cancelled()
             digest.update(block)
     return digest.hexdigest()
 

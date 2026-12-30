@@ -1,20 +1,35 @@
 """Show unsaved widget values and confirm intentional loss across save scopes."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QDoubleSpinBox, QLabel, QLineEdit, QMessageBox, QSpinBox, QStyleOptionViewItem,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QSpinBox,
+    QStyleOptionViewItem,
 )
 
-from .theme import DESKTOP_COLORS, DESKTOP_PALETTES, refresh_widget_property
 from ..config import LIVE_ANSWER_SETTINGS, LIVE_DISPLAY_SETTINGS
+from .dialog_geometry import visible_transient
+from .theme import DESKTOP_COLORS, DESKTOP_PALETTES, refresh_widget_property
 
 
-def change_timing(field):
+SCREENSHOT_PREFERENCE = "仅保存截图偏好（取消沿用后使用）"
+
+
+def change_timing(field, *, follow_screenshot=False):
     """Use the same save scope in the footer and in the detailed preview."""
+    if follow_screenshot and field in {"screenshot_reasoning_effort", "screenshot_service_tier"}:
+        return SCREENSHOT_PREFERENCE
     if field == "interviewer_final_delay_ms":
         return "下一轮计时"
+    if field == "audio_recovery_buffer_seconds":
+        return "下次断续"
     if field in LIVE_DISPLAY_SETTINGS:
         return "保存后"
     if field in LIVE_ANSWER_SETTINGS:
@@ -24,6 +39,18 @@ def change_timing(field):
     if field in {None, "credential_draft", "provider_draft"}:
         return "另行保存"
     return "下次开场"
+
+
+def answer_service_saved_message(before, changes):
+    """Describe the committed fields even if the editor has since changed."""
+    follow = changes.get("screenshot_follow_answer_options", before.screenshot_follow_answer_options)
+    timings = {change_timing(name, follow_screenshot=follow) for name, value in changes.items()
+               if getattr(before, name) != value}
+    if SCREENSHOT_PREFERENCE not in timings:
+        return "答题服务配置已保存，下次开场生效。"
+    if len(timings) == 1:
+        return "截图偏好已保存，取消沿用后使用。"
+    return "答题服务配置已保存。截图偏好在取消沿用后使用，其余变更下次开场生效。"
 
 
 class SettingsDrafts:
@@ -52,13 +79,20 @@ class SettingsDrafts:
         chrome = 2 * self._navigation.frameWidth() + self._navigation.verticalScrollBar().sizeHint().width()
         self._navigation.setFixedWidth(max(160, captions + chrome))
 
-    def watch(self, row, read, *signals, saved=None, field=None, widgets=()) -> None:
+    def watch(self, row, read, *signals, saved=None, field=None, widgets=(), rollback=None) -> None:
         if saved is None:
             initial = read()
-            saved = lambda: initial
-        self._tracked[row].append((field, read, saved, widgets))
+
+            def saved():
+                return initial
+        entry = (field, read, saved, widgets)
+        self._tracked[row].append(entry)
+        if rollback is not None:
+            rollback.callback(self._tracked[row].remove, entry)
         for signal in signals:
-            signal.connect(self._queue_refresh)
+            connection = signal.connect(self._queue_refresh)
+            if rollback is not None:
+                rollback.callback(QObject.disconnect, connection)
 
     def watch_widgets(self, row, *controls) -> None:
         for field, widget in controls:
@@ -125,6 +159,15 @@ class SettingsDrafts:
             if bool(widget.property("unsaved")) != changed:
                 refresh_widget_property(widget, "unsaved", changed)
         self._refresh_category_picker()
+        # Both the local probe and the overview's quick cloud test use saved inputs.
+        if hasattr(self._dialog, "probe_draft_notice"):
+            fields = {"project", "microphone", "loopback", "candidate_context_mode", "asr_enabled", "cloud_asr_endpoint",
+                      "cloud_asr_project_languages", "cloud_asr_project_vocabulary", "other_project_asr_drafts"}
+            warn = any(name in fields for name, _ in dirty_fields)
+            for notice in (self._dialog.probe_draft_notice, self._dialog.preflight_overview.audio_draft_notice):
+                if notice.isHidden() == warn:
+                    notice.setVisible(warn)
+                    self._dialog.schedule_page_reflow()
         self._show_change_summary(dirty_fields)
 
     def show_empty_preview(self):
@@ -140,10 +183,11 @@ class SettingsDrafts:
             return
         self._changed_fields = dirty_fields
         groups = {}
+        follow = dialog.screenshot_follow_answer_options.isChecked()
         for field, _ in dirty_fields:
-            when = change_timing(field)
+            when = change_timing(field, follow_screenshot=follow)
             groups[when] = groups.get(when, 0) + 1
-        parts = [f"{count} 项{when}" + ("" if when == "另行保存" else "生效")
+        parts = [f"{count} 项{when}" + ("" if when in {"另行保存", SCREENSHOT_PREFERENCE} else "生效")
                  for when, count in sorted(groups.items())]
         self._last_summary = (f"已修改 {len(dirty_fields)} 项，" + "，".join(parts)) if parts else ""
         dialog.message.setText(self._last_summary)
@@ -154,7 +198,7 @@ class SettingsDrafts:
         if not dirty:
             return False
         dialog = self._dialog
-        existing = dialog.findChild(QMessageBox, "settingsDiscardDrafts")
+        existing = visible_transient(dialog, QMessageBox, "settingsDiscardDrafts")
         if existing is not None:
             existing.raise_()
             return True
@@ -172,7 +216,7 @@ class SettingsDrafts:
         prompt.button(QMessageBox.StandardButton.Cancel).setText("继续修改")
 
         def finished(result):
-            if result == QMessageBox.StandardButton.Yes and dialog.isVisible():
+            if result == QMessageBox.StandardButton.Yes and prompt.objectName() == "settingsDiscardDrafts" and dialog.isVisible():
                 proceed()
 
         prompt.finished.connect(finished)

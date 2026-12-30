@@ -48,6 +48,9 @@ class NativeCaptureGap:
     native_packet_age_us: int | None = None
     padded_frames: int = 0
     quality_warning: bool = False
+    # A flagged, fresh render packet followed observed driver idle. No lost
+    # frame count can be inferred across that interval.
+    after_synthetic_idle: bool = False
 
 
 @dataclass(frozen=True, slots=True)

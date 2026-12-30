@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QItemSelectionModel, QSize, Qt, QTimer, Signal, Slot
+from PySide6.QtCore import QEvent, QItemSelectionModel, QSize, Qt, QTimer, Signal, Slot
 from PySide6.QtGui import QCloseEvent, QKeyEvent
 from PySide6.QtWidgets import (
     QBoxLayout,
@@ -58,6 +58,7 @@ class _SettingsDialog(WorkAreaDialog):
     privacy_index = 8
     project_index = 0
     capture_preview_finished = Signal(object, str)
+    capture_visibility_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -68,6 +69,17 @@ class _SettingsDialog(WorkAreaDialog):
         self._page_reflow = QTimer(self)
         self._page_reflow.setSingleShot(True)
         self._page_reflow.timeout.connect(self._reflow_visible_page)
+
+    def prepare_for_reopen(self) -> None:
+        """Restore a previously hidden dialog without recreating its native surface.
+
+        The settings window is intentionally reused after a normal close.  Reusing
+        the native surface avoids the one-frame DWM composition residue observed
+        when ``WA_DeleteOnClose`` destroys a top-level translucent dialog while
+        the owner is being repainted.
+        """
+        self.setWindowOpacity(1.0)
+        self.setUpdatesEnabled(True)
 
     def _fit_initial_geometry(self, available) -> None:
         # Use the work-area target before Qt applies the old row's minimum width.
@@ -92,20 +104,73 @@ class _SettingsDialog(WorkAreaDialog):
             self.schedule_page_reflow()
     drafts: SettingsDrafts | None = None
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.capture_visibility_changed.emit()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self.capture_visibility_changed.emit()
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        # Qt can deliver Show while isMinimized() is still true on restore.
+        if event.type() == QEvent.Type.WindowStateChange:
+            self.capture_visibility_changed.emit()
+
     def request_close(self) -> None:
         if self.write_active:
+            self.message.setText("正在核对保存结果，请稍候再关闭。")
             return
-        if self.drafts is None or not self.drafts.confirm_discard(self.reject):
-            self.reject()
+        if self.drafts is None or not self.drafts.confirm_discard(self._reject_with_surface_clear):
+            self._reject_with_surface_clear()
+
+    def _reject_with_surface_clear(self) -> None:
+        """Clear the native surface before action/Esc rejection as well as X.
+
+        ``request_close`` bypasses ``closeEvent``.  Calling ``reject`` directly
+        hides the dialog but leaves one compositor frame at full opacity on
+        Windows, which can become a blank or stale surface during rapid
+        close-and-reopen.  Use the same surface teardown as the title-bar path
+        before emitting ``finished``.
+        """
+        self._clear_surface_before_close()
+        self.reject()
+
+    def _clear_surface_before_close(self) -> None:
+        self.setUpdatesEnabled(False)
+        self.setWindowOpacity(0.0)
+        self.hide()
+        owner = self.parentWidget()
+        if owner is not None and owner.isVisible():
+            owner.raise_()
+            owner.update()
+            owner.repaint()
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         if self.write_active:
+            self.message.setText("正在核对保存结果，请稍候再关闭。")
             event.ignore()
             return
         if self.drafts is not None and self.drafts.confirm_discard(self.reject):
             event.ignore()
             return
-        super().closeEvent(event)
+        # A native title-bar close can leave the dialog's translucent surface
+        # in the DWM compositor for one more frame.  Hide and invalidate that
+        # surface before QDialog schedules WA_DeleteOnClose, then repaint the
+        # owner synchronously so the old dialog cannot appear as a white/empty
+        # child window during rapid close-and-reopen actions.
+        self._clear_surface_before_close()
+        # Route the native title-bar close through QDialog's normal reject
+        # path.  Calling QDialog.closeEvent() directly can accept the native
+        # event without emitting ``finished`` on Qt 6.8, while
+        # WA_DeleteOnClose still schedules the C++ object for deletion.  The
+        # owner would then retain a stale wrapper and the next Settings click
+        # could raise ``Internal C++ object already deleted``.  ``reject``
+        # emits finished synchronously, allowing SessionDesktop to clear its
+        # handle before deferred deletion runs.
+        event.accept()
+        self.reject()
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
         if event.key() == Qt.Key.Key_Escape:
@@ -130,7 +195,7 @@ class _SettingsDialog(WorkAreaDialog):
             self.pages.setCurrentIndex(row)
             self.page_heading.setText(self.page_names[row])
             if self._page_widths.get(row) != self.pages.width() or self._fit_reading_page:
-                self.schedule_page_reflow()
+                self.schedule_page_reflow(force=False)
 
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
         super().resizeEvent(event)
@@ -190,6 +255,11 @@ class _SettingsDialog(WorkAreaDialog):
                                     (self.settings_buttons.button(QDialogButtonBox.StandardButton.Cancel), "取消")):
                 button.setText(caption if compact_footer else button.accessibleName())
                 button.setStyleSheet("min-height: 26px; padding: 3px 5px;" if compact_footer else "")
+            # Qt caches each button group's minimum width until its next
+            # layout request. Refresh both before choosing rows or fitting
+            # the window so neither transition uses the previous captions.
+            for index in range(self.footer_actions.count()):
+                self.footer_actions.itemAt(index).widget().updateGeometry()
         actions = self.footer_actions
         margins = (self.layout().contentsMargins(), actions.parent().contentsMargins(),
                    actions.parentWidget().contentsMargins())
@@ -198,7 +268,11 @@ class _SettingsDialog(WorkAreaDialog):
         actions.setDirection(QBoxLayout.Direction.LeftToRight if footer_width >= required + actions.spacing()
                              else QBoxLayout.Direction.TopToBottom)
 
-    def schedule_page_reflow(self) -> None:
+    def schedule_page_reflow(self, *, force=True) -> None:
+        # Content changes invalidate the requesting page, even if navigation
+        # switches to another page before Qt delivers the queued measurement.
+        if force:
+            self._page_widths.pop(self.pages.currentIndex(), None)
         self._page_reflow.start(0)
 
     def _reflow_visible_page(self) -> None:
@@ -206,15 +280,17 @@ class _SettingsDialog(WorkAreaDialog):
             return
         scroll = self.pages.currentWidget().findChild(QScrollArea)
         body = scroll.widget()
-        self._page_widths[self.pages.currentIndex()] = self.pages.width()
-        # A hidden form is laid out at its size hint. Recalculate wrapped
-        # child rows after the visible stack and viewport settle on a width.
-        layouts = [widget.layout() for widget in (body, *body.findChildren(QWidget))
-                   if widget.isVisible() and widget.layout() is not None]
-        for layout in reversed(layouts):
-            layout.invalidate()
-        for layout in layouts:
-            layout.activate()
+        row, width = self.pages.currentIndex(), self.pages.width()
+        if self._page_widths.get(row) != width:
+            # A hidden form starts at its size hint. Rebuild wrapped rows only
+            # at a new width. Reading height still follows the current viewport.
+            self._page_widths[row] = width
+            layouts = [layout for widget in (body, *body.findChildren(QWidget))
+                       if widget.isVisible() and (layout := widget.layout()) is not None]
+            for layout in reversed(layouts):
+                layout.invalidate()
+            for layout in layouts:
+                layout.activate()
         if self._fit_reading_page:
             self._fit_reading_page = False
             if self.height() < min(self.preferred_size[1], self.maximumHeight()):

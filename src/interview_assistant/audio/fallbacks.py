@@ -31,10 +31,19 @@ from .soundcard_recorder import (
     close_soundcard_recorder,
     open_soundcard_recorder,
     read_soundcard_frame,
+    skip_invalidated_endpoint,
+    soundcard_channels,
     soundcard_com_thread,
 )
 from .soundcard_recorder import soundcard_failure as _soundcard_failure
-from .types import AudioDevice, AudioDeviceKind, AudioFrame, AudioHealth, PhysicalCaptureState
+from .types import (
+    AudioDevice,
+    AudioDeviceKind,
+    AudioFrame,
+    AudioHealth,
+    NativeCaptureGap,
+    PhysicalCaptureState,
+)
 
 
 class SoundDeviceMicrophoneSource:
@@ -137,7 +146,14 @@ class SoundDeviceMicrophoneSource:
                     datetime.now(UTC),
                 )
                 self._sequence += 1
-            sink(frame)
+            try:
+                sink(frame)
+            except Exception as error:  # noqa: BLE001 - sounddevice aborts this callback
+                with self._state_lock:
+                    self._last_error = type(error).__name__
+                    if self._stream is stream:
+                        self._generation += 1
+                return
 
         stream = sd.InputStream(
             device=int(selected.device_id),
@@ -246,6 +262,7 @@ class SoundCardLoopbackSource:
         self._helper_stop_requested = False
         self._helper_forced = False
         self._active_capture_generation = 0
+        self._last_helper_identity: tuple[int, int] | None = None
         self._accept_frames = False
         self._late_frames_discarded = 0
         self._last_stop_receipt: CaptureStopReceipt | None = None
@@ -361,20 +378,20 @@ class SoundCardLoopbackSource:
             raise RuntimeError("SoundCard 回放端点身份不明确。")
         default_speaker = sc.default_speaker()
         default_endpoint_id = str(getattr(default_speaker, "id", ""))
-        return tuple(
-            AudioDevice(
-                f"soundcard-loopback:{endpoint_id}",
-                str(microphone.name),
-                AudioDeviceKind.LOOPBACK,
-                SoundCardLoopbackSource.backend_name,
-                48_000,
-                min(2, max(1, int(microphone.channels))),
-                # Windows loopback and its render endpoint share the same
-                # stable ID. Names may collide and cannot identify a default.
-                is_default=bool(default_endpoint_id and endpoint_id == default_endpoint_id),
-            )
-            for microphone, endpoint_id in zip(microphones, endpoint_ids, strict=True)
-        )
+        result = []
+        for microphone, endpoint_id in zip(microphones, endpoint_ids, strict=True):
+            with skip_invalidated_endpoint():
+                result.append(AudioDevice(
+                    f"soundcard-loopback:{endpoint_id}",
+                    str(microphone.name),
+                    AudioDeviceKind.LOOPBACK,
+                    SoundCardLoopbackSource.backend_name,
+                    48_000,
+                    min(2, max(1, soundcard_channels(microphone))),
+                    # The render endpoint and loopback share a stable ID, unlike names.
+                    is_default=bool(default_endpoint_id and endpoint_id == default_endpoint_id),
+                ))
+        return tuple(result)
 
     @classmethod
     def _select_snapshot(
@@ -463,6 +480,7 @@ class SoundCardLoopbackSource:
             self._start_in_progress_generation = generation
             self._stop = threading.Event()
             self._active_capture_generation = 0
+            self._last_helper_identity = None
             self._accept_frames = False
             self._last_stop_receipt = None
             self._late_frames_discarded = 0
@@ -508,11 +526,14 @@ class SoundCardLoopbackSource:
         """Invalidate a failed start and reap a helper if one was created."""
 
         with self._state_lock:
-            if self._start_in_progress_generation == generation:
-                self._start_in_progress_generation = None
-                self._accept_frames = False
-                self._active_capture_generation = 0
-                self._stop.set()
+            # STOP already owns a retired reservation. Its late inventory or
+            # helper acknowledgement has no rights over a successor's handles.
+            if self._generation != generation or self._start_in_progress_generation != generation:
+                return
+            self._start_in_progress_generation = None
+            self._accept_frames = False
+            self._active_capture_generation = 0
+            self._stop.set()
             has_resources = self._helper is not None or self._thread is not None
             if not has_resources:
                 self._helper_sink = None
@@ -520,16 +541,15 @@ class SoundCardLoopbackSource:
         if not has_resources or self._last_stop_receipt is not None:
             return
 
-        cleanup_task = asyncio.create_task(self.stop(), name="soundcard-start-failure-stop")
         try:
-            await asyncio.shield(cleanup_task)
+            # stop() installs and shields the one owned stop before yielding.
+            await self.stop()
         except BaseException as exc:
-            # Preserve the original start/cancellation error for the caller,
-            # while retaining a bounded diagnostic for the later shutdown
-            # receipt.  The cleanup task is awaited to completion here, never
-            # abandoned as an untracked background task.
+            # Only the original generation may record a late cleanup failure.
             with self._state_lock:
-                self._last_error = self._last_error or type(exc).__name__
+                receipt = self._last_stop_receipt
+                if self._generation == generation or (receipt is not None and receipt.generation == generation):
+                    self._last_error = self._last_error or type(exc).__name__
 
     async def health(self) -> AudioHealth:
         try:
@@ -652,6 +672,7 @@ class SoundCardLoopbackSource:
             return (not stop.is_set() and not bool(getattr(cancel, "cancelled", False))
                     and generation == self._generation)
 
+        @soundcard_com_thread()
         def worker() -> None:
             try:
                 # Native endpoint objects stay with the recorder thread.
@@ -676,8 +697,8 @@ class SoundCardLoopbackSource:
                 if len(matches) != 1:
                     raise RuntimeError("loopback_endpoint_identity_ambiguous")
                 microphone = matches[0]
-                if select_current is not None and min(2, int(microphone.channels)) != channels:
-                    raise LoopbackEndpointUnavailable("loopback_endpoint_changed")
+                # The live snapshot defines this stream's output shape. A
+                # later driver change is handled at WASAPI format negotiation.
                 if not active():
                     return
                 with self._in_process_recorder(microphone, channels, generation, active=active) as recorder:
@@ -691,24 +712,27 @@ class SoundCardLoopbackSource:
                         values = np.asarray(samples, dtype=np.float32)
                         if not active():
                             break
-                        sink(
-                            AudioFrame(
-                                self.stream_id,
-                                self._sequence,
-                                values.copy(),
-                                48_000,
-                                channels,
-                                device.device_id,
-                                captured_at_ns,
-                                datetime.now(UTC),
-                                capture_generation=generation,
-                                read_started_at_monotonic_ns=read_started_at_ns,
-                                capture_discontinuity=discontinuity,
-                                capture_qpc_bounds_ns=capture_qpc,
-                                native_capture_gap=native_gap,
-                                has_device_pcm=native,
-                            )
+                        frame = AudioFrame(
+                            self.stream_id,
+                            self._sequence,
+                            values.copy(),
+                            48_000,
+                            channels,
+                            device.device_id,
+                            captured_at_ns,
+                            datetime.now(UTC),
+                            capture_generation=generation,
+                            read_started_at_monotonic_ns=read_started_at_ns,
+                            capture_discontinuity=discontinuity,
+                            capture_qpc_bounds_ns=capture_qpc,
+                            native_capture_gap=native_gap,
+                            has_device_pcm=native,
                         )
+                        # STOP can revoke this generation while NumPy copies the samples.
+                        with self._state_lock:
+                            if not active():
+                                break
+                        sink(frame)
                         self._sequence += 1
             except Exception as exc:
                 # A dead fallback thread otherwise looks like a healthy but
@@ -741,7 +765,7 @@ class SoundCardLoopbackSource:
         entered = False
         released = False
         try:
-            manager = open_soundcard_recorder(microphone, channels)
+            manager = open_soundcard_recorder(microphone, channels, active=active)
             recorder = manager.__enter__()
             entered = True
             yield recorder
@@ -838,7 +862,17 @@ class SoundCardLoopbackSource:
                 if not isinstance(event, dict):
                     continue
                 kind = str(event.get("type", ""))
-                event_generation = int(event.get("generation", -1) or -1)
+                raw_generation = event.get("generation", -1)
+                if type(raw_generation) is not int or raw_generation < 0:
+                    with self._state_lock:
+                        self._last_error = "invalid_helper_generation"
+                        self._capture_failure = self._capture_failure or {
+                            "backend": "soundcard_helper", "stage": "read",
+                            "error_type": "invalid_generation",
+                        }
+                        self._accept_frames = False
+                    break
+                event_generation = raw_generation
                 if kind == "started":
                     with self._state_lock:
                         current = (
@@ -876,32 +910,88 @@ class SoundCardLoopbackSource:
 
     def _handle_helper_frame(self, event: dict[str, object], event_generation: int) -> None:
         sink = self._helper_sink
+
+        def current():
+            return (self._accept_frames and event_generation == self._active_capture_generation
+                    and self._helper_sink is sink)
+
         with self._state_lock:
-            accepted = self._accept_frames and event_generation == self._active_capture_generation
-            if not accepted:
+            if not current():
                 self._late_frames_discarded += 1
-        if not accepted or sink is None:
+                return
+            device_id = self._helper_device_id
+        if sink is None:
             return
         try:
             sequence = event.get("sequence")
-            sink(
-                AudioFrame(
-                    self.stream_id,
-                    int(self._sequence if sequence is None else sequence),
-                    np.asarray(event.get("samples"), dtype=np.float32).copy(),
-                    int(event.get("sample_rate", 48_000) or 48_000),
-                    int(event.get("channels", 1) or 1),
-                    self._helper_device_id,
-                    int(event.get("captured_at_monotonic_ns", monotonic_ns()) or monotonic_ns()),
-                    datetime.now(UTC),
-                    capture_generation=event_generation,
-                    has_device_pcm=event.get("has_device_pcm", True) is True,
-                )
+            if sequence is None:
+                sequence = self._sequence
+            if type(sequence) is not int or sequence < 0:
+                raise ValueError("invalid_helper_sequence")
+            identity = (event_generation, sequence)
+            with self._state_lock:
+                if self._last_helper_identity is not None and identity <= self._last_helper_identity:
+                    self._late_frames_discarded += 1
+                    return
+            sample_rate = event.get("sample_rate", 48_000)
+            channels = event.get("channels", 1)
+            captured_at = event.get("captured_at_monotonic_ns", monotonic_ns())
+            if (type(sample_rate) is not int or not 1_000 <= sample_rate <= 768_000
+                    or type(channels) is not int or not 1 <= channels <= 32
+                    or type(captured_at) is not int or captured_at < 0):
+                raise ValueError("invalid_helper_frame_shape")
+            discontinuity = event.get("capture_discontinuity", False)
+            has_device_pcm = event.get("has_device_pcm", True)
+            if type(discontinuity) is not bool or type(has_device_pcm) is not bool:
+                raise ValueError("invalid_helper_frame_flags")
+            qpc = event.get("capture_qpc_bounds_ns")
+            if qpc is not None and (
+                not isinstance(qpc, (tuple, list)) or len(qpc) != 2
+                or any(type(value) is not int or value < 0 for value in qpc)
+                or qpc[0] > qpc[1]
+            ):
+                raise ValueError("invalid_helper_qpc_bounds")
+            native_gap = event.get("native_capture_gap")
+            if native_gap is not None and not isinstance(native_gap, NativeCaptureGap):
+                raise ValueError("invalid_helper_native_gap")
+            values = np.asarray(event.get("samples"), dtype=np.float32)
+            if values.ndim not in (1, 2) or values.size == 0 or values.size % channels:
+                raise ValueError("invalid_helper_samples_shape")
+            if not np.isfinite(values).all():
+                raise ValueError("invalid_helper_samples_values")
+            frame = AudioFrame(
+                self.stream_id,
+                sequence,
+                values.copy(),
+                sample_rate,
+                channels,
+                device_id,
+                captured_at,
+                datetime.now(UTC),
+                capture_generation=event_generation,
+                capture_discontinuity=discontinuity,
+                capture_qpc_bounds_ns=None if qpc is None else tuple(qpc),
+                native_capture_gap=native_gap,
+                has_device_pcm=has_device_pcm,
             )
-            self._sequence += 1
+            with self._state_lock:
+                if not current():
+                    self._late_frames_discarded += 1
+                    return
+            sink(frame)
+            with self._state_lock:
+                if current():
+                    self._last_helper_identity = identity
+                    self._sequence = max(self._sequence, sequence + 1)
         except Exception as exc:
             with self._state_lock:
-                self._last_error = type(exc).__name__
+                if current():
+                    self._last_error = type(exc).__name__
+                    self._capture_failure = self._capture_failure or {
+                        "backend": "soundcard_helper", "stage": "read",
+                        "error_type": type(exc).__name__,
+                    }
+                    self._accept_frames = False
 
     async def stop(self) -> CaptureStopReceipt:
         if self._last_stop_receipt is not None:

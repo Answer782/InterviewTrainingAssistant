@@ -1,7 +1,9 @@
 """Controls for preparing and timing the local Qwen material index."""
+from concurrent.futures import Future
 from dataclasses import replace
+from threading import Event
 
-from PySide6.QtCore import QThreadPool, QTimer, Signal
+from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import QCheckBox, QFormLayout, QLabel
 
 from ..config import (
@@ -9,13 +11,13 @@ from ..config import (
     DEFAULT_QWEN_WAIT_SECONDS,
     QWEN_QUERY_CHARACTER_LIMITS,
 )
+from ..knowledge.qwen_passage_ranker import qwen_query_profile
 from .index_setup_controls import (
     IndexResultLabel,
     IndexSetupPanel,
     SecondsSpinBox,
     preparation_label,
 )
-from ..knowledge.qwen_passage_ranker import qwen_query_profile
 from .personal_materials_dialog import _LocalOperation
 
 
@@ -28,6 +30,8 @@ class QwenSetup(IndexSetupPanel):
         self.dialog, self.window = dialog, window
         self.service = getattr(window, "qwen_preparation", None)
         self.testing = False
+        self._timing_stop = Event()
+        dialog.finished.connect(lambda _result: self.cancel_timing())
         self.timing_settings = None
         self.calibration_settings = None
         self.calibration_profiles = ()
@@ -40,16 +44,16 @@ class QwenSetup(IndexSetupPanel):
         self.keep_indexes.setChecked(window.settings.qwen_keep_project_indexes)
         self.keep_indexes.setToolTip("切换项目时保留索引。取消勾选后，完全退出时回收旧项目索引。")
         self.limit = combo_type()
-        self.limit.setAccessibleName("Qwen 选材字数上限")
+        self.limit.setAccessibleName("Qwen 选材读取题末字数")
         for value in QWEN_QUERY_CHARACTER_LIMITS:
             self.limit.addItem(f"{value:,} 字", value)
         self.limit.setCurrentIndex(self.limit.findData(window.settings.qwen_query_character_limit))
-        self.recommendation_seconds = SecondsSpinBox("建议平均耗时", window.settings.qwen_recommendation_seconds)
+        self.recommendation_seconds = SecondsSpinBox("选材目标耗时", window.settings.qwen_recommendation_seconds)
         self.wait_seconds = SecondsSpinBox("等待 Qwen 上限", window.settings.qwen_wait_seconds)
         self.note = QLabel("超过上限时，Qwen 用末尾文字选材。答题仍使用完整原题。")
         self.note.setWordWrap(True)
         self.note.setProperty("muted", True)
-        self.warning = QLabel("CPU 选材可能较慢。请在本机测试，或选择 GTE。")
+        self.warning = QLabel("CPU 选材可能较慢。请在本机测试，或选择 GTE。", self)
         self.warning.setWordWrap(True)
         self.warning.setProperty("muted", True)
         self.warning.setVisible(not self.use_gpu.isChecked())
@@ -61,7 +65,7 @@ class QwenSetup(IndexSetupPanel):
         form = QFormLayout()
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         form.addRow("运行设备", self.use_gpu)
-        form.addRow("字数上限", self.limit)
+        form.addRow("选材读取题末字数", self.limit)
         layout.addLayout(form)
         layout.addWidget(self.warning)
         layout.addWidget(self.note)
@@ -85,11 +89,20 @@ class QwenSetup(IndexSetupPanel):
         self.use_gpu.toggled.connect(self._selection_changed)
         self.refresh()
 
+    def _current_page(self):
+        return (not self.window._local_data_stop_requested.is_set()
+                and getattr(self.window, "_dialog", self.dialog) is self.dialog
+                and self.dialog.semantic_retrieval_model.currentData() == "qwen4b")
+
+    def cancel_timing(self):
+        self._timing_stop.set()
+        # Between profiles there is no queued completion left to retire us.
+        if self.calibration_settings is not None:
+            self._show_timing(None, "")
+
     def _selection_changed(self, *_args):
-        if self.calibration_settings is not None and self.proposed() != self.timing_settings:
-            self.calibration_settings = None
-            self._show_timing(None, "设置已变更")
-            return
+        if self.testing and self.proposed() != self.timing_settings:
+            self.cancel_timing()
         if not self.testing:
             self.result_text.clear()
         self.refresh()
@@ -97,16 +110,25 @@ class QwenSetup(IndexSetupPanel):
     def proposed(self):
         return replace(self.window.settings, semantic_retrieval_model=self.dialog.semantic_retrieval_model.currentData(),
                        active_project_id=self.dialog.project.currentData() or "",
-                       answer_material_strategy=self.dialog.answer_material_strategy.currentData(),
+                       answer_material_strategy=("broad" if getattr(getattr(self.dialog, "course", None), "active", False)
+                         else self.dialog.answer_material_strategy.currentData()),
                        qwen_use_gpu=self.use_gpu.isChecked(), qwen_query_character_limit=self.limit.currentData(),
                        qwen_recommendation_seconds=self.recommendation_seconds.value(), qwen_wait_seconds=self.wait_seconds.value(),
                        qwen_keep_project_indexes=self.keep_indexes.isChecked())
 
     def _action(self, action):
+        if not self._current_page():
+            return
+        operation = getattr(self.window, "_qwen_operation", None)
+        if action != "cancel" and (self.window._phase != "stopped" or self.testing
+                                   or (operation is not None and not operation.done())):
+            return
         if action == "reset":
             self._restore_timing_defaults()
-        elif action == "all":
-            self.service.prepare_all(self.proposed(), (project for project, _ in self.window.project_options))
+        elif action == "build":
+            projects = self.selected_projects()
+            if projects:
+                self.service.prepare_all(self.proposed(), projects)
             self.refresh()
         elif action == "cancel":
             self.service.cancel_indexing()
@@ -122,6 +144,7 @@ class QwenSetup(IndexSetupPanel):
         if self.testing:
             return
         self.testing = True
+        self._timing_stop = Event()
         self.timing_settings = self.proposed()
         if recommend:
             owner = self.service.ready_owner()
@@ -149,7 +172,7 @@ class QwenSetup(IndexSetupPanel):
         self.service.sync(self.calibration_settings)
 
     def _show_sample(self, backend, size):
-        if self.testing:
+        if self.testing and not self._timing_stop.is_set() and self._current_page():
             device = "GPU" if backend == "gpu" else "CPU"
             self.result_text.setText(f"正在用 {device} 测试 {size:,} 字。")
 
@@ -158,13 +181,35 @@ class QwenSetup(IndexSetupPanel):
         minimum = self.calibration_minimum if recommend else QWEN_QUERY_CHARACTER_LIMITS[0]
         previous = self.calibration_best[1:3] if self.calibration_best is not None else None
         self.result_text.setText("正在本机测试。")
-        QThreadPool.globalInstance().start(_LocalOperation(
-            lambda: self.service.measure(settings, recommend=recommend, minimum=minimum, previous=previous,
-                                         on_sample=self.timing_sample.emit),
-            self.measured,
-        ))
+        stop, app_stop = self._timing_stop, self.window._local_data_stop_requested
+        service, sample = self.service, self.timing_sample.emit
+
+        def check():
+            if stop.is_set() or app_stop.is_set():
+                raise RuntimeError("Qwen 测速已取消。")
+
+        def report(backend, size):
+            check()
+            sample(backend, size)
+
+        def perform():
+            check()
+            return service.measure(settings, recommend=recommend, minimum=minimum, previous=previous,
+                                   on_sample=report, check_cancelled=check)
+
+        completion = self.window._qwen_operation = Future()
+        _LocalOperation(perform, self.measured, completion=completion, retain_value=False).start()
 
     def _show_timing(self, result, error):
+        if not self.testing:
+            return
+        if self._timing_stop.is_set() or not self._current_page() or self.window._phase != "stopped":
+            self.testing = False
+            self.calibration_settings = self.calibration_best = None
+            self.calibration_ceiling, self.calibration_profiles = 0, ()
+            if getattr(self.window, "_dialog", self.dialog) is self.dialog:
+                self.result_text.clear()
+            return
         if self.calibration_ceiling:
             if self.timing_settings == self.proposed() and not error and result[1] is not None:
                 target = self.timing_settings.qwen_recommendation_seconds
@@ -216,7 +261,8 @@ class QwenSetup(IndexSetupPanel):
             else:
                 if recommend:
                     self.limit.setCurrentIndex(self.limit.findData(limit))
-                    message = f"{device} 推荐 {limit:,} 字，组合选材平均 {elapsed}，目标 {target:.1f} 秒。保存后生效"
+                    status = "待保存" if limit != self.window.settings.qwen_query_character_limit else "与已保存值一致"
+                    message = f"{device} 推荐 {limit:,} 字（{status}），组合选材平均 {elapsed}，目标 {target:.1f} 秒"
                     if seconds < round(target * 0.9, 3):
                         message += "。这是目前最接近目标的可用档位"
                 elif seconds is None:
@@ -235,6 +281,9 @@ class QwenSetup(IndexSetupPanel):
         service = self.service
         state, done, total, remaining = service.preparation_progress() if service else ("idle", 0, 0, None)
         if self.calibration_settings is not None:
+            if not self._current_page() or self.window._phase != "stopped":
+                self.cancel_timing()
+                return
             if state == "ready" and service.matches(self.calibration_settings):
                 self.calibration_settings = None
                 self._run_timing(True)
@@ -244,19 +293,26 @@ class QwenSetup(IndexSetupPanel):
         active, complete, count, failed, batch = (
             service.batch_progress() if service else ("", 0, 0, 0, None)
         )
-        project = self.dialog.project.currentData()
-        aligned = service is not None and service.matches(self.proposed())
-        idle = getattr(self.window, "_phase", "stopped") == "stopped"
-        can_prepare = service is not None and idle and bool(project) and not self.testing
+        aligned = service is not None and (
+            service.matches(self.proposed()) or (
+                state == "failed" and getattr(service, "first_project", None) == self.dialog.project.currentData()))
+        operation = getattr(self.window, "_qwen_operation", None)
+        idle = (self._current_page() and getattr(self.window, "_phase", "stopped") == "stopped"
+                and (operation is None or operation.done()))
+        can_prepare = service is not None and idle and not self.testing and bool(self.selected_projects())
         indexing, cancelled = service.indexing_status() if service else (False, False)
         stopping = cancelled and bool(active)
         self.set_index_action(indexing=indexing, stopping=stopping,
-                              can_prepare=can_prepare and bool(self.window.project_options),
+                              can_prepare=can_prepare,
                               can_cancel=not self.testing)
         can_test = idle and aligned and state == "ready" and not indexing and not self.testing
         self.test_button.setEnabled(can_test and not stopping)
         self.recommend_button.setEnabled(can_test and not stopping)
         status = preparation_label(state, remaining, done, total) if aligned else "索引就绪后即可测试。"
+        if aligned and state == "failed":
+            reason = service.failure_reason()
+            if reason:
+                status = f"本地索引准备失败：{reason}"
         tone = "success" if aligned and state == "ready" else "danger" if aligned and state == "failed" else None
         owner = service.ready_owner() if aligned and state == "ready" else None
         if owner is not None and owner.backend == "cpu" and self.use_gpu.isChecked():

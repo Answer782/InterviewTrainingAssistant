@@ -26,6 +26,7 @@ from ..domain import Evidence
 from .context_retriever import _check_retrieval_cancelled, _run_retrieval
 from .passage_index import (
     GTE_MODEL_SHA256, GTE_TOKENIZER_SHA256, PassageIndex, aliases_for_passages, encode_batches, passage_title,
+    valid_unit_rows,
 )
 from .passage_nomination import nomination_views
 from .passage_retriever import _spoken_query_focus, _trailing_request
@@ -145,6 +146,24 @@ class QwenPassageRanker:
         process = self._process
         return process is not None and process.poll() is None
 
+    @property
+    def runtime_port(self) -> int | None:
+        """Expose only the port of this ranker's own connected loopback client.
+
+        QwenWarmup uses this as a reconciliation point when the server has
+        passed its health check but the shared endpoint flag was not published
+        before the worker observed readiness. It never discovers or adopts an
+        unrelated process.
+        """
+        client = self._client
+        if client is None:
+            return None
+        try:
+            port = client.base_url.port
+        except (AttributeError, TypeError, ValueError):
+            return None
+        return port if isinstance(port, int) and 1 <= port <= 65535 else None
+
     async def warm_runtime(self) -> bool:
         """Load the app-owned model before any scene or pack needs it."""
         try:
@@ -235,7 +254,9 @@ class QwenPassageRanker:
                 stored = handle.read(size + 1)
             checksum, body = stored[:32], stored[32:]
             if len(stored) == size and sha256(body).digest() == checksum:
-                return np.frombuffer(body, dtype="<f4").reshape(len(texts), dimensions)
+                cached = np.frombuffer(body, dtype="<f4").reshape(len(texts), dimensions)
+                if valid_unit_rows(cached):
+                    return cached
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
@@ -462,6 +483,13 @@ class QwenPassageRanker:
     def _embedding_rows(response: httpx.Response, count: int) -> np.ndarray:
         try:
             rows = sorted(response.json()["data"], key=lambda row: row["index"])
+            # Each vector must map to its exact input before the passage index
+            # is saved. Shape alone cannot detect duplicate or missing ordinals.
+            if len(rows) != count or any(
+                type(row["index"]) is not int or row["index"] != index
+                for index, row in enumerate(rows)
+            ):
+                raise ValueError("Invalid Qwen embedding indices")
             matrix = np.asarray([row["embedding"] for row in rows], dtype=np.float32)
         except (KeyError, TypeError, OverflowError) as error:
             raise ValueError("Invalid Qwen embeddings") from error

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 import re
 from dataclasses import dataclass, field
 from typing import TypeGuard
@@ -17,6 +16,8 @@ PROJECT_LANGUAGE_HINTS = {"zh_en": ("zh", "en"), "zh": ("zh",), "en": ("en",)}
 MAX_CLOUD_TASK_FINALS = 32_768
 # The session counter stores milliseconds in the exact IPC integer range.
 _MAX_USAGE_DURATION_SECONDS = (2**53 - 1) // 1000
+# The audio clock converts each millisecond to 16 sample positions.
+_MAX_SENTENCE_MS = (2**53 - 1) // 16
 DISPLAY_ACRONYMS = ("FPGA", "SPI", "FIFO", "STM32", "UVM", "RTL", "CDC", "SVA",
                     "AXI", "APB", "UART", "I2C", "JTAG", "DDR", "SRAM", "CPU", "DMA")
 
@@ -158,6 +159,8 @@ class CloudSentence:
     sentence_id: int
     text: str
     is_final: bool
+    # -1 with a nonnegative end denotes a missing wire start, not time zero.
+    # The existing empty terminal sentinel has both clocks set to -1.
     begin_ms: float
     end_ms: float | None
     received_ns: int
@@ -219,6 +222,10 @@ class CloudEventDecoder:
     last_sentence_shape: dict = field(default_factory=dict)
 
     def accept(self, event: dict, received_ns: int) -> CloudSentence | None:
+        if not isinstance(event, dict):
+            raise CloudAsrError("ASR-EVENT-SHAPE")
+        if type(received_ns) is not int or received_ns < 0:
+            raise CloudAsrError("ASR-EVENT-TIMESTAMP")
         header = event.get("header", {})
         if not isinstance(header, dict) or header.get("task_id") != self.task_id:
             raise CloudAsrError("ASR-TASK-IDENTITY")
@@ -238,9 +245,13 @@ class CloudEventDecoder:
                 raise CloudAsrError('ASR-REMOTE-CLIENT-ERROR')
             raise CloudAsrError("ASR-REMOTE-FAILED")
         if kind == "task-started":
+            if self.task_started:
+                raise CloudAsrError("ASR-EVENT-ORDER")
             self.task_started = True
             return None
         if kind == "task-finished":
+            if not self.task_started or self.task_finished:
+                raise CloudAsrError("ASR-EVENT-ORDER")
             self.task_finished = True
             return None
         if kind != "result-generated":
@@ -254,10 +265,9 @@ class CloudEventDecoder:
         sid = sentence.get("sentence_id")
         if type(sid) is not int or sid < 0:
             raise CloudAsrError("ASR-SENTENCE-IDENTITY")
-        if sid == 0 or sid in self.finalized:
-            return None
         text = sentence.get("text", "")
-        begin, end = sentence.get("begin_time", 0), sentence.get("end_time")
+        has_begin = "begin_time" in sentence
+        begin, end = sentence.get("begin_time"), sentence.get("end_time")
         final = sentence.get("sentence_end", False)
         self.last_sentence_shape = {
             "sentence_id": sid, "text_type": type(text).__name__,
@@ -265,10 +275,19 @@ class CloudEventDecoder:
             "begin": begin, "end": end, "final": final,
             "sentence_begin": sentence.get("sentence_begin"),
         }
-        # The real service emits an empty interim placeholder with begin=-1
-        # between sentences. It has no capture time or speech-onset authority.
-        if (text == "" and begin == -1 and end is None and final is False
-                and not sentence.get("sentence_begin")):
+        # The service emits empty non-final placeholders between sentences.
+        # The observed message-stream form uses sentence_id=0 and begin_time=0,
+        # while older streams use begin_time=-1. Neither form has capture-time
+        # or speech-onset authority. Require an empty word list when the field
+        # is present so a malformed zero-ID sentence is not silently discarded.
+        words = sentence.get("words")
+        empty_words = words is None or (isinstance(words, list) and not words)
+        empty_interim = (
+            text == "" and end is None and final is False
+            and not sentence.get("sentence_begin") and empty_words
+            and (begin == -1 or (sid == 0 and begin == 0))
+        )
+        if empty_interim:
             return None
         # A terminal with no words may have no acoustic interval. Deliver it
         # once so the audio lane can settle that utterance without using a clock.
@@ -276,16 +295,22 @@ class CloudEventDecoder:
                                and not sentence.get("sentence_begin"))
         if not untimed_empty_final and (
                 not isinstance(text, str) or len(text) > 32768 or type(final) is not bool
-                or type(begin) not in (int, float) or not math.isfinite(begin) or begin < 0
+                or (has_begin and (type(begin) not in (int, float) or not 0 <= begin <= _MAX_SENTENCE_MS))
                 or (end is not None and (type(end) not in (int, float)
-                    or not math.isfinite(end) or end < begin))):
+                    or not (begin if has_begin else 0) <= end <= _MAX_SENTENCE_MS))):
             raise CloudAsrError("ASR-SENTENCE-SHAPE")
+        if sid == 0:
+            # Zero is reserved for the exact empty interim forms above. Do not
+            # silently discard a malformed sentence that uses the same ID.
+            raise CloudAsrError("ASR-SENTENCE-IDENTITY")
+        if sid in self.finalized:
+            return None
         if final and end is None:
             raise CloudAsrError("ASR-FINAL-TIMESTAMP-MISSING")
         if final:
             if len(self.finalized) >= MAX_CLOUD_TASK_FINALS:
                 raise CloudAsrError("ASR-TASK-SENTENCE-LIMIT")
             self.finalized.add(sid)
-        return CloudSentence(self.task_id, sid, text, final, float(begin),
+        return CloudSentence(self.task_id, sid, text, final, float(begin) if has_begin else -1.0,
                              None if end is None else float(end), received_ns,
                              bool(sentence.get("sentence_begin")) and not text and not final)

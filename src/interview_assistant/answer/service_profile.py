@@ -6,11 +6,16 @@ import re
 from urllib.parse import urlsplit, urlunsplit
 
 from .context_window import DEFAULT_MATERIAL_CHARACTERS
-from .service_presets import DEEPSEEK_FLASH_PRESET, KIMI_TIER_MODELS, find_answer_preset
-
+from .service_presets import (
+    DEEPSEEK_FLASH_PRESET,
+    KIMI_TIER_MODELS,
+    OPENAI_ENDPOINT,
+    find_answer_preset,
+)
 
 DEFAULT_DEEPSEEK_MODEL = DEEPSEEK_FLASH_PRESET.model
-DEEPSEEK_REASONING_EFFORTS = DEEPSEEK_FLASH_PRESET.reasoning_efforts
+DEEPSEEK_REASONING_EFFORTS = tuple(effort for effort in DEEPSEEK_FLASH_PRESET.reasoning_efforts if effort != "none")
+MAX_ADDITIONAL_ANSWER_PROFILES = 12
 _RETIRED_DEEPSEEK_FLASH_NAMES = ("deepseek-v4-flash", "deepseek-v4-flash-vision-exp")
 ANSWER_PROFILE_LIMITS = {
     "context_window_tokens": (4_096, 2_097_152),
@@ -22,6 +27,56 @@ def official_deepseek_model(model: str) -> str:
     """Use DeepSeek's supported Flash name only on the official route."""
     model = model.strip()
     return DEFAULT_DEEPSEEK_MODEL if not model or model in _RETIRED_DEEPSEEK_FLASH_NAMES else model
+
+
+def official_flash_profile(mode: str = "none") -> dict[str, str]:
+    """Project old built-in settings into the same profile used by the editor and transport."""
+    if mode not in DEEPSEEK_FLASH_PRESET.reasoning_efforts:
+        raise ValueError("ANSWER-SERVICE-EFFORT")
+    return {"endpoint": DEEPSEEK_FLASH_PRESET.endpoint, "model": DEFAULT_DEEPSEEK_MODEL,
+            "reasoning_effort": mode}
+
+
+def is_official_flash(profile: dict[str, str]) -> bool:
+    return find_answer_preset(profile) is DEEPSEEK_FLASH_PRESET
+
+
+def _official_sol(profile: dict[str, str]) -> bool:
+    return profile.get("endpoint") == OPENAI_ENDPOINT and profile.get("model") == "gpt-6.2-sol"
+
+
+def primary_answer_profile(settings) -> dict[str, str]:
+    """Return the selected profile, projecting the previous built-in default when needed."""
+    primary = settings.answer_provider_profile
+    if not primary:
+        primary = official_flash_profile(settings.deepseek_answer_thinking_mode)
+        primary["model"] = official_deepseek_model(settings.deepseek_model)
+        if is_official_flash(primary):
+            # A native and a compatible route could have distinct protected keys
+            # for this same endpoint before the profile editor was introduced.
+            primary["credential_source"] = "official"
+    return primary
+
+
+def active_answer_profiles(settings) -> list[dict[str, str]]:
+    """Preserve the selected order and include earlier independent image models."""
+    profiles = {}
+    for item in (primary_answer_profile(settings), settings.backup_answer_provider_profile,
+                 *settings.additional_answer_provider_profiles,
+                 settings.screenshot_answer_provider_profile):
+        if item:
+            profile = normalize_answer_profile(item)
+            profiles.setdefault((profile["endpoint"], profile["model"]), profile)
+    return list(profiles.values())
+
+
+def normalize_additional_profiles(value: object) -> list[dict[str, str]]:
+    if type(value) is not list or len(value) > MAX_ADDITIONAL_ANSWER_PROFILES:
+        raise ValueError("ANSWER-SERVICE-PROFILE")
+    profiles = [normalize_answer_profile(item) for item in value]
+    if not all(profiles):
+        raise ValueError("ANSWER-SERVICE-PROFILE")
+    return profiles
 
 
 def normalize_answer_endpoint(value: str) -> str:
@@ -57,7 +112,8 @@ def normalize_service_option(value: object, *, code: str) -> str:
 
 def normalize_answer_profile(value: object) -> dict[str, str]:
     """Validate YAML profile fields independently of credentials and capability checks."""
-    allowed = {"endpoint", "model", "reasoning_effort", "reasoning_efforts", "service_tier"} | ANSWER_PROFILE_LIMITS.keys()
+    allowed = {"endpoint", "model", "reasoning_effort", "reasoning_efforts", "service_tier",
+               "credential_source"} | ANSWER_PROFILE_LIMITS.keys()
     if type(value) is not dict or value.keys() - allowed:
         raise ValueError("ANSWER-SERVICE-PROFILE")
     if not value:
@@ -69,6 +125,11 @@ def normalize_answer_profile(value: object) -> dict[str, str]:
     effort = normalize_service_option(value.get("reasoning_effort", ""), code="ANSWER-SERVICE-EFFORT")
     tier = normalize_service_option(value.get("service_tier", ""), code="ANSWER-SERVICE-TIER")
     profile = {"endpoint": endpoint, "model": model.strip(), "reasoning_effort": effort}
+    if "credential_source" in value:
+        if (value["credential_source"] != "official" or endpoint != DEEPSEEK_FLASH_PRESET.endpoint
+                or not is_official_flash(profile)):
+            raise ValueError("ANSWER-SERVICE-PROFILE")
+        profile["credential_source"] = "official"
     if tier:
         profile["service_tier"] = tier
     raw_efforts = value.get("reasoning_efforts", "")
@@ -80,6 +141,14 @@ def normalize_answer_profile(value: object) -> dict[str, str]:
                 or any(not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", part) for part in efforts)):
             raise ValueError("ANSWER-SERVICE-EFFORT")
         profile["reasoning_efforts"] = ",".join(efforts)
+    # The public Sol API returned HTTP 400 for max. Do not rewrite third-party gateways.
+    if _official_sol(profile):
+        if effort == "max":
+            profile["reasoning_effort"] = "xhigh"
+        if "reasoning_efforts" in profile:
+            profile["reasoning_efforts"] = ",".join(dict.fromkeys(
+                "xhigh" if item == "max" else item for item in profile["reasoning_efforts"].split(",")
+            ))
     for field, (minimum, maximum) in ANSWER_PROFILE_LIMITS.items():
         raw = value.get(field, "")
         if raw == "":
@@ -96,44 +165,64 @@ def normalize_answer_profile(value: object) -> dict[str, str]:
     return profile
 
 
+def _same_model(left, right) -> bool:
+    return (left.get("model") == right.get("model") and left.get("endpoint") == right.get("endpoint")
+            or is_official_flash(left) and is_official_flash(right))
+
+
+def bound_screenshot_profile(settings) -> dict[str, str]:
+    """Resolve a saved image selection without changing its key or context limit."""
+    image = normalize_answer_profile(settings.screenshot_answer_provider_profile)
+    if not image:
+        return {}
+    # Earlier files may store a copy of the options from before a project switch.
+    # An image-only model also appears in this list and keeps its own values.
+    source = next(item for item in active_answer_profiles(settings) if _same_model(item, image))
+    return screenshot_reasoning_profile(image, source, answer_thinking_mode=settings.deepseek_answer_thinking_mode)
+
+
 def screenshot_reasoning_profile(
     profile: dict[str, str], answer_profile: dict[str, str], *, answer_thinking_mode: str,
     screenshot_reasoning_effort: str | None = None, screenshot_service_tier: str | None = None,
 ) -> dict[str, str]:
-    """Keep the image endpoint and model while projecting the selected request options."""
+    """Inherit each blank option from this model. Only explicit screenshot choices override it."""
+    source = answer_profile if answer_profile and _same_model(profile, answer_profile) else profile
+    effort = screenshot_reasoning_effort or source.get("reasoning_effort", "")
+    tier = screenshot_service_tier or source.get("service_tier", "")
+    if not source:
+        effort = screenshot_reasoning_effort or answer_thinking_mode
     preset = find_answer_preset(profile)
-    if screenshot_reasoning_effort is None:
-        screenshot_reasoning_effort = (answer_profile.get("reasoning_effort", "") if answer_profile
-                                       else answer_thinking_mode if preset else
-                                       "" if answer_thinking_mode == "none" else answer_thinking_mode)
-        if preset and screenshot_reasoning_effort not in preset.reasoning_efforts:
-            screenshot_reasoning_effort = ""
-    if screenshot_service_tier is None:
-        screenshot_service_tier = answer_profile.get("service_tier", "")
-        source_preset = find_answer_preset(answer_profile)
-        if preset:
-            if preset.speed_field == "model":
-                if source_preset and source_preset.speed_field == "model":
-                    if not screenshot_service_tier:
-                        screenshot_service_tier = ("highspeed" if source_preset.model == KIMI_TIER_MODELS["highspeed"]
-                                                   else "standard")
-                elif screenshot_service_tier in KIMI_TIER_MODELS:
-                    screenshot_service_tier = ""
-            screenshot_service_tier = _preset_tier(preset, screenshot_service_tier, source_preset)
-    selected = {**profile, "reasoning_effort": screenshot_reasoning_effort}
+    if preset:
+        if _official_sol(profile) and effort == "max":
+            effort = "xhigh"
+        if effort not in preset.reasoning_efforts:
+            effort = source.get("reasoning_effort", "")
+            if effort not in preset.reasoning_efforts:
+                effort = ""
+        tier = _preset_tier(preset, tier) or _preset_tier(preset, source.get("service_tier", ""))
+    selected = {**profile, "reasoning_effort": effort}
     selected.pop("service_tier", None)
-    if screenshot_service_tier:
-        selected["service_tier"] = screenshot_service_tier
+    if tier:
+        selected["service_tier"] = tier
     return selected
 
 
-def _preset_tier(preset, tier: str, source_preset=None) -> str:
-    if source_preset and source_preset.endpoint != preset.endpoint:
-        return ""
+def _preset_tier(preset, tier: str) -> str:
     supported = {value for _, value in preset.service_tiers}
     if tier == "fast" and "priority" in supported:
         tier = "priority"
     return tier if tier in supported else ""
+
+
+def route_identity(profile: dict[str, str]) -> tuple[str, str]:
+    """Compare actual destinations without changing the saved endpoint or credential identity."""
+    selected = normalize_answer_profile(profile) or official_flash_profile()
+    if is_official_flash(selected):
+        return DEEPSEEK_FLASH_PRESET.endpoint, DEFAULT_DEEPSEEK_MODEL
+    # Kimi's speed selector changes the wire model. Delegate to the transport's
+    # projection rather than repeating model-specific rules in the UI and YAML.
+    wire = compatible_payload(selected, {"messages": [], "stream": True, "max_tokens": 1})
+    return selected["endpoint"], str(wire["model"])
 
 
 def compatible_payload(
@@ -145,11 +234,23 @@ def compatible_payload(
     token_field = ("max_completion_tokens" if urlsplit(profile["endpoint"]).hostname == "api.openai.com"
                    else "max_tokens")
     result[token_field] = payload["max_tokens"]
+    if is_official_flash(profile):
+        mode = profile.get("reasoning_effort") if include_effort else None
+        result["thinking"] = {"type": "disabled"}
+        if mode in DEEPSEEK_REASONING_EFFORTS:
+            result["thinking"] = {"type": "enabled"}
+            result["reasoning_effort"] = mode
+        for key in ("temperature", "stream_options", "tools"):
+            if key in payload:
+                result[key] = payload[key]
+        return result
     if not include_effort:
         return result
     effort, tier = profile.get("reasoning_effort", ""), profile.get("service_tier", "")
     preset = find_answer_preset(profile)
     if preset:
+        if _official_sol(profile) and effort == "max":
+            effort = "xhigh"
         effort = effort if effort in preset.reasoning_efforts else ""
         tier = _preset_tier(preset, tier)
     if effort:

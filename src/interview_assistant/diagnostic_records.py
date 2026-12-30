@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields
 from datetime import UTC, datetime
+from math import isfinite
 from typing import TypeGuard
 
 from .diagnostic_events import (
@@ -83,7 +84,13 @@ def read_optional_number(value: object) -> float | None:
         return None
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         raise ValueError("diagnostic_number_invalid")
-    return float(value)
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ValueError("diagnostic_number_invalid") from None
+    if not isfinite(number):
+        raise ValueError("diagnostic_number_invalid")
+    return number
 
 
 def read_optional_flag(value: object) -> bool | None:

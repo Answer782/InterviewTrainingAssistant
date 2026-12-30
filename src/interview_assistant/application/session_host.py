@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from .. import _course as course
+
 import asyncio
 from collections import deque
 from dataclasses import asdict, dataclass, field, replace
-from functools import partial
+from functools import cached_property, partial
 from hashlib import sha256
 from time import monotonic
 from traceback import walk_tb
@@ -25,6 +27,8 @@ from ..answer.deepseek_provider import (
     DeepSeekProviderUnavailable,
 )
 from ..answer.markdown import render_answer_blocks
+from ..answer.service_profile import bound_screenshot_profile, is_official_flash
+from ..answer.tagged_stream import has_readable_text
 from ..asr.cloud_key_store import CloudAsrKeyStore, CloudCredentialError
 from ..asr.cloud_protocol import SAFE_ASR_CODES, CloudAsrError
 from ..config import AppSettings, PhoneReaderPreferences
@@ -46,6 +50,8 @@ from ..web.network_addresses import phone_lan_ipv4_addresses
 from ..web.role_tokens import stage_new_role_pair
 from ..web.session_phone_server import (
     COMMANDS as PHONE_SCENE_COMMANDS,
+)
+from ..web.session_phone_server import (
     MAX_RESPONSE,
     READING_COMMANDS,
     RECEIPT_COMMANDS,
@@ -64,6 +70,7 @@ from .process_lifecycle import (
     remember_audio_start_failure,
     remember_worker_failure,
 )
+from .screenshot_destination import screenshot_model_label
 from .session_audio import (
     AudioFrameGap,
     AudioSourceLost,
@@ -185,38 +192,57 @@ def _read_deepseek_key(store: DeepSeekKeyStore) -> str:
 
 
 def _make_session_answer_provider(settings, paths, **transport_options) -> DeepSeekAnswerProvider:
-    """Freeze both answer routes under the existing session provider and request owners."""
+    """Bind the selected routes without opening a connection or probing a standby."""
     text_profile = settings.answer_provider_profile
-    screenshot_profile = settings.screenshot_answer_provider_profile
+    backup_profile = settings.backup_answer_provider_profile
+    screenshot_profile = bound_screenshot_profile(settings)
+    allow_search = settings.web_research_enabled and settings.deepseek_external_enabled
 
-    def official_client():
-        return DeepSeekApiClient(
-            key_getter=partial(_read_deepseek_key, DeepSeekKeyStore(paths)), **transport_options,
-        )
-
-    def compatible_client(profile, slot):
-        key_store = CompatibleAnswerKeyStore(paths, profile["endpoint"], slot=slot)
+    def selected_client(profile, slot="answer"):
+        if not profile:
+            return DeepSeekApiClient(
+                key_getter=partial(_read_deepseek_key, DeepSeekKeyStore(paths)), **transport_options,
+            )
+        key_store = CompatibleAnswerKeyStore(paths, profile["endpoint"], slot=slot,
+                                             credential_source=profile.get("credential_source", ""))
         return make_compatible_client(
             profile, key_store.read, timeout_seconds=SCREENSHOT_REASONING_FIRST_CONTENT_SECONDS,
             **transport_options,
         )
 
+    primary = selected_client(text_profile)
     profile_options = {}
     if text_profile:
+        # A standby or an unrelated saved key is never consent to send a
+        # third-party primary's questions to DeepSeek for optional research.
         profile_options.update(
             answer_profile=text_profile,
-            research_client=official_client() if settings.web_research_enabled else None,
-            research_model=settings.deepseek_model,
+            research_client=primary if allow_search and is_official_flash(text_profile) else None,
+            research_model=text_profile["model"],
         )
+    if backup_profile:
+        # An unavailable standby must neither shrink the primary's input budget
+        # nor cancel a slow answer. This local check never opens an HTTP pool.
+        backup = selected_client(backup_profile)
+        try:
+            standby_ready = backup.has_configured_key()
+        except DeepSeekKeyStoreError:
+            standby_ready = False
+        if standby_ready:
+            profile_options.update(
+                backup_profile=backup_profile,
+                backup_client=backup,
+                answer_failover_seconds=settings.answer_failover_seconds,
+            )
     if screenshot_profile:
         profile_options.update(
             screenshot_profile=screenshot_profile,
-            screenshot_client=compatible_client(screenshot_profile, "screenshot"),
+            screenshot_client=selected_client(screenshot_profile, "screenshot"),
         )
     return DeepSeekAnswerProvider(
         settings.deepseek_model,
-        web_research_enabled=settings.web_research_enabled and settings.deepseek_external_enabled,
-        client=compatible_client(text_profile, "answer") if text_profile else official_client(),
+        web_research_enabled=allow_search,
+        client=primary,
         answer_thinking_mode=settings.deepseek_answer_thinking_mode,
         **settings.screenshot_wire_options,
         history_turns=settings.deepseek_context_history_turns,
@@ -234,7 +260,8 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                         lost_audio_endpoint=None, answer_failure_slot=None, cleanup_progress_slot=None,
                         candidate_muted=False,
                         candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
-                        qwen_endpoint=None, qwen_app_managed=False, transcript_count=None, standby=None) -> None:
+                        qwen_endpoint=None, qwen_app_managed=False, transcript_count=None, standby=None,
+                        recovering_scene=False, scene_microphone_id=None) -> None:
     """Spawn target; the desktop owns the bounded STOP deadline."""
     try:
         asyncio.run(_run_session(stop_event, connection, paths, settings, previous_scope=previous_scope,
@@ -248,7 +275,8 @@ def run_session_process(stop_event, connection, paths: RuntimePaths, settings: A
                                  candidate_mute_intent=candidate_mute_intent,
                                  answer_preference_slot=answer_preference_slot, application_phone=application_phone,
                                  qwen_endpoint=qwen_endpoint, qwen_app_managed=qwen_app_managed,
-                                 transcript_count=transcript_count, standby=standby))
+                                 transcript_count=transcript_count, standby=standby,
+                                 recovering_scene=recovering_scene, scene_microphone_id=scene_microphone_id))
     except WorkerCleanupError as error:
         # STOP discards business IPC. The native exit can report startup and
         # service-close outcomes independently to the original desktop owner.
@@ -275,6 +303,7 @@ class _PhoneListenerOwner:
         self._phone_refresh_requested = asyncio.Event()
         self._phone_last_address = ""
         self._phone_stopping = False
+        self._phone_lifecycle_generation = 0
 
     def _phone_scope(self):
         return None
@@ -322,11 +351,13 @@ class _PhoneListenerOwner:
                 # The next start joins the same read/write rather than racing it.
                 if self._phone_token_load is None:
                     self._phone_token_load = asyncio.create_task(asyncio.to_thread(self.tokens_factory))
+                    self._phone_token_load.add_done_callback(
+                        partial(self._clear_phone_task_ref, "_phone_token_load"))
                 task = self._phone_token_load
                 try:
                     self.tokens = await asyncio.shield(task)
                 finally:
-                    if task.done():
+                    if task.done() and self._phone_token_load is task:
                         self._phone_token_load = None
             if self.stop_requested():
                 return
@@ -357,6 +388,8 @@ class _PhoneListenerOwner:
 
     async def _stop_phone(self, *, closing_session=False):
         self._phone_stopping = True
+        self._phone_lifecycle_generation += 1
+        stop_failed = False
         try:
             if not closing_session and self.phone_info and self.phone_info["status"] not in {"stopped", "disabled"}:
                 self._publish_phone("stopping", error="PHONE-NOT-READY")
@@ -376,25 +409,67 @@ class _PhoneListenerOwner:
                     for task in threads:
                         task.cancel()
                     await asyncio.gather(*threads, return_exceptions=True)
-                    if self._phone_rotation_stage is not None:
-                        await asyncio.gather(asyncio.shield(self._phone_rotation_stage), return_exceptions=True)
-                        self._discard_phone_rotation_stage()
+        except BaseException:
+            stop_failed = True
+            raise
         finally:
+            # A manual stop keeps an in-flight native read single-flight so a
+            # quick restart can join it.  A rotation stage is detached here
+            # and unlinks its temporary file when the native thread returns.
+            # Neither path may let a stalled to_thread block STOP forever.
+            for name in ("_phone_token_load", "_phone_address_read"):
+                task = getattr(self, name, None)
+                if task is not None and task.done():
+                    self._clear_phone_task_ref(name, task)
+            self._watch_phone_rotation_after_stop()
             self._phone_stopping = False
-        if not closing_session:
-            self._phone_last_address = ""
-            self._publish_phone_off()
+            if not closing_session and not stop_failed:
+                self._phone_last_address = ""
+                self._publish_phone_off()
+
+    def _clear_phone_task_ref(self, name, task):
+        if name == "_phone_token_load" and not task.cancelled():
+            try:
+                tokens = task.result()
+            except BaseException:
+                pass
+            else:
+                if self.tokens is None and not self.stop_requested():
+                    self.tokens = tokens
+        if getattr(self, name, None) is task:
+            setattr(self, name, None)
+
+    def _watch_phone_rotation_after_stop(self):
+        task = self._phone_rotation_stage
+        if task is None:
+            return
+        if task.done():
+            self._discard_phone_rotation_task(task)
+        else:
+            task.add_done_callback(self._discard_phone_rotation_task)
+
+    def _discard_phone_rotation_task(self, task):
+        if task is not None and not task.cancelled():
+            try:
+                _pair, staged = task.result()
+            except BaseException:
+                pass
+            else:
+                try:
+                    staged.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if self._phone_rotation_stage is task:
+            self._phone_rotation_stage = None
 
     def _discard_phone_rotation_stage(self):
         task = self._phone_rotation_stage
-        if task is not None and not task.cancelled() and task.exception() is None:
-            _pair, staged = task.result()
-            staged.unlink(missing_ok=True)
-        self._phone_rotation_stage = None
+        self._discard_phone_rotation_task(task)
 
     async def _rotate_phone_tokens(self, scope):
         if self.phone is None or not self.phone.endpoints or self.tokens is None or self._phone_stopping:
             return {"accepted": False, "error": "PHONE-NOT-READY"}
+        lifecycle_generation = self._phone_lifecycle_generation
         try:
             if self._phone_rotation_stage is not None:
                 if not self._phone_rotation_stage.done():
@@ -408,7 +483,8 @@ class _PhoneListenerOwner:
                     pair, staged = await asyncio.shield(task)
                     if asyncio.get_running_loop().time() >= deadline.when():
                         raise TimeoutError()
-                if self.stop_requested() or not self.ready or self._phone_scope() is not scope or self._phone_stopping:
+                if (self.stop_requested() or not self.ready or self._phone_scope() is not scope
+                        or self._phone_stopping or self._phone_lifecycle_generation != lifecycle_generation):
                     return {"accepted": False, "error": "stale_session"}
                 # Only this live command can commit. Keep the atomic replace
                 # and the corresponding in-memory rotation in one loop turn.
@@ -431,6 +507,8 @@ class _PhoneListenerOwner:
         # web listener is stopped while its thread is returning.
         if self._phone_address_read is None:
             self._phone_address_read = asyncio.create_task(asyncio.to_thread(self.address_reader))
+            self._phone_address_read.add_done_callback(
+                partial(self._clear_phone_task_ref, "_phone_address_read"))
         task = self._phone_address_read
         try:
             # Retain ownership of a stalled native call without holding the
@@ -440,7 +518,7 @@ class _PhoneListenerOwner:
         except Exception:
             return ()
         finally:
-            if task.done():
+            if task.done() and self._phone_address_read is task:
                 self._phone_address_read = None
 
     async def refresh_phone_info(self, *, force=True, reason=""):
@@ -572,7 +650,7 @@ class _Host(_PhoneListenerOwner):
         self.block_order = 0
         self.reading_revision = 0
         self.reading_navigation_revision = 0
-        self._phone_block_count: tuple[tuple[str, str, str], int] | None = None
+        self._phone_block_count: tuple[tuple[str, str, str, bool], int] | None = None
         self.images = []
         self.capture_factory = partial(GdiPrimaryScreenBackend, max_png_bytes=self.capacity.image_bytes)
         self._capture_task: asyncio.Task | None = None
@@ -621,14 +699,16 @@ class _Host(_PhoneListenerOwner):
         if kind != "ready":
             self.send(event)
         if (self.previous_session_id and kind == "answer_delta"
-                and event["section"] != AnswerSection.FOLLOW_UP.value and event["text"].strip()):
+                and event["section"] != AnswerSection.FOLLOW_UP.value and has_readable_text(event["text"])):
             # Phone polls can miss a streamed answer that is cancelled immediately.
             self.previous_session_id = ""
             self.previous_answer_ids = ()
 
     def preview_transcript(self, speaker, utterance, text, _start):
-        if speaker is TranscriptSpeaker.CANDIDATE and self.engine.candidate_muted:
-            return
+        if speaker is TranscriptSpeaker.CANDIDATE:
+            if self.engine.candidate_muted:
+                return
+            self.engine.preview_candidate(utterance, text, _start)
         self.emit({"kind": "transcript_partial", "speaker": speaker.value,
                    "utterance_id": utterance, "text": text[:512]})
 
@@ -640,10 +720,14 @@ class _Host(_PhoneListenerOwner):
                   capture_timing=None, queue_timing=None, asr_disconnect=None):
         if not self.ready or self.stop_requested():
             return
-        if status == "suspended":
-            self.engine.set_candidate_muted(True)
-        elif status == "reconnecting":
-            self.engine.audio_gap(speaker)
+        if status == "reconnecting":
+            self.engine.set_audio_recovering(speaker, True)
+        elif status == "suspended":
+            if speaker is TranscriptSpeaker.CANDIDATE:
+                self.engine.set_candidate_muted(True)
+            self.engine.set_audio_recovering(speaker, False)
+        elif status == "resumed" and not (capture_timing or {}).get("recovery_buffer", {}).get("buffered_frames"):
+            self.engine.set_audio_recovering(speaker, False)
         event = {"kind": "audio_gap", "session_id": self.engine.scope.session_id,
                  "speaker": speaker.value, "status": status, "code": code,
                  **self._capture_identity(speaker)}
@@ -771,6 +855,10 @@ class _Host(_PhoneListenerOwner):
         if self.engine is None:
             return {"session_id": "", "phase": "preparing"}
         result = self.engine.snapshot()
+        if not result.get("complete") and (result.get("previous_answer_text") or self.previous_session_id):
+            # Both markers are withdrawn on the first readable non-follow-up
+            # delta. A zero-width prefix must not obscure the previous answer.
+            result = {**result, "raw_text": ""}
         if not self.selected_answer_id:
             return result
         selected = next((item for item in result.get("recent_answers", ())
@@ -810,17 +898,31 @@ class _Host(_PhoneListenerOwner):
 
     def _clamp_phone_block(self, answer):
         raw = answer.get("raw_text") or ""
-        key = (answer.get("session_id", ""), answer.get("answer_id", ""), raw)
+        streaming = not answer.get("complete") and answer.get("phase") in ("answering", "answering_image")
+        key = (answer.get("session_id", ""), answer.get("answer_id", ""), raw, streaming)
         cached = self._phone_block_count
         if cached is not None and cached[0] == key:
             count = cached[1]
         else:
             # Metadata-only polls still clamp the requested position using the
             # same readable blocks. Keep at most one size-limited raw string.
-            count = len(render_answer_blocks(raw, readable_only=True))
+            count = len(render_answer_blocks(raw, readable_only=True, streaming=streaming))
             self._phone_block_count = (key, count) if len(raw) <= MAX_RESPONSE else None
         self.block_order = min(max(0, count - 1), self.block_order)
         return count
+
+    @cached_property
+    def _screenshot_model(self):
+        # Model routing is fixed for this scene. Resolve it once, not on every phone poll.
+        return screenshot_model_label(self.settings)
+
+    def _controller_batch(self):
+        # The same ordered batch and destination must be visible both before
+        # submission and when the worker refuses a stale review.
+        return {"screenshot_count": len(self.images),
+                **({"screenshot_model": self._screenshot_model} if self.images else {}),
+                "screenshot_batch_id": self._pending_screenshot_batch_id(),
+                "screenshot_warnings": self._pending_screenshot_warnings()}
 
     def _controller_snapshot(self):
         if not self.ready or self.stop_requested():
@@ -828,9 +930,7 @@ class _Host(_PhoneListenerOwner):
         answer = self._selected_phone_answer()
         return {"session_id": answer["session_id"], "phase": answer["phase"],
                 "reading_answer_id": answer.get("answer_id", ""), "reading_revision": self.reading_revision,
-                "screenshot_count": len(self.images),
-                "screenshot_batch_id": self._pending_screenshot_batch_id(),
-                "screenshot_warnings": self._pending_screenshot_warnings()}
+                **self._controller_batch()}
 
     def _phone_receipt_session(self) -> str:
         # An admitted capture can finish with a fault that closes the business
@@ -904,7 +1004,7 @@ class _Host(_PhoneListenerOwner):
         if recent is None:
             return {"session_id": "", "transcripts": ()}
         rows = confirmed_display_rows(
-            (item.raw.speaker.value, item.display_text, item.display_turn) for item in recent
+            (item.raw.speaker.value, item.display_text, engine.display_turn(item)) for item in recent
             if not engine.candidate_muted or item.raw.speaker is TranscriptSpeaker.INTERVIEWER)
         return {"session_id": engine.scope.session_id, "transcripts": tuple(
             {"speaker": speaker, "text": content[:1536], "truncated": len(content) > 1536}
@@ -1006,6 +1106,9 @@ class _Host(_PhoneListenerOwner):
                 return {"accepted": False, "error": "audio_not_ready"}
             engine.set_candidate_muted(muted)
             identity = {} if muted else self._capture_identity(TranscriptSpeaker.CANDIDATE)
+            devices = getattr(audio, "devices", ()) if not muted else ()
+            if len(devices) == 2 and devices[1]:
+                identity["microphone_endpoint"] = devices[1]
             return {"accepted": True, "muted": muted, **identity}
         elif command == "set_interviewer_paused":
             paused, audio = payload.get("paused"), self.audio
@@ -1102,8 +1205,7 @@ class _Host(_PhoneListenerOwner):
                 current_batch_id = self._pending_screenshot_batch_id()
                 if presented != current_batch_id:
                     return {"accepted": False, "error": "screenshot_review_required",
-                            "screenshot_batch_id": current_batch_id,
-                            "screenshot_warnings": self._pending_screenshot_warnings()}
+                            **self._controller_batch()}
             elif payload.get("confirmed_image_ids") != tuple(item.image_id for item in batch):
                 # The list displayed by Qt can lag behind a capture or removal.
                 return {"accepted": False, "error": "screenshot_batch_changed"}
@@ -1163,6 +1265,7 @@ def _standby_material_current(paths, project, version, prepared, *, full):
 
 
 def _standby_requests(paths, settings, prepared, endpoint):
+    settings = course.effective_settings(prepared, settings)
     # Load even for full-pack answers, which may need to downgrade at
     # admission. Never let a standby worker spawn a second Qwen server.
     retriever = prepared_passage_retriever(prepared, paths.models)
@@ -1211,11 +1314,21 @@ async def _wait_for_start(stop_event, standby, paths, settings, endpoint):
             return
         standby.stage.value = 3
         failure = -3
-        devices = await prepare_capture_devices(settings, stop_requested=stop_event.is_set)
-        failure = -4
-        if stop_event.is_set() or not await asyncio.to_thread(current, full=True):
-            return
-        if stop_event.is_set():
+        # Only after the model is usable. Listing endpoints never opens them,
+        # so the digest can run alongside the serial native probes.
+        digest = asyncio.create_task(asyncio.to_thread(current, full=True))
+        try:
+            devices = await prepare_capture_devices(settings, stop_requested=stop_event.is_set)
+            failure = -4
+            if stop_event.is_set() or not await asyncio.shield(digest):
+                return
+        finally:
+            # Cancelling a to_thread task cannot stop an in-flight disk read.
+            # Drain it even on device failure, without masking that failure.
+            await asyncio.gather(digest, return_exceptions=True)
+        # Catch edits and catalog switches during enumeration. The click
+        # still requires a fresh full digest even if metadata is unchanged.
+        if stop_event.is_set() or not await asyncio.to_thread(current, full=False) or stop_event.is_set():
             return
         standby.stage.value = 4
         next_check = monotonic() + _STANDBY_RECHECK_SECONDS
@@ -1258,7 +1371,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                        lost_audio_endpoint=None, answer_failure_slot=None, cleanup_progress_slot=None,
                        candidate_muted=False,
                        candidate_mute_intent=None, answer_preference_slot=None, application_phone=False,
-                       qwen_endpoint=None, qwen_app_managed=False, transcript_count=None, standby=None):
+                       qwen_endpoint=None, qwen_app_managed=False, transcript_count=None, standby=None,
+                       recovering_scene=False, scene_microphone_id=None):
     """Inject local factories in tests; production keeps one provider client."""
     warm_requests = prepared_devices = None
     if standby is not None:
@@ -1333,6 +1447,9 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         nonlocal stage, semantic_requests
         if stop_event.is_set():
             return
+        if settings.asr_enabled is not True:
+            host.error("START-ASR-DISABLED", ValueError(), retryable=False)
+            return
         stage = "START-PACK"
         if warm_requests is None:
             preparing("读取当前项目资料")
@@ -1344,11 +1461,11 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
             return
         stage = "START-ANSWER-CONTEXT"
         preparing("准备回答资料")
-        effective_settings = settings
+        effective_settings = course.effective_settings(prepared, settings)
         strategy_downgraded = False
         if settings.deepseek_external_enabled:
             host.provider = provider_factory() if provider_factory else _make_session_answer_provider(
-                settings, paths,
+                effective_settings, paths,
                 on_native_request_dispatch=host.usage.deepseek_dispatched,
                 usage_totals=host.usage.totals,
                 observe_answer_refusal=(partial(observe_answer_refusal_before_release, answer_failure_slot)
@@ -1356,7 +1473,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 permit_optional_research=host.usage.permit_optional_research,
                 stop_requested=stop_event.is_set,
             )
-            if settings.answer_material_strategy == "full_pack":
+            if effective_settings.answer_material_strategy == "full_pack":
                 try:
                     await asyncio.to_thread(host.provider.check_full_pack_admission, prepared.context.text)
                 except DeepSeekProviderUnavailable as error:
@@ -1407,6 +1524,10 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         preparing("正在检查语音识别设置")
         needs_asr = paused_interviewer_endpoint is None or (
             not candidate_muted and settings.effective_candidate_context_mode != "off")
+        # A new scene prefers the previous device, but it can disappear again
+        # after the idle return notification. Recovery keeps the original lock.
+        recovering = (recovering_scene or previous_scope is not None or require_network_stability
+                      or paused_interviewer_endpoint is not None)
         try:
             host.audio = (audio_factory or SessionAudio)(
                 settings, prepared.context, host.read_asr_key() if needs_asr else "",
@@ -1415,9 +1536,13 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 **({"prepared_devices": prepared_devices,
                     "clicked_at": getattr(getattr(standby, "clicked_at", None), "value", 0.0)}
                    if prepared_devices is not None else {}),
-                **({"usage": host.usage, "required_endpoint": required_audio_endpoint,
+                **({"usage": host.usage, "required_endpoint": required_audio_endpoint if recovering else None,
+                    "preferred_endpoint": None if recovering else required_audio_endpoint,
+                    "recovering_scene": recovering, "scene_microphone_id": scene_microphone_id,
                     "recovery_key_getter": host.read_asr_key, "lane_recovery_used": lane_recovery_used,
                     "on_gap": host.audio_gap, "stop_requested": stop_event.is_set,
+                    "on_replay_drained": lambda speaker: host.engine.set_audio_recovering(speaker, False),
+                    "read_recovery_seconds": getattr(answer_preference_slot, "read_recovery_buffer_seconds", None),
                     "on_candidate_onset_confirmed": host.engine.confirm_candidate_onset,
                     "require_network_stability": require_network_stability,
                     "paused_interviewer_endpoint": paused_interviewer_endpoint,
@@ -1486,8 +1611,9 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
 
     controller = asyncio.current_task()
     pending_cleanup = WorkerStopStage.OBSERVED
+    no_stages = WorkerStopStage(0)
 
-    def mark_cleanup(*, begin=WorkerStopStage(0), complete=WorkerStopStage(0)):
+    def mark_cleanup(*, begin=no_stages, complete=no_stages):
         nonlocal pending_cleanup
         if cleanup_progress_slot is not None:
             pending_cleanup = (pending_cleanup | begin) & ~complete
@@ -1579,7 +1705,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
             receipt = {"kind": "command_result", "request_id": payload.get("request_id"),
                        "command": name, **result}
             if name in ("phone_connection", "phone_stop", "phone_rotate_tokens", "manual_question", "select_topic",
-                        "set_interviewer_paused", "screenshot_capture", "set_candidate_muted",
+                        "set_interviewer_paused", "screenshot_capture", "screenshot_remove", "screenshot_clear",
+                        "set_candidate_muted",
                         "set_phone_reader_preferences", "screenshot_preview", "screenshot_submit_batch"):
                 receipt["session_id"] = payload.get("session_id")
             host.send(receipt)

@@ -21,6 +21,7 @@ from .. import APP_DISPLAY_NAME
 from ..answer.markdown import render_answer
 from ..knowledge.pack_provenance import format_answer_basis, format_fixed_card_status
 from ..mobile.dual_phone import RoleTokenSet
+from .reader_math import MATH_SCRIPT, MATH_STYLE, math_placeholder
 from .role_tokens import load_or_create_role_tokens
 
 __all__ = ["SessionPhoneServer", "load_or_create_role_tokens"]
@@ -194,6 +195,20 @@ body.controller{min-height:100%;user-select:none}
 .controller-feedback span{display:block;user-select:text;-webkit-user-select:text}
 .controller-feedback span:empty{display:none}
 #receipt-retry{margin-top:4px}
+.controller .phone-bar,.controller-feedback{flex:none}
+@media(max-height:480px){
+ .controller .phone-bar{min-height:32px;padding:3px 12px}
+ .controller #status{font-size:13px}
+ #controls{min-height:96px;margin-top:6px;gap:8px}
+ #capture{width:94px;height:94px}
+ .controller-feedback{min-height:0;padding:5px 12px calc(5px + env(safe-area-inset-bottom))}
+}
+/* Leave the four labels clear of the central capture target when feedback
+   and a wrapped model name reduce the available height. */
+@media(max-width:380px) and (max-height:568px){
+ #controls>button[data-command]{font-size:20px}
+ #capture{width:84px;height:84px}
+}
 """
 
 _FEEDBACK = """function showFeedback(element,text,tone=''){
@@ -216,6 +231,28 @@ function phaseTone(phase){
 }
 """
 
+_ZOOM_GUARD = """// Some iOS and embedded browsers ignore viewport scale limits. Cancel
+// browser zoom without swallowing single taps or the two clicks used to send.
+const zoomOptions={capture:true,passive:false};
+function preventPhoneZoom(e){
+    if(typeof cancelGestures==='function')cancelGestures();
+    if(e.cancelable!==false)e.preventDefault();
+}
+for(const type of ['gesturestart','gesturechange','gestureend'])
+    document.addEventListener?.(type,preventPhoneZoom,zoomOptions);
+for(const type of ['touchstart','touchmove'])
+    document.addEventListener?.(type,e=>{
+        if(e.touches.length>1||(e.scale!=null&&e.scale!==1))preventPhoneZoom(e);
+    },zoomOptions);
+document.addEventListener?.('dblclick',e=>e.preventDefault(),zoomOptions);
+document.addEventListener?.('wheel',e=>{
+    if(e.ctrlKey||e.metaKey)preventPhoneZoom(e);
+},zoomOptions);
+document.addEventListener?.('keydown',e=>{
+    if((e.ctrlKey||e.metaKey)&&['+','=','-','0'].includes(e.key))preventPhoneZoom(e);
+},zoomOptions);
+"""
+
 _POLL = """const token=new URLSearchParams(location.search).get('token')||'';
 let pollTag='',pollTimer=null,pollActive=false,pollWake=false,pollStopped=false;
 document.addEventListener?.('visibilitychange',()=>{
@@ -235,6 +272,7 @@ async function poll(){
     const status=document.getElementById('status');
     const syncTranscripts=session=>{
         if(typeof syncReaderTranscripts==='function')syncReaderTranscripts(session,token);
+        if(session&&typeof retryReaderMath==='function')retryReaderMath();
     };
     let retry=true;
     try{
@@ -310,6 +348,16 @@ _READER = _FEEDBACK + """let shown='',position='',lastComplete=null,readerStream
 let readerSceneRevision=0,readerSceneError='';
 let readerSnapshotSession,readerSnapshotRevision=-1;
 let readerVisibleAnswer='',readerNavigationRevision,readerPendingAnswer=null;
+function readerScrolledAway(view){
+    if(view.scrollTop<=0)return false;
+    // Positioning the first paragraph scrolls past the question. Compare with
+    // that automatic position after reflow, including its clamp at the bottom.
+    const first=document.querySelector('#answer>:not([data-reading-spacer="true"])');
+    if(!first)return true;
+    const firstTop=view.scrollTop+first.getBoundingClientRect().top-view.getBoundingClientRect().top;
+    const initial=Math.min(firstTop,view.scrollHeight-view.clientHeight);
+    return Math.abs(view.scrollTop-initial)>1;
+}
 function clearReaderHold(){
     if(!readerPendingAnswer)return;
     readerPendingAnswer=null;
@@ -370,7 +418,13 @@ function update(s,retired=false){
     const recoveryPreview=lastComplete && s.previous_session_id===lastComplete.session_id && !s.raw_text
         && !s.previous_answer_html && !s.answer_updating
         && Array.isArray(s.previous_answer_ids) && s.previous_answer_ids.includes(lastComplete.answer_id);
-    if(!recoveryPreview && lastComplete && lastComplete.session_id!==s.session_id)lastComplete=null;
+    // A worker replacement can spend several polls idle. Keep one hidden
+    // completion only for the exact retiring session. The successor must still
+    // prove both the old session and answer IDs before any text is displayed.
+    const waitingForRecovery=s.scene_idle===true && lastComplete
+        && s.recovering_session_id===lastComplete.session_id;
+    if(!waitingForRecovery && !recoveryPreview && lastComplete && lastComplete.session_id!==s.session_id)
+        lastComplete=null;
     const previous=recoveryPreview && !terminal;
     if(s.complete===true && s.raw_text){
         lastComplete=s;
@@ -381,7 +435,7 @@ function update(s,retired=false){
     const viewport=document.getElementById('viewport');
     if(s.reader_preferences?.update_mode==='hold'&&sameSession&&sameNavigation
             &&incoming!==readerVisibleAnswer&&s.recent_answer_ids?.includes(readerVisibleAnswer)
-            &&(readerPendingAnswer||viewport.scrollTop>0)){
+            &&(readerPendingAnswer||readerScrolledAway(viewport))){
         // Local reading position only. Phone B's explicit navigation still wins.
         readerPendingAnswer=s;
         showFeedback(status,'正在查看上一份答案','is-pending');
@@ -391,7 +445,9 @@ function update(s,retired=false){
             const latest=readerPendingAnswer;
             clearReaderHold();
             readerVisibleAnswer='';
+            const warning=status.className==='is-warning'?status.textContent:'';
             if(latest)update(latest);
+            if(warning)showFeedback(status,warning,'is-warning');
         };
         return;
     }
@@ -404,6 +460,16 @@ function update(s,retired=false){
     presentReaderAnswer(display,s.session_id);
     readerVisibleAnswer=display.raw_text||display.previous_answer_html?incoming:'';
 }
+function visibleWideMath(view,answer){
+    const bounds=view.getBoundingClientRect();
+    for(const node of answer.querySelectorAll('.reader-math')){
+        if(node.closest('.reader-table-scroll'))continue;
+        const rect=node.getBoundingClientRect();
+        if(rect.width>view.clientWidth&&rect.bottom>bounds.top&&rect.top<bounds.bottom
+                &&rect.right>bounds.left&&rect.left<bounds.right)return node;
+    }
+    return null;
+}
 function presentReaderAnswer(display,session,retired=false){
     const key=JSON.stringify([display.session_id,display.selected_answer_id,display.answer_id,
                               display.question,display.raw_text,display.complete,display.previous_answer_html,
@@ -414,8 +480,15 @@ function presentReaderAnswer(display,session,retired=false){
     const copyScopeChanged=typeof updateReaderCopyScope==='function'
         &&updateReaderCopyScope(session,retired,changed);
     const view=document.getElementById('viewport'),answer=document.getElementById('answer');
+    const next=JSON.stringify([display.session_id,display.selected_answer_id,display.answer_id,
+                              display.block_order,display.reading_revision]);
+    const followTarget=(changed||copyScopeChanged)&&activeReaderTarget(view);
     if(changed||copyScopeChanged){
-        const before=view.scrollTop;
+        readerTarget=null;
+        const before=view.scrollTop,left=view.scrollLeft;
+        const panned=left>0&&next===position&&!retired&&!display.previous_answer_html
+            &&document.getElementById('question').textContent===(display.question||'等待问题')
+            &&visibleWideMath(view,answer);
         const scope=JSON.stringify([display.session_id,display.selected_answer_id,display.answer_id,
                                    display.question,display.fixed_card_label,display.basis_label,display.local_references]);
         const append=streaming&&readerStream?.scope===scope&&display.raw_text.startsWith(readerStream.raw);
@@ -460,20 +533,28 @@ function presentReaderAnswer(display,session,retired=false){
             answer.innerHTML=display.previous_answer_html||display.html;
             updateReaderTools(answer,null,Boolean(display.previous_answer_html));
         }
+        // Replacing a streaming block can briefly collapse it to the pending
+        // ellipsis. Reserve only the same formula's width until local typesetting.
+        const tex=node=>node.dataset.tex??node.getAttribute('aria-label');
+        const match=panned&&Array.from(answer.querySelectorAll('.reader-math')).find(node=>
+            !node.closest('.reader-table-scroll')&&tex(node)===tex(panned)
+            &&node.classList.contains('display')===panned.classList.contains('display'));
+        if(match?.dataset?.tex)match.style.width=panned.style.width;
+        if(answer.querySelector?.('.reader-math[data-tex]'))typesetReaderMath();
         view.scrollTop=before;
+        if(left>0)view.scrollLeft=match&&visibleWideMath(view,answer)===match?left:0;
         shown=key;
         if(typeof rememberReaderAnchor==='function')rememberReaderAnchor();
     }
-    if(display.previous_answer_html)return;
+    if(display.previous_answer_html){position='';return}
     // Explicit navigation can return to the same block between polls.
-    const next=JSON.stringify([display.session_id,display.selected_answer_id,display.answer_id,
-                              display.block_order,display.reading_revision]);
-    if(next!==position){
+    if(next!==position||followTarget){
         if(Number.isInteger(display.block_order)&&display.block_order>=0){
             const blocks=Array.from(answer.children).filter(child=>child.dataset?.readingSpacer!=='true');
             const target=blocks[display.block_order];
             if(!target)return; // A later render may supply the target for this same revision.
-            target.scrollIntoView({block:'start'});
+            if(next!==position)view.scrollLeft=0;
+            alignReaderTarget(view,target);
         }
         position=next;
     }
@@ -482,7 +563,17 @@ function presentReaderAnswer(display,session,retired=false){
 _READER_CONTROLS = """let readerAppearance='';
 // Remember where the reader was before rotation reflows the paragraphs.
 // Preserve the fraction read inside a long block as its line count changes.
-let readerAnchor=null;
+let readerAnchor=null,readerTarget=null;
+function activeReaderTarget(view){
+    if(readerTarget&&(!readerTarget.block.isConnected||Math.abs(view.scrollTop-readerTarget.top)>1))
+        readerTarget=null;
+    return readerTarget?.block;
+}
+function alignReaderTarget(view,block){
+    view.scrollTop+=block.getBoundingClientRect().top-view.getBoundingClientRect().top;
+    readerTarget={block,top:view.scrollTop};
+    rememberReaderAnchor();
+}
 const readerView=document.getElementById('viewport');
 function rememberReaderAnchor(){
     readerAnchor=null;
@@ -504,10 +595,14 @@ function rememberReaderAnchor(){
 }
 if(readerView&&typeof ResizeObserver==='function'){
     readerView.addEventListener('scroll',()=>{
+        activeReaderTarget(readerView);
         if(!readerAnchor||readerAnchor.width===readerView.clientWidth)rememberReaderAnchor();
     },{passive:true});
     new ResizeObserver(()=>{
-        if(readerAnchor&&readerAnchor.width!==readerView.clientWidth&&readerAnchor.block.isConnected){
+        const target=activeReaderTarget(readerView);
+        if(typeof fitReaderMathTables==='function')fitReaderMathTables();
+        if(target?.isConnected)alignReaderTarget(readerView,target);
+        else if(readerAnchor&&readerAnchor.width!==readerView.clientWidth&&readerAnchor.block.isConnected){
             const {block,offset,fraction}=readerAnchor;
             const rect=block.getBoundingClientRect();
             readerView.scrollTop+=rect.top-readerView.getBoundingClientRect().top-offset+fraction*rect.height;
@@ -518,13 +613,15 @@ if(readerView&&typeof ResizeObserver==='function'){
 function keepReaderPosition(change){
     const view=document.getElementById('viewport');
     const answer=document.getElementById('answer');
+    const target=activeReaderTarget(view);
     const viewTop=view?.scrollTop>0?view.getBoundingClientRect().top:null;
     // A subpixel sliver of the previous block is not the current reading position.
     const anchor=viewTop===null?null:Array.from(answer.children).find(
         child=>child.getBoundingClientRect().bottom>viewTop+2);
     const before=anchor?.getBoundingClientRect().top;
     change();
-    if(anchor)view.scrollTop+=anchor.getBoundingClientRect().top-before;
+    if(target?.isConnected)alignReaderTarget(view,target);
+    else if(anchor)view.scrollTop+=anchor.getBoundingClientRect().top-before;
 }
 function applyReaderAppearance(preferences){
     // Older profiles may disable soft wrapping. Phone A always fits code to the visible width.
@@ -535,6 +632,7 @@ function applyReaderAppearance(preferences){
         document.body.dataset.readerTheme=theme;
         document.body.style.setProperty('--reader-size',font_size+'px');
         document.body.style.setProperty('--reader-leading',String(line_height/100));
+        if(typeof fitReaderMathTables==='function')fitReaderMathTables();
     });
     readerAppearance=key;
 }
@@ -679,6 +777,11 @@ let screenshotBatchId='',screenshotSnapshotRevision=0;
 let screenshotWarnings=[];
 const warningLabels={duplicate:'画面重复',empty:'可能为空图',low_resolution:'分辨率较低'};
 const reviewText=()=>screenshotWarnings.map(code=>warningLabels[code]).join('、');
+function batchLabel(snapshot){
+    const count=snapshot.screenshot_count||0;
+    const model=snapshot.screenshot_model;
+    return count+' 张待发'+(count&&model?' · '+model:'');
+}
 const hint=document.getElementById('hint'),captureButton=document.getElementById('capture');
 const readingHint=document.getElementById('reading-hint');
 const receiptRetry=document.getElementById('receipt-retry');
@@ -708,7 +811,11 @@ function invalidatePress(){
     if(pressContext)ignoreClick=true;
     pressContext=null;
 }
-function cancelGestures(){invalidatePress();cancelClick();spaceRevision=null}
+let actionPress=null,actionSpace=null;
+function cancelGestures(){
+    invalidatePress();cancelClick();spaceRevision=null;
+    actionPress=actionSpace=null;
+}
 const screenshotBusy=()=>screenshotSendRevision!==null||pendingReceipt!==null;
 function adoptReading(state){
     const revision=Number.isSafeInteger(state?.reading_revision)?state.reading_revision:-1;
@@ -724,6 +831,8 @@ function refreshControls(){
         if(button.disabled!==disabled)button.disabled=disabled;
     });
     if(receiptRetry){
+        const label=pendingReceipt?.review?'已在电脑核对，恢复截图':'核对上一笔截图';
+        if(receiptRetry.textContent!==label)receiptRetry.textContent=label;
         receiptRetry.hidden=!activeSession||!pendingReceipt||automaticReceiptPasses<maxAutomaticReceiptPasses;
         receiptRetry.disabled=screenshotSendRevision!==null;
     }
@@ -792,7 +901,7 @@ function update(s,revoked=false){
     if(s){
         const status=document.getElementById('status');
         const phase=phaseLabel(s.phase);
-        const label=waiting?phase:phase+' · 已截图 '+(s.screenshot_count||0)
+        const label=waiting?phase:phase+' · '+batchLabel(s)
             +(screenshotWarnings.length?' · '+reviewText():'');
         showFeedback(status,label,screenshotWarnings.length?'is-warning':phaseTone(s.phase));
         if(session&&pendingReceipt&&screenshotSendRevision===null&&automaticReceiptPasses<maxAutomaticReceiptPasses){
@@ -898,6 +1007,12 @@ async function send(command,revision=connectionRevision,batchId=screenshotBatchI
                         ?result.reading_revision>readingRevision
                         :readingAnswerId===snapshot.reading_answer_id))adoptReading(result);
             if(screenshot){
+                if(matchingReceipt&&result.status==='unconfirmed'){
+                    pendingReceipt.review=true;
+                    automaticReceiptPasses=maxAutomaticReceiptPasses;
+                    showFeedback(feedback,'执行结果未确认 · 请在电脑核对截图'+suffix,'is-warning');
+                    return;
+                }
                 const terminal=matchingReceipt&&response.ok
                     &&((result.status==='executed'&&result.accepted===true)
                         ||(result.status==='refused'&&result.accepted===false));
@@ -914,11 +1029,13 @@ async function send(command,revision=connectionRevision,batchId=screenshotBatchI
             if(result.error==='screenshot_review_required'){
                 // A lookup can settle the original request after reload or
                 // reconnect. The current batch still comes from the live view.
-                if(!existing&&screenshotRevision===screenshotSnapshotRevision){
+                const fresh=!existing&&screenshotRevision===screenshotSnapshotRevision;
+                if(fresh){
                     screenshotBatchId=result.screenshot_batch_id||'';
                     screenshotWarnings=result.screenshot_warnings||[];
                 }
                 showFeedback(feedback,'未执行 · 请核对当前截图批次'
+                    +(fresh&&result.screenshot_count?' · '+batchLabel(result):'')
                     +(screenshotWarnings.length?' · '+reviewText():'')
                     +' · 快双击或长按可继续发送'+suffix,'is-warning');
                 return;
@@ -944,13 +1061,65 @@ async function send(command,revision=connectionRevision,batchId=screenshotBatchI
         }
     }
 }
-document.querySelectorAll('[data-command]').forEach(b=>b.onclick=()=>send(b.dataset.command));
-if(receiptRetry)receiptRetry.onclick=()=>retryScreenshotReceipt(true);
+function bindControllerAction(button,activate){
+    const context=()=>({button,connectionRevision,readingAnswerId,readingRevision,
+                        receipt:pendingReceipt,review:pendingReceipt?.review});
+    function current(press){
+        if(button.disabled||press?.button!==button||press.connectionRevision!==connectionRevision)return false;
+        if(button===receiptRetry)return press.receipt===pendingReceipt&&press.review===pendingReceipt?.review;
+        return press.readingAnswerId===readingAnswerId&&press.readingRevision===readingRevision;
+    }
+    button.onpointerdown=e=>{
+        if(e.isPrimary!==false&&e.button===0&&!button.disabled)
+            actionPress={...context(),id:e.pointerId,x:e.clientX,y:e.clientY,released:false};
+    };
+    // A touch pointer can stay implicitly captured after leaving the button.
+    // Its synthetic click must not turn a drag into a move or a receipt review.
+    button.onpointermove=button.onpointerup=e=>{
+        if(actionPress?.button!==button||actionPress.id!==e.pointerId||actionPress.released)return;
+        if(movedAway(e,actionPress,button))actionPress=null;
+        else if(e.type==='pointerup')actionPress.released=true;
+    };
+    button.onpointercancel=button.onpointerleave=button.onlostpointercapture=e=>{
+        if(actionPress?.id===e.pointerId&&!actionPress.released)actionPress=null;
+    };
+    button.onclick=e=>{
+        const press=actionPress;
+        actionPress=null;
+        // An ordinary click needs its matching down/up. Enter and accessibility
+        // activation may arrive without a pointer and with detail zero.
+        if(e.detail===0||(press?.released&&current(press)))activate();
+    };
+    button.onkeydown=e=>{
+        if(e.key===' '){
+            e.preventDefault();
+            if(!e.repeat)actionSpace=context();
+        }else if(e.key==='Enter'&&e.repeat)e.preventDefault();
+    };
+    button.onkeyup=e=>{
+        if(e.key!==' ')return;
+        e.preventDefault();
+        const press=actionSpace;
+        actionSpace=null;
+        if(current(press))activate();
+    };
+    button.onblur=()=>{if(actionSpace?.button===button)actionSpace=null};
+}
+document.querySelectorAll('[data-command]').forEach(b=>bindControllerAction(b,()=>send(b.dataset.command)));
+if(receiptRetry)bindControllerAction(receiptRetry,()=>{
+    if(!activeSession||screenshotSendRevision!==null)return;
+    if(!pendingReceipt?.review)return retryScreenshotReceipt(true);
+    rememberReceipt(null);
+    showFeedback(hint,initialHint);
+    refreshControls();
+});
 captureButton.onpointerdown=e=>{
     if(e.isPrimary===false||e.button!==0||!activeSession||screenshotBusy())return;
     stopPressTimer();ignoreClick=false;
     const press=pressContext={pointerId:e.pointerId,x:e.clientX,y:e.clientY,down:true,
-        revision:connectionRevision,batchId:screenshotBatchId};
+        revision:connectionRevision,second:clickTimer!==null,
+        batchId:clickTimer!==null?clickBatchId:screenshotBatchId};
+    if(press.second)cancelClick();
     pressTimer=setTimeout(()=>{
         pressTimer=null;ignoreClick=true;cancelClick();
         send('screenshot_submit_batch',press.revision,press.batchId);
@@ -958,9 +1127,9 @@ captureButton.onpointerdown=e=>{
 };
 const currentPointer=e=>pressContext?.down&&pressContext.pointerId===e.pointerId;
 function cancelPointer(e){if(currentPointer(e))invalidatePress()}
-function movedAway(e){
-    const bounds=captureButton.getBoundingClientRect();
-    return Math.hypot(e.clientX-pressContext.x,e.clientY-pressContext.y)>12
+function movedAway(e,press=pressContext,button=captureButton){
+    const bounds=button.getBoundingClientRect();
+    return Math.hypot(e.clientX-press.x,e.clientY-press.y)>12
         ||e.clientX<bounds.left||e.clientX>bounds.right||e.clientY<bounds.top||e.clientY>bounds.bottom;
 }
 captureButton.onpointermove=e=>{
@@ -975,7 +1144,7 @@ captureButton.onpointerup=e=>{
 captureButton.onpointercancel=cancelPointer;
 captureButton.onlostpointercapture=cancelPointer;
 captureButton.onpointerleave=cancelPointer;
-document.addEventListener?.('pointerdown',e=>{if(e.isPrimary===false&&pressContext?.down)cancelGestures()},true);
+document.addEventListener?.('pointerdown',e=>{if(e.isPrimary===false)cancelGestures()},true);
 document.addEventListener?.('visibilitychange',()=>{if(document.hidden)cancelGestures()});
 if(typeof window!=='undefined'){
     window.addEventListener?.('blur',cancelGestures);
@@ -999,12 +1168,13 @@ captureButton.onblur=()=>{spaceRevision=null};
 captureButton.onclick=e=>{
     // Native Enter and assistive activation can click without a pointer press.
     if(e?.detail===0){send('screenshot_capture');return}
-    const {revision,batchId}=pressContext??{revision:connectionRevision,batchId:screenshotBatchId};
+    if(!pressContext||pressContext.down){invalidatePress();return}
+    const {revision,batchId,second}=pressContext;
     pressContext=null;
     if(ignoreClick)return;
     if(!activeSession||revision!==connectionRevision||screenshotBusy())return;
-    if(clickTimer!==null){
-        const firstBatchId=clickBatchId;
+    if(second||clickTimer!==null){
+        const firstBatchId=second?batchId:clickBatchId;
         cancelClick();
         send('screenshot_submit_batch',revision,firstBatchId);
     }else{
@@ -1034,14 +1204,27 @@ def _page(controller: bool) -> str:
                '<main id="viewport" aria-label="完整答案"><div id="question">等待问题</div>'
                '<div id="fixed-card-status" hidden></div>'
                '<details id="local-reference-panel" hidden><summary>本题发送的本地资料</summary><ol></ol></details>'
-               '<section id="reader-transcripts" hidden aria-label="最近确认转写"><ul></ul></section>'
+               '<section id="reader-transcripts" hidden aria-label="最近 12 条已确认转写"><ul></ul></section>'
                '<div id="answer"></div></main>')
+    # Both phone roles must be non-zoomable.  Keeping this on the shared page
+    # template prevents reader A from silently retaining Safari/WeChat pinch
+    # zoom while controller B is locked down.
+    viewport = "width=device-width,initial-scale=1,minimum-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover"
+    style = _STYLE if controller else _STYLE + MATH_STYLE
+    if controller:
+        style += '''
+html,body.controller,body.controller *{touch-action:none}
+html,body.controller{overscroll-behavior:none;-webkit-text-size-adjust:100%;text-size-adjust:100%}
+'''
+    else:
+        style += "html,body.reader,body.reader *{touch-action:pan-x pan-y}"
     return ('<!doctype html><html lang="zh-CN"><meta charset="utf-8">'
-            '<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
-            f'<title>{APP_DISPLAY_NAME}手机</title><style>' + _STYLE + '</style><body class="'
+            f'<meta name="viewport" content="{viewport}">'
+            f'<title>{APP_DISPLAY_NAME}手机</title><style>' + style + '</style><body class="'
             + ('controller' if controller else 'reader') + '">' + header
-            + content + '<script>' + (_CONTROLLER if controller else _READER_CONTROLS + _READER_TRANSCRIPTS + _READER)
-            + _POLL + '</script></body></html>')
+            + content + '<script>'
+            + (_CONTROLLER if controller else _READER_CONTROLS + MATH_SCRIPT + _READER_TRANSCRIPTS + _READER)
+            + _ZOOM_GUARD + _POLL + '</script></body></html>')
 
 
 @dataclass(frozen=True)
@@ -1076,7 +1259,7 @@ class _PhoneProbe:
 class _PhoneSnapshot:
     projection: dict
     encoded: bytes
-    answer_html: dict[tuple[str, str, bool], str]
+    answer_html: dict[tuple[str, str, bool, bool], str]
     etag: str
 
 
@@ -1405,6 +1588,8 @@ class SessionPhoneServer:
         result = {key: source.get(key) for key in ("session_id", "phase")}
         if source.get("scene_idle") is True:
             result["scene_idle"] = True
+            if role == "a" and not result["session_id"] and source.get("recovering_session_id"):
+                result["recovering_session_id"] = source["recovering_session_id"]
         if "reading_revision" in source:
             result["reading_revision"] = source["reading_revision"]
         if role == "b":
@@ -1413,6 +1598,9 @@ class SessionPhoneServer:
             result["reading_answer_id"] = source.get("reading_answer_id", source.get("answer_id")) or ""
             if batch_id := source.get("screenshot_batch_id"):
                 result["screenshot_batch_id"] = batch_id
+                model = source.get("screenshot_model")
+                if isinstance(model, str) and 0 < len(model) <= 160 and model.isprintable():
+                    result["screenshot_model"] = model
             warnings = source.get("screenshot_warnings", ())
             codes = tuple(code for code in SCREENSHOT_WARNING_CODES if code in warnings)
             if codes:
@@ -1466,10 +1654,14 @@ class SessionPhoneServer:
         def with_html(answer):
             raw = str(answer.get("raw_text") or answer.get("previous_answer_text") or "")
             complete = bool(answer.get("complete"))
-            key = (str(answer.get("answer_id") or ""), raw, complete)
+            # Truncation can end a stream without changing the text or complete flag.
+            streaming = (not complete and "previous_answer_text" not in answer
+                         and answer.get("phase") in ("answering", "answering_image"))
+            key = (str(answer.get("answer_id") or ""), raw, complete, streaming)
             html = answer_html.get(key, previous_html.get(key))
             if html is None:
-                html = render_answer(raw, complete)
+                html = render_answer(raw, complete, math_renderer=math_placeholder, streaming=streaming,
+                                     reading_mode="phone")
                 if "<table " in html:
                     html = html.replace("<table ", '<div class="reader-table-scroll"><table ').replace(
                         "</table>", "</table></div>")
@@ -1500,6 +1692,8 @@ class SessionPhoneServer:
         receipt["receipt_id"] = digest[:12]
         if result is None:
             return 202, {**receipt, "status": "received"}
+        if result.get("error") == "receipt_unconfirmed":
+            return 200, {**result, **receipt, "status": "unconfirmed"}
         status = "executed" if result.get("accepted") is True else "refused"
         return 200, {**result, **receipt, "status": status}
 
@@ -1650,13 +1844,17 @@ class SessionPhoneServer:
         path = parsed.path
         if method == "GET" and path in {"/a", "/b"}:
             return (200, "text/html", _page(role == "b")) if path == "/" + role else (403, "application/json", {})
+        if method == "GET" and path == "/reader-math.js" and role == "a":
+            from ..answer.math_asset import renderer_bytes
+
+            return 200, "application/javascript", renderer_bytes()
         if method == "GET" and path == "/snapshot":
             selected_only = parse_qs(parsed.query).get("view") == ["selected"]
             reader = self.controller_snapshot if role == "b" else self.snapshot
             observed = reader()
             if isinstance(observed, Awaitable):
                 observed = await observed
-            if controller_generation != self.tokens.controller_generation:
+            if controller_generation != self.tokens.controller_generation or self._role(target) != role:
                 return 403, "application/json", {"error": "forbidden"}
             if self._active_session_id is not None and observed.get("session_id") != self._active_session_id():
                 return 409, "application/json", {"error": "stale_session"}
@@ -1667,7 +1865,7 @@ class SessionPhoneServer:
             observed = self.confirmed_transcripts()
             if isinstance(observed, Awaitable):
                 observed = await observed
-            if controller_generation != self.tokens.controller_generation:
+            if controller_generation != self.tokens.controller_generation or self._role(target) != role:
                 return 403, "application/json", {"error": "forbidden"}
             if self._active_session_id is not None and observed.get("session_id") != self._active_session_id():
                 return 409, "application/json", {"error": "stale_session"}
@@ -1699,6 +1897,7 @@ class SessionPhoneServer:
         try:
             async with asyncio.timeout(10):
                 browser_role = None
+                requested_scene = None
                 try:
                     header = await reader.readuntil(b"\r\n\r\n")
                     if len(header) > MAX_HEADER:
@@ -1717,6 +1916,10 @@ class SessionPhoneServer:
                             or "transfer-encoding" in headers or len(target) > 4096):
                         raise ValueError("invalid request")
                     body = await reader.readexactly(length)
+                    if self._active_session_id is not None and urlsplit(target).path in {
+                        "/snapshot", "/transcripts", "/command", "/receipt",
+                    }:
+                        requested_scene = self._active_session_id()
                     status, kind, result = await self._route(method, target, headers, body)
                     if status == 200 and method == "GET":
                         parsed = urlsplit(target)
@@ -1756,9 +1959,18 @@ class SessionPhoneServer:
                     response = _response_bytes(status, kind, data, role=role)
                 if self._scene_stopped():
                     response = _STOPPED_FRAME if self._explicit_end() else _UNAVAILABLE_FRAME
+                elif (requested_scene is not None and status in (200, 202, 304)
+                      and requested_scene != self._active_session_id()):
+                    # The desktop can revoke the scene on another thread while
+                    # this loop renders Markdown or encodes the snapshot. Its
+                    # scheduled retire_scene callback cannot run until we yield.
+                    self._snapshot_cache.clear()
+                    browser_role = None
+                    response = _STOPPED_FRAME
                 writer.write(response)
                 await writer.drain()
                 if (browser_role is not None and status in (200, 304) and not self._scene_stopped()
+                        and (requested_scene is None or requested_scene == self._active_session_id())
                         and self.endpoints and browser_generation == self.tokens.controller_generation):
                     if self._browser_poll_generation != browser_generation:
                         self._browser_polls.clear()

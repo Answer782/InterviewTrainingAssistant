@@ -12,11 +12,36 @@ class AnswerServiceOption(SettingsComboBox):
         self._placeholder = placeholder
         self._default_label = default_label
         self._choices = ()
+        self._retained = None
         self.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self.set_options(None)
         self.setEditText(value)
+        self.currentTextChanged.connect(self._edited)
+        self.activated.connect(self._selected)
+
+    def _edited(self):
+        self._retained = None
+
+    def _selected(self):
+        # Reselecting the displayed blank is an explicit clear even when the
+        # model temporarily cannot represent the user's saved preference.
+        if self._retained is not None:
+            self.currentTextChanged.emit(self.currentText())
+
+    def project_options(self, options, displayed: str) -> None:
+        """Project a screenshot preference without editing it during route changes."""
+        requested = self.value()
+        with QSignalBlocker(self):
+            self._retained = None
+            self.set_options(options)
+            if self.value() != displayed:
+                self.set_value(displayed)
+            if self.value() != requested:
+                self._retained = requested
 
     def value(self) -> str:
+        if self._retained is not None:
+            return self._retained
         return self.currentText().strip() if self.isEditable() else self.currentData() or ""
 
     def set_value(self, value: str) -> None:

@@ -43,8 +43,11 @@ class WorkerFault(str, Enum):
 
 RECENT_ASR_PROGRESS_SECONDS = 15.0
 PROCESS_STOP_GRACE_SECONDS = 2.0
-# The established ASR socket has a five-second close handshake budget.
-ESTABLISHED_SESSION_STOP_GRACE_SECONDS = 6.0
+# A live ASR task can spend up to 18 seconds joining its opening, socket
+# close operations and receiver.  Normal END must cover that full budget plus
+# a small scheduling margin, otherwise a healthy close is mistaken for a
+# leaked process and is force-terminated.
+ESTABLISHED_SESSION_STOP_GRACE_SECONDS = 20.0
 PROCESS_RELEASE_CHECK_SECONDS = 1.0
 
 
@@ -462,6 +465,8 @@ class SessionProcessLifecycle:
         self.exit_requested = False
         self._reopen_at: float | None = None
         self._fault_retiring = False
+        self._checking_reopen = False
+        self._stop_during_spawn = False
         self._deadline: float | None = None
         self._release_deadline: float | None = None
         self._stop_started = 0.0
@@ -469,6 +474,10 @@ class SessionProcessLifecycle:
         self._cleanup_pending_at_force: tuple[str, ...] | None = None
         self.forced = False
         self.last_stop: StopReceipt | None = None
+
+    @property
+    def spawn_cancelled(self) -> bool:
+        return self.state is ProcessState.STARTING and self._stop_during_spawn
 
     def accepts(self, worker: SessionProcess) -> bool:
         return (worker is not None and worker is self.worker
@@ -479,6 +488,7 @@ class SessionProcessLifecycle:
         if self.state is not ProcessState.IDLE or self.exit_requested:
             return False
         self.state = ProcessState.STARTING
+        self._stop_during_spawn = False
         self.error_code = ""
         self._cleanup_pending_at_force = None
         self.forced = False
@@ -502,8 +512,15 @@ class SessionProcessLifecycle:
             return False
         except Exception:
             # Spawn errors without a retained owner have finished rollback.
+            if self._stop_during_spawn:
+                self.state = ProcessState.EXITED if self.exit_requested else ProcessState.IDLE
+                return False
             self.error_code = "PROCESS-START"
             self.state = ProcessState.FAILED
+            return False
+        if self._stop_during_spawn:
+            # A nested END/EXIT had no handle to signal until the spawn returned.
+            self._stop()
             return False
         return True
 
@@ -548,6 +565,9 @@ class SessionProcessLifecycle:
         if self.state is ProcessState.EXITED:
             return
         if self.worker is None:
+            if self.state is ProcessState.STARTING:
+                self._stop_during_spawn = True
+                return
             self.state = ProcessState.EXITED if self.exit_requested else ProcessState.IDLE
             return
         if self.state is ProcessState.STOPPING:
@@ -601,7 +621,8 @@ class SessionProcessLifecycle:
         if self.state is not ProcessState.STOPPING:
             return
         if worker is None:
-            self._maybe_reopen()
+            if not self._checking_reopen:
+                self._maybe_reopen()
             return
         if self._released(worker):
             self._finish_stop(worker)
@@ -761,6 +782,16 @@ class SessionProcessLifecycle:
         if self._clock() < self._reopen_at:
             return
         self._reopen_at = None
+        # Revalidating capture protection can run a nested Qt event loop.
+        # Keep the handoff pending so END can revoke it and a nested tick
+        # cannot treat the old scene as finished or start another worker.
+        self._checking_reopen = True
+        try:
+            allowed = self._can_reopen is None or self._can_reopen()
+        finally:
+            self._checking_reopen = False
+        if self.state is not ProcessState.STOPPING or self.worker is not None or self._reopen_at is not None:
+            return
         self.state = ProcessState.IDLE
-        if self._can_reopen is None or self._can_reopen():
+        if allowed:
             self.start()

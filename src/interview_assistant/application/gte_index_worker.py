@@ -1,6 +1,7 @@
 """Keep native model initialization outside the Qt interpreter on Windows."""
 
 from time import sleep
+from zipfile import BadZipFile
 
 from ..knowledge.project_registry import ProjectPackRegistry
 from ..session.process_owner import spawn_process
@@ -41,7 +42,7 @@ def _build(stop, pipe, paths, projects, verified):
 def prepare_offscreen(paths, projects, *, verified, check_cancelled, report_progress, report_current,
                       report_vectors):
     """Relay only verified index metadata and progress. Never transfer a model or a project body."""
-    from .gte_preparation import _VerifiedIndex
+    from .gte_preparation import _IndexReleaseError, _VerifiedIndex, check_existing_index
 
     def remember(project, record):
         if record is None:
@@ -51,22 +52,62 @@ def prepare_offscreen(paths, projects, *, verified, check_cancelled, report_prog
         else:
             raise ValueError("Invalid index verification result")
 
+    rejected = set()
+
+    def accept_result(project, record):
+        # A portable catalog can change between child verification and receipt
+        # even when no UI invalidation has reached this preparation thread.
+        if isinstance(record, _VerifiedIndex) and getattr(paths, "portable", False):
+            try:
+                valid = record.current(ProjectPackRegistry(paths), project, check_cancelled)
+            except InterruptedError:
+                raise
+            except (OSError, ValueError, RuntimeError):
+                valid = False
+            if not valid:
+                rejected.add(project)
+                record = None
+        remember(project, record)
+
     registry = ProjectPackRegistry(paths)
     cached = {p: verified[p] for p in projects if p in verified}
     if len(cached) == len(projects):
-        for project in projects:
+        # Publish the selected project's result immediately after its own
+        # verification, not after unrelated project reads.
+        for project in reversed(projects):
             check_cancelled()
             try:
-                current = cached[project].current(registry, project)
+                current = cached[project].current(registry, project, check_cancelled)
+            except InterruptedError:
+                raise
             except (OSError, ValueError, RuntimeError):
                 current = False
             if not current:
                 break
         else:
+            check_cancelled()
             report_current(True)
             report_progress(len(projects), len(projects))
             return len(projects), 0
 
+    elif len(projects) == 1:
+        # Single-project admission with an existing index needs no other
+        # process until standby. Native model loading stays in the child.
+        project = projects[0]
+        try:
+            record = check_existing_index(registry, project, check_cancelled)
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, RuntimeError, MemoryError, KeyError, TypeError, OverflowError, BadZipFile):
+            record = None
+        if record is not None:
+            check_cancelled()
+            remember(project, record)
+            report_current(True)
+            report_progress(1, 1)
+            return 1, 0
+
+    check_cancelled()
     lifecycle = SessionProcessLifecycle(lambda: spawn_process(_build, paths, projects, cached))
     try:
         if not lifecycle.start():
@@ -85,15 +126,17 @@ def prepare_offscreen(paths, projects, *, verified, check_cancelled, report_prog
                 report_vectors(*args)
             elif kind == "current":
                 ready, record = args
-                remember(projects[0], record)
-                report_current(ready)
+                accept_result(projects[0], record if ready else None)
+                report_current(ready and projects[0] in verified)
             elif kind == "progress":
                 done, total, record = args
-                if done:
-                    remember(projects[done - 1], record)
+                if done > 1:
+                    # The first project was already checked by "current".
+                    accept_result(projects[done - 1], record)
                 report_progress(done, total)
             elif kind == "finished":
-                return args
+                ready, failed = args
+                return ready - len(rejected), failed + len(rejected)
             else:
                 raise ValueError("Unexpected index progress")
             check_cancelled()
@@ -101,12 +144,24 @@ def prepare_offscreen(paths, projects, *, verified, check_cancelled, report_prog
     except EOFError as error:
         raise RuntimeError("GTE index worker disconnected") from error
     finally:
-        lifecycle.full_exit()
+        try:
+            release_index_worker(lifecycle)
+        except Exception as error:
+            raise _IndexReleaseError(lifecycle) from error
+        if lifecycle.worker is not None or lifecycle.forced:
+            raise _IndexReleaseError(lifecycle)
+
+
+def release_index_worker(lifecycle):
+    """Observe the original STOP, including any force accepted by its retry."""
+    for retry in (False, True):
+        if retry:
+            lifecycle.retry_stop()
+        else:
+            lifecycle.full_exit()
         while lifecycle.state is ProcessState.STOPPING:
             lifecycle.tick()
-            if lifecycle.worker is not None:
+            if lifecycle.state is ProcessState.STOPPING:
                 sleep(0.01)
-        if lifecycle.worker is not None:
-            lifecycle.retry_stop()
-        if lifecycle.worker is not None or lifecycle.forced:
-            raise RuntimeError("GTE index worker release unconfirmed")
+        if lifecycle.worker is None:
+            return

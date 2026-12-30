@@ -243,15 +243,19 @@ class CloudUsageMetrics:
 
     def __post_init__(self):
         from .asr.cloud_protocol import SUPPORTED_MODELS
-        if self.lane not in {"interviewer", "candidate"} or self.model not in SUPPORTED_MODELS | {"unknown"}:
+        if (type(self.lane) is not str or type(self.model) is not str
+                or self.lane not in {"interviewer", "candidate"}
+                or self.model not in SUPPORTED_MODELS | {"unknown"}):
             raise ValueError("diagnostic_cloud_usage_identity")
         _integer(self.generation)
         allowed = {"discovered", "open_requested", "started", "remote_terminal",
                    "close_requested", "close_confirmed", "close_unconfirmed"}
         if (type(self.phases) is not tuple or len(self.phases) > len(allowed)
+                or any(type(value) is not str for value in self.phases)
                 or len(set(self.phases)) != len(self.phases) or set(self.phases) - allowed):
             raise ValueError("diagnostic_cloud_usage_phases")
         if (type(self.observed_fields) is not tuple or len(self.observed_fields) > 3
+                or any(type(value) is not str for value in self.observed_fields)
                 or len(set(self.observed_fields)) != len(self.observed_fields)
                 or set(self.observed_fields) - {"input_tokens", "output_tokens", "duration"}):
             raise ValueError("diagnostic_cloud_usage_fields")
@@ -805,13 +809,12 @@ class DiagnosticSink:
                     if not self._last_error:
                         self._last_error = self._segment_close_error_code
                 return False
+            # Do not unlink after releasing the lock.  A new writer can acquire
+            # the same lease path between close() and unlink(), and Windows
+            # cannot safely unlink while the old handle is still locked.  Lease
+            # files are intentionally harmless stale markers and are ignored by
+            # segment retention and liveness checks.
             self._segment_lease = None
-            try:
-                checked_path(lease.path, require_file=True).unlink(missing_ok=True)
-            except (OSError, ValueError):
-                # An unlocked leftover is safe (no liveness inference uses its
-                # presence). Another writer may be collecting the same segment.
-                pass
         self._segment = None
         self._segment_retiring = False
         return True
@@ -856,7 +859,9 @@ class DiagnosticSink:
                     self._counts["retention_bytes"] += size
             finally:
                 lease.close()
-            checked_path(lease_path, require_file=True).unlink(missing_ok=True)
+            # Keep the marker. Closing the old lease releases its OS lock, but
+            # a new writer may acquire the same path before this pass returns.
+            # Deleting by name here could remove that new owner's marker.
         if total + incoming > self.total_bytes:
             raise ValueError("diagnostic_quota_protected")
 

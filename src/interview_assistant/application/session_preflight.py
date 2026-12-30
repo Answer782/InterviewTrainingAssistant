@@ -102,6 +102,8 @@ def check_saved_scene(settings_store, paths, rows: tuple[str, ...], *,
 
 
 def _check_saved_config(settings) -> str:
+    if not settings.asr_enabled:
+        return "云语音识别已关闭。请在「云服务与模型」启用并保存。"
     if not settings.cloud_asr_endpoint:
         return "设置可读，尚未填写云 ASR 地址。"
     try:
@@ -121,7 +123,7 @@ async def _check_audio_endpoints(settings, stopping) -> str | AudioPreflightResu
         if stopping():
             return "已撤销"
         try:
-            _, device_id = await _read_audio_devices(kind, saved_id)
+            devices, device_id = await _read_audio_devices(kind, saved_id)
         except Exception:
             if stopping():
                 return "已撤销"
@@ -129,7 +131,10 @@ async def _check_audio_endpoints(settings, stopping) -> str | AudioPreflightResu
             return "枚举失败"
         if device_id is None:
             return "未找到设备"
-        return "已保存设备未找到，有其他候选" if saved_id and saved_id != device_id else "已枚举到设备"
+        if saved_id and saved_id != device_id:
+            name = next(item.name for item in devices if item.device_id == device_id)
+            return f"原设备不可用，将自动使用 {name}"
+        return "已枚举到设备"
 
     loopback = await check(AudioDeviceKind.LOOPBACK, settings.loopback_device_id, "INTERVIEWER")
     microphone = "已关闭"
@@ -159,7 +164,13 @@ class PhoneRouteCheck:
         if self._server is not None:
             try:
                 await self._server.close()
-            except (OSError, RuntimeError):
+            except asyncio.CancelledError:
+                # A cancelled close is an unconfirmed cleanup, not permission
+                # to let the desktop worker die with a permanently pending
+                # status.  The caller can retry the check or force the scene
+                # shutdown explicitly.
+                return False
+            except Exception:  # noqa: BLE001 - cleanup must report unconfirmed, never kill the worker
                 return False
             self._server = None
         return True
@@ -212,7 +223,22 @@ class PhonePreflight:
     def request_close(self) -> None:
         if not self._stopping.is_set():
             self._stopping.set()
-            self._requests.put_nowait(None)
+            # Closing must remain reliable even when two checks are queued
+            # while the worker is still inside a slow check.  Once stopping is
+            # set, queued checks are deliberately discarded.  Remove them
+            # until the sentinel has a slot instead of allowing queue.Full to
+            # escape and leaving the worker blocked forever in get().
+            while True:
+                try:
+                    self._requests.put_nowait(None)
+                    break
+                except queue.Full:
+                    try:
+                        self._requests.get_nowait()
+                    except queue.Empty:
+                        # The worker consumed an item between the failed put
+                        # and this get.  Retry the sentinel immediately.
+                        continue
 
     def stop_status(self) -> str:
         if self._thread.is_alive():

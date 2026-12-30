@@ -18,11 +18,20 @@ from datetime import UTC, datetime
 from enum import Enum
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 import yaml
 
+from .answer.service_profile import (
+    DEFAULT_DEEPSEEK_MODEL,
+    normalize_additional_profiles,
+    normalize_answer_profile,
+    normalize_service_option,
+    primary_answer_profile,
+    route_identity,
+)
+from .audio.buffer_limits import whole_buffer_seconds
 from .answer_preferences import (
     ANSWER_ORAL_DURATIONS,
     ANSWER_PROJECT_OVERRIDE_CHOICES,
@@ -30,7 +39,6 @@ from .answer_preferences import (
     AnswerExpressionPreferences,
     is_answer_code_language,
 )
-from .answer.service_profile import DEFAULT_DEEPSEEK_MODEL, normalize_answer_profile, normalize_service_option
 from .asr.cloud_protocol import MESSAGE_MODEL, SUPPORTED_MODELS, CloudAsrConfig
 from .configuration_compat import (
     PHONE_READER_FIELDS,
@@ -38,8 +46,14 @@ from .configuration_compat import (
     retired_configuration_keys,
 )
 from .desktop_palettes import (
-    DEFAULT_CHINESE_FONT, DEFAULT_FONT_SIZE, DESKTOP_CHINESE_FONTS, DESKTOP_ENGLISH_FONTS, DESKTOP_PALETTE_LABELS,
-    DESKTOP_TYPOGRAPHY_FIELDS, DESKTOP_UI_FONT_SIZES, current_desktop_scheme,
+    DEFAULT_CHINESE_FONT,
+    DEFAULT_FONT_SIZE,
+    DESKTOP_CHINESE_FONTS,
+    DESKTOP_ENGLISH_FONTS,
+    DESKTOP_PALETTE_LABELS,
+    DESKTOP_TYPOGRAPHY_FIELDS,
+    DESKTOP_UI_FONT_SIZES,
+    current_desktop_scheme,
 )
 from .domain import ConsentRecord, SessionMode, normalize_session_mode
 from .mobile.auto_scroll import DEFAULT_AUTO_SCROLL_SPEED, normalize_auto_scroll_speed
@@ -140,6 +154,15 @@ class _DuplicateSettingsKey(yaml.YAMLError):
 class _UniqueSettingsLoader(yaml.SafeLoader):
     """Reject ambiguous settings, including conflicting merged mappings."""
 
+    def construct_object(self, node, deep=False):
+        try:
+            return super().construct_object(node, deep=deep)
+        except (AttributeError, IndexError, KeyError, OverflowError, TypeError) as exc:
+            # Explicit YAML tags bypass scalar inference. PyYAML can raise
+            # ordinary Python exceptions on malformed timestamps, booleans
+            # and empty numbers. Keep settings and consent on the invalid path.
+            raise yaml.YAMLError("invalid_settings_value") from exc
+
     def construct_mapping(self, node, deep=False):
         mapping = super().construct_mapping(node, deep=deep)
         # SafeLoader expands YAML merges before constructing the mapping.
@@ -234,8 +257,10 @@ def _settings_file_state(path: Path) -> tuple[bool, bytes]:
 def _settings_file_identity(info: os.stat_result) -> tuple[int, int, int] | None:
     if not info.st_ino:
         return None
-    # Keep the file identifier and a timestamp to distinguish a reused inode.
-    return info.st_dev, info.st_ino, info.st_ctime_ns
+    # On Windows Python 3.12, stat(path) and fstat(handle) can report different
+    # ctimes after an atomic rename. Creation time is consistent for both views.
+    stamp = info.st_birthtime_ns if os.name == "nt" and hasattr(info, "st_birthtime_ns") else info.st_ctime_ns
+    return info.st_dev, info.st_ino, stamp
 
 
 # Retained local-model identities decode old settings; they do not authorize
@@ -389,7 +414,7 @@ LIVE_DISPLAY_SETTINGS = (
     "close_window_exits",
 )
 LIVE_ANSWER_SETTINGS = (
-    "interviewer_final_delay_ms",
+    "interviewer_final_delay_ms", "audio_recovery_buffer_seconds",
     "answer_detail_level", "answer_tone", "answer_structure",
     "answer_language_preference", "answer_project_code_languages", "answer_project_overrides", "answer_oral_duration",
 )
@@ -434,13 +459,17 @@ class AppSettings:
     session_text_persistence: bool = True
     save_raw_audio: bool = False
     preferred_provider: str = "deepseek_api"
-    # Formal interview packs are DeepSeek-only. Local evidence remains a
-    # prompt input/diagnostic, never a user-facing answer fallback.
+    # Legacy engine identifiers are not provider selection. The active model
+    # and optional standby are defined by the explicit profiles below.
     fallback_providers: tuple[str, ...] = ()
     question_auto_trigger_threshold: float = 0.80
     question_confirmation_threshold: float = 0.55
     endpoint_pause_ms: int = 800
     interviewer_final_delay_ms: int = 500
+    # During a transient ASR outage, keep the native recorder open and retain
+    # this many seconds of verified frames for ordered replay after reconnect.
+    # Normal recognition remains streaming and does not wait for this window.
+    audio_recovery_buffer_seconds: float = 10.0
     unfinished_pause_ms: int = 800
     maximum_turn_wait_ms: int = 2500
     asr_chunk_target_ms: int = 13000
@@ -449,8 +478,7 @@ class AppSettings:
     # Deprecated source attribute for old trusted diagnostics. SettingsStore
     # drops saved values from retired local models and speaker profiles.
     model_directory: str = ""
-    # Every non-empty question may use the same DeepSeek public-search route;
-    # the answer prompt still keeps public facts separate from candidate facts.
+    # Public searches are limited to the selected service's supported routes.
     web_research_enabled: bool = True
     web_research_provider: str = "deepseek"
     web_research_model: str = DEFAULT_DEEPSEEK_MODEL
@@ -471,6 +499,9 @@ class AppSettings:
     deepseek_model: str = DEFAULT_DEEPSEEK_MODEL
     deepseek_answer_thinking_mode: str = "none"
     answer_provider_profile: dict[str, str] = field(default_factory=dict)
+    backup_answer_provider_profile: dict[str, str] = field(default_factory=dict)
+    additional_answer_provider_profiles: list[dict[str, str]] = field(default_factory=list)
+    answer_failover_seconds: float = 8.0
     screenshot_answer_provider_profile: dict[str, str] = field(default_factory=dict)
     screenshot_follow_answer_options: bool = True
     screenshot_reasoning_effort: str = ""
@@ -503,10 +534,8 @@ class AppSettings:
     answer_project_code_languages: dict[str, str] = field(default_factory=dict)
     answer_project_overrides: dict[str, dict[str, str]] = field(default_factory=dict)
     answer_oral_duration: str = "auto"
-    # Around three seconds is the first-character performance notice. Ten seconds
-    # is the hard first-content boundary used by the foreground answer path;
-    # the orchestrator's sixty-second total boundary still handles retries
-    # and no-progress runs after this attempt is cleaned up.
+    # This is the normal first-content deadline. The separate standby setting
+    # controls switching only when a second provider has been selected.
     answer_first_delta_timeout_seconds: float = 10.0
     answer_idle_timeout_seconds: float = 10.0
     asr_enabled: bool = True
@@ -544,7 +573,7 @@ class AppSettings:
     desktop_chinese_font: str = DEFAULT_CHINESE_FONT
     desktop_english_font: str = ""
     desktop_ui_font_size: int = DEFAULT_FONT_SIZE
-    close_window_exits: bool = False
+    close_window_exits: bool | Literal["confirm"] = False
     transcript_lines: int = 2
     transcript_hold_when_scrolled: bool = True
     reading_wrap_code: bool = True
@@ -595,7 +624,7 @@ class AppSettings:
     # automatically. An explicit “结束本场” still ends only that session; a
     # later full restart creates a fresh configured session.
     auto_start_training: bool = False
-    save_session_transcript: bool = False
+    save_session_transcript: bool | Literal["once"] = False
     recovery_mode: str = "standard"
     guardian_max_reopens: int = 1
     heartbeat_interval_seconds: float = 1.0
@@ -776,8 +805,13 @@ class SettingsStore:
                     old.deepseek_external_enabled,
                     old.web_research_enabled,
                     old.auto_start_training,
+                    # A previous route must not revive a revoked cloud speech grant.
+                    # A legacy default without an endpoint cannot open a cloud task.
+                    old.asr_enabled and bool(old.cloud_asr_endpoint),
                     old.effective_phone_start_mode == "auto",
                     old.save_raw_audio,
+                    old.save_session_transcript is not False,
+                    old.exclude_from_capture is not True,
                     old.effective_candidate_context_mode != "off",
                 )):
                     self.last_error = (
@@ -925,6 +959,7 @@ class SettingsStore:
         candidate_microphone = values.get("candidate_microphone_enabled", True)
         candidate_context = values.get("candidate_context_mode", "")
         if (missing_or_invalid or type(candidate_microphone) is not bool
+                or ("asr_enabled" in values and type(values["asr_enabled"]) is not bool)
                 or type(candidate_context) is not str
                 or candidate_context not in ("", *CANDIDATE_CONTEXT_MODES)):
             return SettingsLoadResult(
@@ -1690,6 +1725,7 @@ class SettingsStore:
                     or candidate.deepseek_answer_thinking_mode not in ("none", "low")):
                 raise ValueError("DEEPSEEK-ANSWER-THINKING-MODE")
             AnswerExpressionPreferences.from_settings(candidate)
+            whole_buffer_seconds(candidate.audio_recovery_buffer_seconds)
             _validate_cloud_usage_limits(
                 candidate.cloud_usage_deepseek_request_limit, candidate.cloud_usage_asr_seconds_limit,
                 candidate.cloud_usage_confirm_research,
@@ -1722,7 +1758,7 @@ class SettingsStore:
                 candidate.asr_model = MESSAGE_MODEL
             candidate.asr_device = "cloud"
             if (type(candidate.interviewer_final_delay_ms) is not int
-                    or candidate.interviewer_final_delay_ms not in range(100, 2001, 100)):
+                    or candidate.interviewer_final_delay_ms not in range(100, 10001, 100)):
                 raise ValueError("Invalid interviewer final delay")
             asr_options = dict(model=candidate.asr_model, silence_ms=candidate.cloud_asr_silence_ms,
                                vad_model=candidate.cloud_asr_vad_model, context=candidate.cloud_asr_context,
@@ -1920,6 +1956,10 @@ class SettingsStore:
             "diagnostic_report_retention": ("latest_10", "days_30"),
         }
         ranges: dict[str, tuple[float, float]] = {
+            # Older desktop settings may use custom sizes outside the current
+            # presets. Bound the values reaching Qt without snapping to a preset.
+            "reading_font_size": (1, 256),
+            "reading_line_height": (1, 400),
             "question_auto_trigger_threshold": (0.0, 1.0),
             "question_confirmation_threshold": (0.0, 1.0),
             "endpoint_pause_ms": (0, 600_000),
@@ -1976,8 +2016,24 @@ class SettingsStore:
                 code = "ANSWER-SERVICE-EFFORT" if name == "screenshot_reasoning_effort" else "ANSWER-SERVICE-TIER"
                 accepted[name] = normalize_service_option(value, code=code)
                 continue
-            if name in ("answer_provider_profile", "screenshot_answer_provider_profile"):
+            if name in ("answer_provider_profile", "backup_answer_provider_profile", "screenshot_answer_provider_profile"):
                 accepted[name] = normalize_answer_profile(value)
+                continue
+            if name == "additional_answer_provider_profiles":
+                accepted[name] = normalize_additional_profiles(value)
+                continue
+            if name == "answer_failover_seconds":
+                if type(value) not in (int, float) or not 0.1 <= value <= 60 or round(value, 1) != value:
+                    raise ValueError("ANSWER-FAILOVER-SECONDS")
+                accepted[name] = float(value)
+                continue
+            if name == "audio_recovery_buffer_seconds":
+                # Only previously valid whole-second values can be migrated.
+                # Reading a legacy document never rewrites the file.
+                try:
+                    accepted[name] = float(whole_buffer_seconds(value, legacy=True))
+                except ValueError as exc:
+                    raise ValueError("AUDIO-RECOVERY-BUFFER-SECONDS") from exc
                 continue
             if name == "cloud_asr_project_languages":
                 if (not isinstance(value, dict) or len(value) > MAX_REGISTERED_PROJECTS
@@ -1991,13 +2047,19 @@ class SettingsStore:
                     raise ValueError(f"Unsupported settings value for {name}")
                 accepted[name] = value
                 continue
+            # Preserve the two existing YAML booleans exactly. Unknown strings,
+            # numbers and wrong-mode values must not enable an exit or export.
+            if ((name == "save_session_transcript" and value == "once")
+                    or (name == "close_window_exits" and value == "confirm")):
+                accepted[name] = value
+                continue
             if isinstance(default, bool):
                 if isinstance(value, bool):
                     accepted[name] = value
                 continue
             if isinstance(default, int):
                 if name == "interviewer_final_delay_ms":
-                    if type(value) is int and value in range(100, 2001, 100):
+                    if type(value) is int and value in range(100, 10001, 100):
                         accepted[name] = value
                     continue
                 if isinstance(value, int) and not isinstance(value, bool):
@@ -2014,6 +2076,10 @@ class SettingsStore:
                 continue
             if isinstance(default, str):
                 if isinstance(value, str) and len(value) <= 4096:
+                    if name == "reading_theme" and value not in ("system", "light", "dark"):
+                        continue
+                    if name == "reading_layout" and value not in ("normal", "compact", "top", "answer"):
+                        continue
                     if name == "desktop_color_scheme":
                         value = current_desktop_scheme(value)
                         if value not in DESKTOP_COLOR_SCHEMES:
@@ -2024,6 +2090,13 @@ class SettingsStore:
                 if isinstance(value, (tuple, list)) and all(isinstance(item, str) for item in value):
                     accepted[name] = tuple(value)
         settings = AppSettings(**accepted)
+        if settings.backup_answer_provider_profile:
+            primary = primary_answer_profile(settings)
+            backup = settings.backup_answer_provider_profile
+            if route_identity(primary) == route_identity(backup):
+                # A duplicate hand-edited standby would issue a second billable
+                # request to the same service even though the picker disallows it.
+                raise ValueError("ANSWER-SERVICE-DUPLICATE")
         # Missing legacy fields keep defaults. Explicit invalid values must
         # never silently become persisted prompt instructions.
         AnswerExpressionPreferences(
@@ -2089,10 +2162,18 @@ class SettingsStore:
     @staticmethod
     def _flatten_grouped_settings(raw: dict[str, Any]) -> dict[str, Any]:
         """Decode legacy layout through the centralized compatibility boundary."""
-        return flatten_grouped_settings(
+        values = flatten_grouped_settings(
             raw, default_asr_model=MESSAGE_MODEL,
             auto_scroll_speed=DEFAULT_AUTO_SCROLL_SPEED,
         )
+        # Keep omitted legacy switches compatible. A malformed ASR group or
+        # conflicting flat/grouped spellings must never default a refusal to True.
+        asr = raw.get("asr", {})
+        if (not isinstance(asr, dict) or any(
+                name in owner and owner[name] is not values.get("asr_enabled", True)
+                for owner, name in ((raw, "asr_enabled"), (asr, "enabled"), (asr, "asr_enabled")))):
+            raise ValueError("ASR-ENABLED-INVALID")
+        return values
 
     @staticmethod
     def _grouped_settings(settings: AppSettings) -> dict[str, Any]:
@@ -2113,6 +2194,7 @@ class SettingsStore:
                 "loopback_device_id": settings.loopback_device_id,
                 "endpoint_pause_ms": settings.endpoint_pause_ms,
                 "interviewer_final_delay_ms": settings.interviewer_final_delay_ms,
+                "audio_recovery_buffer_seconds": settings.audio_recovery_buffer_seconds,
                 "unfinished_pause_ms": settings.unfinished_pause_ms,
                 "maximum_turn_wait_ms": settings.maximum_turn_wait_ms,
                 "asr_chunk_target_ms": settings.asr_chunk_target_ms,
@@ -2145,6 +2227,10 @@ class SettingsStore:
                 "deepseek_model": settings.deepseek_model,
                 "deepseek_answer_thinking_mode": settings.deepseek_answer_thinking_mode,
                 "answer_provider_profile": normalize_answer_profile(settings.answer_provider_profile),
+                "backup_answer_provider_profile": normalize_answer_profile(settings.backup_answer_provider_profile),
+                "additional_answer_provider_profiles": normalize_additional_profiles(
+                    settings.additional_answer_provider_profiles),
+                "answer_failover_seconds": settings.answer_failover_seconds,
                 "screenshot_answer_provider_profile": normalize_answer_profile(settings.screenshot_answer_provider_profile),
                 "screenshot_follow_answer_options": settings.screenshot_follow_answer_options,
                 "screenshot_reasoning_effort": normalize_service_option(

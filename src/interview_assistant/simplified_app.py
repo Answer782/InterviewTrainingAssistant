@@ -5,6 +5,7 @@ import logging
 import multiprocessing
 import os
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
 
@@ -67,7 +68,8 @@ def _desktop_exit_code(qt_result, intentional_exit, lifecycle, *, local_data_cle
 def _desktop_tick(runtime, window, stop_event, exit_event, *, auto_start, session_ended=None):
     if stop_event.is_set():
         runtime.guardian_stop()
-    runtime.tick()
+    with getattr(window, "batch_answer_display", nullcontext)():
+        runtime.tick()
     # The real event-loop handler reports progress before an automatic start
     # can block on local startup work.
     if (auto_start and not (stop_event.is_set() or exit_event.is_set())
@@ -141,8 +143,19 @@ def _project_pointer_diagnostic(stop_event, connection, exit_event, pointer):
         logging.getLogger(__name__).warning("PROJECT-POINTER-REPORT-WRITE")
 
 
+def _enter_guarded_desktop(desktop_seen, candidate_mute_intent):
+    # The guardian has already retired the entire predecessor Job. The old
+    # desktop alone knew the microphone it admitted. A replacement cannot
+    # transfer cloud recognition to whichever input is now the default.
+    if desktop_seen is not None:
+        if desktop_seen.value and candidate_mute_intent is not None:
+            candidate_mute_intent.value = True
+        desktop_seen.value = True
+
+
 def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=None,
-             candidate_mute_intent=None):
+             candidate_mute_intent=None, desktop_seen=None):
+    _enter_guarded_desktop(desktop_seen, candidate_mute_intent)
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
@@ -203,6 +216,8 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
         elif first_run:
             startup_error = startup_error or "START-PORTABLE-SETUP"
     window = SessionDesktop(settings, project_options=options)
+    if options:
+        window.read_course_projects(registry)
     window.build_identity = diagnostic_build
     window.unavailable_projects = unavailable
     window.settings_repair_hash = repair_hash
@@ -210,13 +225,23 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     runtime = SessionDesktopRuntime(window, runtime_paths, store, connection, exit_event,
                                     guardian_stop_event=stop_event, on_closed=app.quit,
                                     diagnostic_build=diagnostic_build, session_ended=session_ended,
-                                    candidate_mute_intent=candidate_mute_intent)
+                                    candidate_mute_intent=candidate_mute_intent, background_transcripts=True)
     timer = QTimer()
     timer.setInterval(20)
     auto_start = not startup_error and settings.auto_start_training
+    watch = None
+    if hasattr(app, "focusWindowChanged") and hasattr(runtime, "_automatic_diagnostics"):
+        from .ui.window_watch import WindowWatch
+
+        try:
+            watch = WindowWatch(app, runtime_paths.logs, diagnostic_build, runtime._automatic_diagnostics)
+        except RuntimeError:
+            logging.getLogger(__name__).warning("GUI-DELAY-OBSERVER-UNAVAILABLE")
 
     def tick():
         nonlocal auto_start
+        if watch is not None:
+            watch.pulse(runtime, window)
         start_now, auto_start = auto_start, False
         _desktop_tick(runtime, window, stop_event, exit_event,
                       auto_start=start_now, session_ended=session_ended)
@@ -224,8 +249,25 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     timer.timeout.connect(tick)
     timer.start()
     window.show()
-    runtime.start_qwen_warmup()
-    runtime.start_application_phone()
+
+    def start_background_services() -> None:
+        if stop_event.is_set() or exit_event.is_set():
+            return
+        try:
+            runtime.start_qwen_warmup()
+        except Exception:
+            logging.getLogger(__name__).exception("START-QWEN-WARMUP-FAILED")
+            runtime._error("START-QWEN-WARMUP")
+        try:
+            runtime.start_application_phone()
+        except Exception:
+            logging.getLogger(__name__).exception("START-APPLICATION-PHONE-FAILED")
+            runtime._error("START-APPLICATION-PHONE")
+
+    # Let Qt paint the completed main shell before local preparation starts.
+    # This prevents an initialization exception or a long synchronous warmup
+    # from leaving a small blank surface before the event loop is running.
+    QTimer.singleShot(0, window, start_background_services)
     if startup_error == "START-PORTABLE-PROJECT-REQUIRED":
         window.apply_event({"kind": "error", "code": startup_error})
     elif startup_error:
@@ -237,6 +279,8 @@ def _desktop(stop_event, connection, exit_event, runtime_paths, session_ended=No
     try:
         qt_result = app.exec()
     finally:
+        if watch is not None:
+            watch.stop()
         runtime.stop_qwen_warmup()
         runtime.stop_application_phone()
     result = _desktop_exit_code(qt_result, exit_event.is_set(), runtime.lifecycle,
@@ -256,10 +300,17 @@ def _default_blas_threads() -> str:
 def _admit_startup_notice(app, dialog) -> bool:
     # These two entry points run without the desktop's QApplication and do
     # not have a trusted current preference. Protect their own native window.
+    from PySide6.QtCore import Qt
     from .ui.capture_protection import install_capture_protection
 
     manager = install_capture_protection(app, enabled=True)
-    if manager.prepare_sensitive_window(dialog):
+    was_dont_show = dialog.testAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen)
+    dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+    try:
+        admitted = manager.prepare_sensitive_window(dialog)
+    finally:
+        dialog.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, was_dont_show)
+    if admitted:
         return True
     logging.getLogger(__name__).warning("CAPTURE-PROTECTION-STARTUP-UNCONFIRMED")
     return False
@@ -304,7 +355,8 @@ def _run_desktop_launch() -> int:
     context = multiprocessing.get_context("spawn")
     session_ended = context.RawValue("b", False)
     candidate_mute_intent = context.RawValue("b", False)
-    return run_gui_guardian(_desktop, paths, session_ended, candidate_mute_intent,
+    desktop_seen = context.RawValue("b", False)
+    return run_gui_guardian(_desktop, paths, session_ended, candidate_mute_intent, desktop_seen,
                             on_user_exit=lambda result, stop: write_user_exit_report(paths.logs, result, stop),
                             reports_service_cleanup=True, diagnostic_logs=paths.logs,
                             max_reopens=guardian_settings.guardian_max_reopens)

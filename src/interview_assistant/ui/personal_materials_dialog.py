@@ -7,22 +7,54 @@ from concurrent.futures import Future
 from pathlib import Path
 from threading import Event
 
-from PySide6.QtCore import QRunnable, QThreadPool, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QRunnable, Qt, QThreadPool, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel, QLineEdit,
-    QPlainTextEdit, QPushButton, QVBoxLayout, QWidget,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPlainTextEdit,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ..answer_preferences import AnswerExpressionPreferences
 from ..knowledge.context_pack import ContextPackError
 from ..knowledge.fact_review import FACT_KINDS
-from ..knowledge.material_versions import MaterialVersionCleanupError, MaterialVersionPublicationError
+from ..knowledge.material_versions import (
+    MaterialVersionCleanupError,
+    MaterialVersionPublicationError,
+)
 from ..knowledge.pack_provenance import read_reference
 from ..knowledge.personal_materials import MaterialVersionPreviewError, PersonalMaterials
 from ..knowledge.project_registry import PackRegistryError
 from .capture_protection import choose_sensitive_path
 from .dialog_geometry import ActionRows, FittedTextView, WorkAreaDialog, scroll_dialog_body
+from .settings_controls import settings_note
+
+
+def _release_worker_frames(error: Exception) -> None:
+    # A receipt may outlive its view. Keep the error types and cleanup evidence,
+    # but drop worker frames holding captured pixels or a prepared retriever.
+    pending: list[BaseException | None] = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        current.__traceback__ = None
+        pending.extend((current.__cause__, current.__context__))
+        if isinstance(current, BaseExceptionGroup):
+            pending.extend(current.exceptions)
+        elif isinstance(current, MaterialVersionCleanupError):
+            pending.extend((current.operation_error, current.cleanup_error))
+        elif isinstance(current, MaterialVersionPublicationError):
+            pending.append(current.operation_error)
 
 
 class _LocalOperation(QRunnable):
@@ -32,6 +64,18 @@ class _LocalOperation(QRunnable):
         self.signal = signal
         self.completion = completion
         self.retain_value = retain_value
+
+    def start(self):
+        """Complete the normal receipt even when Qt cannot queue the runnable."""
+        try:
+            QThreadPool.globalInstance().start(self)
+            return
+        except RuntimeError:
+            # Neither the original exception nor its frames belong in a UI receipt.
+            failure = RuntimeError("无法启动本地操作，请重试。")
+        if self.completion is not None:
+            self.completion.set_result((None, failure))
+        self._notify(None, failure)
 
     @Slot()
     def run(self):
@@ -46,9 +90,14 @@ class _LocalOperation(QRunnable):
             if self.completion is not None:
                 # The desktop can observe terminal file work even after the
                 # settings dialog and its queued signal receiver disappear.
+                if failure is not None:
+                    _release_worker_frames(failure)
                 self.completion.set_result((result if self.retain_value else None, failure))
+        self._notify(result, failure)
+
+    def _notify(self, result, failure):
         try:
-            self.signal.emit(result, str(failure)[:480] if failure is not None else "")
+            self.signal.emit(result, (str(failure)[:480] or "资料操作未完成。") if failure is not None else "")
         except RuntimeError:
             # A listening-session END can dismiss the original source window.
             pass
@@ -178,11 +227,7 @@ class ProjectSelectionPreview(WorkAreaDialog):
                             if before is not None and not stop.is_set() else None)
                 return value, previous
 
-        try:
-            QThreadPool.globalInstance().start(_LocalOperation(preview, self._finished, completion=completion))
-        except RuntimeError as error:
-            completion.set_result((None, error))
-            self._show_verified(None, "project_preview_unavailable")
+        _LocalOperation(preview, self._finished, completion=completion).start()
 
     @Slot(object, str)
     def _show_verified(self, value, error):
@@ -191,7 +236,7 @@ class ProjectSelectionPreview(WorkAreaDialog):
         if error or value is None:
             self.status.setText("资料校验未通过。请核对该项目的资料包后重试。")
             self.details.setPlainText(error)
-            self.fit_content_height()
+            self.queue_content_fit()
             return
         value, previous = value
         if value.project_id != self._project_id:
@@ -203,7 +248,7 @@ class ProjectSelectionPreview(WorkAreaDialog):
         self.details.setPlainText("\n\n".join(part for part in (delta, preferences, _preview_text(value)) if part))
         self.status.setText("已核对当前版本。确认后将在下次开场使用此项目。" + _review_notice(value))
         self.confirm_button.setEnabled(True)
-        self.fit_content_height()
+        self.queue_content_fit()
 
 
 class PersonalMaterialsDialog(WorkAreaDialog):
@@ -219,6 +264,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         self.hotwords_for_project = hotwords_for_project
         self.preview = None
         self._pending = None
+        self._read_only = self._close_after_write = False
         self._stop_requested = Event()
         self._operation: Future[tuple[object, Exception | None]] | None = None
         self._other_cleanup_unconfirmed = False
@@ -246,13 +292,17 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         self.keep.setCurrentIndex(self.keep.findData(3))
         self.keep.setEnabled(paths.portable)
         form.addRow("预览项目", self.project)
-        form.addRow("此操作保留版本数", self.keep)
+        form.addRow("目标保留版本数", self.keep)
+        self.keep.setAccessibleName("目标保留版本数")
+        self.keep.setToolTip("当前版、上次可用版和待试用版优先保留，实际数量可能超过目标。")
+        if paths.portable:
+            form.addRow(settings_note(self.keep.toolTip()))
         layout.addLayout(form)
         actions = ActionRows(fill_width=True)
         self.import_button = QPushButton("导入到试用区")
         self.current_button = QPushButton("预览当前版")
         self.staged_button = QPushButton("预览待试用版")
-        self.activate_button = QPushButton("确认启用本版")
+        self.activate_button = QPushButton("立即启用这版资料")
         self.rollback_button = QPushButton("回退上次可用版")
         self.retirement_button = QPushButton("重试清理退役版本")
         for button in (self.import_button, self.current_button, self.staged_button,
@@ -260,9 +310,13 @@ class PersonalMaterialsDialog(WorkAreaDialog):
             actions.addWidget(button)
         layout.addLayout(actions)
         layout.addWidget(self.retirement_button)
-        self.choose_button = QPushButton("选择这个项目")
+        self.choose_button = QPushButton("选为下次项目")
+        self.choose_button.setAccessibleName("选为下次项目，返回设置保存")
         self.choose_button.clicked.connect(self._choose)
-        layout.addWidget(self.choose_button)
+        choice = ActionRows(fill_width=True)
+        choice.addWidget(self.choose_button)
+        choice.addWidget(settings_note("返回设置保存后生效。"))
+        layout.addLayout(choice)
         self.status = QLabel()
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
@@ -272,11 +326,13 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         check_row = ActionRows(fill_width=True)
         self.question = QLineEdit()
         self.question.setMaxLength(4096)
-        self.question.setPlaceholderText("留空运行包内样例，也可输入一个本地自检问题")
-        self.check_button = QPushButton("运行本地自检")
+        self.question.setPlaceholderText("输入问题，留空测试包内样例")
+        self.check_button = QPushButton("测试资料命中")
+        self.check_button.setToolTip("只检查本地固定稿和资料命中，不联网生成答案。")
         check_row.addWidget(self.question)
         check_row.addWidget(self.check_button)
         layout.addLayout(check_row)
+        layout.addWidget(settings_note(self.check_button.toolTip()))
         self.results = FittedTextView(self, collapse_empty=True)
         layout.addWidget(self.results)
         self.source_button = QPushButton("打开当前资料位置")
@@ -316,8 +372,15 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         open_project_pack_guide(self, self._admit_popup, self.status.setText)
 
     def reject(self):
-        if self._pending is None:
-            super().reject()
+        if self._pending is not None:
+            if not self._read_only:
+                # A committed change must still refresh its parent. Keep a
+                # failed write visible, even when a close was requested.
+                self._close_after_write = True
+                self.status.setText("正在完成资料操作，成功后自动关闭。")
+                return
+            self.request_stop()
+        super().reject()
 
     def request_stop(self) -> None:
         self._stop_requested.set()
@@ -416,19 +479,15 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         completion: Future[tuple[object, Exception | None]] = Future()
         self._operation = completion
         self._pending = callback
+        self._read_only = read_only
         self._retrying_retirement = retry_retirement
         self._checking_retirement_directory = check_retirement_directory
         self._set_buttons()
         self.status.setText("正在核对本地资料…")
-        self.fit_content_height()
-        try:
-            QThreadPool.globalInstance().start(_LocalOperation(
-                lambda: None if stop.is_set() else operation(), self._finished, completion=completion))
-        except RuntimeError:
-            self._operation = self._pending = None
-            self._retrying_retirement = self._checking_retirement_directory = False
-            self._set_buttons()
-            self.status.setText("无法启动本地资料操作，请重试。")
+        self.queue_content_fit()
+        _LocalOperation(
+            lambda: None if stop.is_set() else operation(), self._finished, completion=completion,
+            retain_value=not read_only or check_retirement_directory).start()
 
     @Slot(object, str)
     def _receive(self, value, error):
@@ -440,6 +499,7 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         self._operation = None
         self._retrying_retirement = self._checking_retirement_directory = False
         callback, self._pending = self._pending, None
+        close = self._close_after_write
         if error:
             publication = (failure.publication if isinstance(
                 failure, (MaterialVersionCleanupError, MaterialVersionPublicationError)) else None)
@@ -465,10 +525,15 @@ class PersonalMaterialsDialog(WorkAreaDialog):
         elif callback is not None and not self._stop_requested.is_set():
             callback(value)
         self._set_buttons()
-        self.fit_content_height()
+        self._close_after_write = False
+        if close and not error and self._pending is None and self.stop_status() == "closed":
+            super().reject()
+        else:
+            self.queue_content_fit()
 
     def _show_preview(self, staged, value, previous=None):
         self.preview = staged, value
+        self.results.clear()
         status = "已核对待试用版本。" if staged else "已核对当前版本。"
         status += _review_notice(value)
         if value.rollback_error:
@@ -535,12 +600,12 @@ class PersonalMaterialsDialog(WorkAreaDialog):
             value, previous = item
             self._list_projects(value.project_id)
             self._show_preview(True, value, previous)
-            self.results.clear()
 
         self._run(stage, imported)
 
     def _selected(self, value):
         self._show_preview(False, value)
+        self.status.setText("这版资料已生效。切换项目请返回设置保存。" + self.status.text())
         self.project_activated.emit(value.project_id)
 
     def _choose(self):
@@ -578,17 +643,25 @@ class PersonalMaterialsDialog(WorkAreaDialog):
             self._run(self.service.pending_retirements, directory_checked,
                       read_only=True, check_retirement_directory=True)
         elif project_id in self._retirement_projects:
+            def retired(_remaining):
+                if not self._close_after_write:
+                    self._preview(False)
+
             self._run(lambda: self.service.retry_retirement(project_id, cancelled=self._stop_requested.is_set),
-                      lambda _remaining: self._preview(False), retry_retirement=True)
+                      retired, retry_retirement=True)
 
     def _self_check(self):
-        if self.preview is None:
+        selected = self.preview
+        if selected is None or self._pending is not None:
             return
-        staged, preview = self.preview
+        staged, preview = selected
         question = self.question.text()
+        self.results.clear()
 
         def report(results):
-            self.status.setText("仅运行本地固定稿路由与资料检索")
+            if self.preview is not selected:
+                return
+            self.status.setText("本地资料命中测试完成。")
             if not results:
                 self.results.setPlainText("本包未声明样例，可输入一个问题运行检查。")
                 return
@@ -599,10 +672,9 @@ class PersonalMaterialsDialog(WorkAreaDialog):
                 f"参与检索的别名 {'、'.join(result.alias_anchors) or '无'}"
                 for result in results))
 
-        self._run(lambda: asyncio.run(self.service.self_check(preview.project_id, staged=staged,
-                                                             question=question,
-                                                             cancelled=self._stop_requested.is_set)),
-                  report, read_only=True)
+        self._run(lambda: asyncio.run(self.service.self_check(
+            preview.project_id, staged=staged, question=question, cancelled=self._stop_requested.is_set,
+            expected_identity=(preview.epoch, preview.fingerprint))), report, read_only=True)
 
 
 class AnswerSourcesDialog(WorkAreaDialog):
@@ -665,13 +737,8 @@ class AnswerSourcesDialog(WorkAreaDialog):
                 if not revoked.is_set() and not stop_requested.is_set():
                     return read_reference(paths, data["project_id"], data["pack_epoch"], kind, reference_id)
 
-            try:
-                # The close receipt need not retain the source text after the view goes away.
-                QThreadPool.globalInstance().start(_LocalOperation(
-                    operation, self._finished, completion=completion, retain_value=False))
-            except RuntimeError as error:
-                completion.set_result((None, error))
-                self._receive(None, "无法启动资料原文读取，请重试。")
+            # The close receipt need not retain the source text after the view goes away.
+            _LocalOperation(operation, self._finished, completion=completion, retain_value=False).start()
 
         self._open.clicked.connect(open_text)
         layout.addWidget(self._open)

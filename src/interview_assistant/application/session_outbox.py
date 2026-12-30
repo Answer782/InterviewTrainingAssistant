@@ -36,6 +36,7 @@ class SessionOutbox:
         self._discarded_on_stop = False
         self._failure = None
         self._closed = False
+        self._close_confirmed = False
         self.delivery_complete = False
         self._writer = threading.Thread(target=self._write, name="session-desktop-outbox", daemon=True)
         self._writer.start()
@@ -235,6 +236,8 @@ class SessionOutbox:
         the parent Job deadline remains authoritative for a stuck native call.
         """
         with self._condition:
+            if self._close_confirmed:
+                return
             # Pending observations are expendable. An already active send
             # remains subject to the actual pipe close and writer join.
             self._accept_diagnostics = False
@@ -265,9 +268,21 @@ class SessionOutbox:
             self._queue.clear()
             self._progress = None
             self._condition.notify_all()
-        self.connection.close()
+        close_error = None
+        try:
+            self.connection.close()
+        except BaseException as error:
+            # Native close is the cancellation edge for an active send. Keep
+            # its original failure, but still perform the writer join below.
+            close_error = error
         self._writer.join(0.5)
         if self._writer.is_alive():
-            raise RuntimeError("SESSION-IPC-CLOSE-UNCONFIRMED")
+            error = RuntimeError("SESSION-IPC-CLOSE-UNCONFIRMED")
+            raise error from close_error
         if ports_unconfirmed:
-            raise RuntimeError("SESSION-IPC-PORT-REGISTRATION-UNCONFIRMED")
+            error = RuntimeError("SESSION-IPC-PORT-REGISTRATION-UNCONFIRMED")
+            raise error from close_error
+        if close_error is not None:
+            raise close_error
+        with self._condition:
+            self._close_confirmed = True

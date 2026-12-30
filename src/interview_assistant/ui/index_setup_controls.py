@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
 )
 
 from .dialog_geometry import ActionRows, ReadableColumn
+from .settings_controls import SettingsComboBox
 from .theme import refresh_widget_property
 
 
@@ -92,9 +93,9 @@ def step_button(text, name, spin, step):
     button = QPushButton(text)
     button.setProperty("timeStep", True)
     button.setFixedWidth(30)
-    button.setAccessibleName(f"{name}{spin.accessibleName()} 0.1 秒")
+    button.setAccessibleName(f"{name}{spin.accessibleName()} {spin.singleStep():g} 秒")
     button.setAutoDefault(False)
-    button.clicked.connect(step)
+    button.clicked.connect(lambda: step())
     return button
 
 
@@ -115,9 +116,9 @@ class IndexResultLabel(QLabel):
 
     def show_timing(self, text, seconds, target, *, can_increase=False):
         if seconds is None or seconds > round(target * 1.1, 3):
-            self.setText(text + "。可以降低字数上限。", state="danger")
+            self.setText(text + "。可以降低选材字数。", state="danger")
         elif seconds < round(target * 0.9, 3):
-            self.setText(text + ("。可以略微增加字数上限。" if can_increase else "。"), state="success")
+            self.setText(text + ("。可以略微增加选材字数。" if can_increase else "。"), state="success")
         else:
             self.setText(text + "。")
 
@@ -174,24 +175,42 @@ class IndexSetupPanel(QWidget):
 
     def add_index_actions(self, on_action, option=None):
         row = ActionRows(fill_width=True)
-        self.index_button = QPushButton("一键建立索引")
-        self._index_action = "all"
+        self.index_scope = SettingsComboBox()
+        self.index_scope.setAccessibleName("建立索引的项目范围")
+        self.index_scope.setToolTip("默认只建立设置页当前所选项目的索引。全部项目会优先处理所选项目。")
+        self.index_scope.addItem("当前项目", "current")
+        self.index_scope.addItem("全部项目", "all")
+        self.index_button = QPushButton("建立索引")
+        self._index_action = "build"
         self.index_button.clicked.connect(lambda: on_action(self._index_action))
-        test = QPushButton("测试当前字数")
+        test = QPushButton("测试选材耗时")
         test.clicked.connect(lambda: on_action("test"))
-        recommend = QPushButton("检测并应用推荐值")
+        recommend = QPushButton("测速并填入建议值")
         recommend.clicked.connect(lambda: on_action("recommend"))
-        for widget in (self.index_button, test, recommend):
+        for widget in (self.index_scope, self.index_button, test, recommend):
             row.addWidget(widget)
         if option is not None:
             row.addWidget(option)
         self.layout_column.addLayout(row)
         return test, recommend
 
+    def selected_projects(self):
+        current = self.dialog.project.currentData()
+        if not current or current not in dict(self.window.project_options):
+            return ()
+        if self.index_scope.currentData() == "all":
+            return tuple(project for project, _ in self.window.project_options)
+        return (current,)
+
     def set_index_action(self, *, indexing, stopping, can_prepare, can_cancel=True):
-        self._index_action = "cancel" if indexing or stopping else "all"
-        label = "正在终止索引…" if stopping else "终止建立索引" if indexing else "一键建立索引"
-        self.index_button.setText(label)
+        self._index_action = "cancel" if indexing or stopping else "build"
+        label = "正在终止索引…" if stopping else "终止建立索引" if indexing else "建立索引"
+        if label != self.index_button.text():
+            self.index_button.setText(label)
+        # A reopened dialog starts with the default scope, which need not
+        # match a running batch. Only offer the scope for the next build.
+        self.index_scope.setVisible(not (indexing or stopping))
+        self.index_scope.setEnabled(can_prepare and not (indexing or stopping))
         self.index_button.setEnabled(not stopping and (can_cancel if indexing else can_prepare))
 
     @staticmethod

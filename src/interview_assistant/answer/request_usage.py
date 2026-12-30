@@ -52,7 +52,9 @@ class UsageTotals:
             row = self._rows.setdefault(category, {})
             for key, delta in changes.items():
                 row[key] = min(_MAX, row.get(key, 0) + delta)
-            self._estimated += changes.get("price_units", 0)
+            increment = changes.get("price_units", 0)
+            if type(increment) is int and increment > 0:
+                self._estimated = min(_MAX, self._estimated + increment)
 
     @property
     def estimated_units(self):

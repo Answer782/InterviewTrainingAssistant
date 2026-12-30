@@ -100,8 +100,23 @@ class CloudAsrTask:
             except Exception as close_error:
                 error.add_note("ASR open rollback: " + type(close_error).__name__)
             raise
-        except CloudAsrError:
-            await self.close()
+        except CloudAsrError as original_error:
+            try:
+                await self.close()
+            except BaseException as close_error:  # noqa: BLE001 - preserve the original open failure
+                # When startup timed out and the same socket could not be
+                # confirmed closed, resource retirement is the actionable
+                # failure. Keep the startup timeout as its causal context so
+                # diagnostics retain both facts without claiming a clean
+                # rollback.
+                if (isinstance(close_error, CloudAsrError)
+                        and close_error.code == "ASR-CLOSE-UNCONFIRMED"
+                        and original_error.code == "ASR-START-NOT-CONFIRMED"):
+                    raise close_error from original_error
+                # The transport failure is the causal result.  Cleanup is a
+                # separate receipt and must not replace it with a timeout or
+                # cancellation exception.
+                original_error.add_note("ASR open cleanup: " + type(close_error).__name__)
             raise
 
     def _record_open_failure(self, error: CloudAsrError) -> None:
@@ -161,7 +176,6 @@ class CloudAsrTask:
         # The original opening operation owns a socket returned after its
         # close observer timed out too. It must never send or lose that socket.
         if self._closed:
-            await self._close_socket(self._socket)
             return
         if self._stop_requested():
             raise asyncio.CancelledError
@@ -170,7 +184,14 @@ class CloudAsrTask:
             self._require_open()
         self._key = ""
         self.opened_ns = time.monotonic_ns()
-        await self._send_socket(json.dumps(self.config.run_task(self.task_id)))
+        # The initial run-task must share the send lane with close.  This
+        # prevents a close request from racing between the final closed check
+        # and the first write, while still letting close interrupt a connector
+        # that has not reached this point yet.
+        async with self._send_lock:
+            if self._closed or self._stop_requested():
+                return
+            await self._send_socket(json.dumps(self.config.run_task(self.task_id)))
         if self._closed:
             return
         self._start_confirm_deadline = asyncio.get_running_loop().time() + _START_CONFIRM_TIMEOUT_SECONDS
@@ -391,14 +412,34 @@ class CloudAsrTask:
     async def close(self) -> None:
         self._key = ""
         if self._close_task is None:
+            # A cancellation-resistant connector can hand us its socket on the
+            # next loop turn, before the close owner starts. Revoke the remote
+            # run-task synchronously. The original owner still joins the
+            # opening and checks the single socket release receipt.
+            self._closed = True
             self._close_task = asyncio.create_task(self._close_owned(), name="cloud-asr-close")
+        owner = self._close_task
         # One actual close owns its receipt. A cancelled waiter or later call
         # cannot hide the original failure by calling the socket a second time.
-        await asyncio.shield(self._close_task)
+        try:
+            await asyncio.shield(owner)
+        except BaseException:
+            # A timed-out owner deliberately keeps its underlying socket close
+            # operations alive. Never clear the owner while those operations
+            # are running. Once every old operation has finished, clear it so
+            # the *next* explicit close call can retry the same socket. Keeping
+            # the retry on a later call preserves the existing close receipt
+            # contract and prevents a failed call from issuing two close pairs.
+            if (owner is not None and owner.done()
+                    and not self.close_confirmed and self._close_task is owner
+                    and not any(not operation.done() for operation in self._close_operations)):
+                self._close_task = None
+                if not self._socket_close_confirmed:
+                    self._socket_close_attempted = False
+            raise
 
     async def _close_owned(self) -> None:
         self._observe_task("close_requested")
-        self._closed = True
         self._on_failure = None
         # Wake a startup observer even if its receiver was cancelled before
         # first execution. The decoder/closed checks still reject startup.
@@ -408,7 +449,9 @@ class CloudAsrTask:
         if self._receiver is not None and not self._receiver.done():
             self._receiver.cancel()
         if self._socket is not None and not self._socket_close_attempted:
-            await self._close_socket(self._socket)
+            async with self._send_lock:
+                if self._socket is not None and not self._socket_close_attempted:
+                    await self._close_socket(self._socket)
         opening_confirmed = True
         if self._opening_task is not None:
             done, _pending = await asyncio.wait(
@@ -424,7 +467,9 @@ class CloudAsrTask:
         socket_confirmed = True
         if socket is not None:
             if not self._socket_close_attempted:
-                await self._close_socket(socket)
+                async with self._send_lock:
+                    if not self._socket_close_attempted:
+                        await self._close_socket(socket)
             socket_confirmed = self._socket_close_confirmed
         receiver_confirmed = True
         if receiver is not None:

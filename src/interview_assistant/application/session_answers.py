@@ -8,6 +8,7 @@ a successor while that iterator is still closing. It writes no SQL or ACKs.
 from __future__ import annotations
 
 import asyncio
+import traceback
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from uuid import uuid4
@@ -23,6 +24,7 @@ from ..answer.deepseek_provider import (
     DeepSeekFullPackPreparationRejected,
     DeepSeekProviderUnavailable,
 )
+from ..answer.standby import StandbyDispatchSuperseded, StandbyResume
 from ..domain import (
     AnswerDelta,
     AnswerRequest,
@@ -53,7 +55,10 @@ class SessionAnswers:
                  on_result: Callable[[AnswerResult], None] | None = None,
                  on_retry: Callable[[AnswerRequest], None] | None = None,
                  on_dispatch: Callable[[AnswerRequest], None] | None = None,
+                 on_standby: Callable[[AnswerRequest, bool], None] | None = None,
                  prepare_attempt: Callable[[AnswerRequest], AnswerRequest] | None = None,
+                  dispatch_blocked: Callable[[AnswerRequest], bool] | None = None,
+                  wait_dispatch: Callable[[AnswerRequest], Awaitable[None]] | None = None,
                  broaden_full_pack: Callable[[AnswerRequest], Awaitable[AnswerRequest]] | None = None,
                  retry_failed: bool = True,
                  stop_requested: Callable[[], bool] | None = None) -> None:
@@ -65,7 +70,10 @@ class SessionAnswers:
         self.on_result = on_result
         self.on_retry = on_retry
         self._on_dispatch = on_dispatch
+        self._on_standby = on_standby
         self._prepare_attempt = prepare_attempt
+        self._dispatch_blocked = dispatch_blocked
+        self._wait_dispatch = wait_dispatch
         self._broaden_full_pack = broaden_full_pack
         self.retry_failed = retry_failed
         self._stop_requested = stop_requested
@@ -187,12 +195,22 @@ class SessionAnswers:
                     # topic and spoken projections can each also be withdrawn.
                     # None of these unsent replacements spends a paid retry.
                     history_rebuilt = False
+                    standby_resume = None
                     preparations = 5 if request.full_pack_material and self._broaden_full_pack is not None else 4
-                    for _ in range(preparations):
+                    while preparations:
+                        if self._wait_dispatch is not None:
+                            await self._wait_dispatch(request)
+                        if not self._current(request, cancel):
+                            raise asyncio.CancelledError("session_answer_retired")
+                        preparations -= 1
                         if self._prepare_attempt is not None:
                             physical = self._prepare_attempt(physical)
+                            if attempt == 0:
+                                # Preserve the actual first-send speech projection
+                                # on retry, including any retired microphone preview.
+                                prepared = physical
                         try:
-                            result = await self._consume(request, physical, cancel)
+                            result = await self._consume(request, physical, cancel, standby_resume=standby_resume)
                         except DeepSeekFullPackPreparationRejected:
                             if not self._current(request, cancel):
                                 raise asyncio.CancelledError("session_answer_retired") from None
@@ -205,6 +223,15 @@ class SessionAnswers:
                         except DeepSeekDispatchSuperseded as error:
                             if not self._current(request, cancel):
                                 raise asyncio.CancelledError("session_answer_retired") from error
+                            if isinstance(error, StandbyDispatchSuperseded):
+                                # Keep this decision local to this exact answer attempt.
+                                standby_resume = error.resume
+                            if (self._dispatch_blocked is not None and self._wait_dispatch is not None
+                                    and self._dispatch_blocked(request)):
+                                # Waiting for a lane to recover never spends
+                                # the history/topic rebuild or paid retry budget.
+                                preparations += 1
+                                continue
                             if error.history_changed:
                                 if history_rebuilt:
                                     result = self._failure(request, "dispatch_superseded")
@@ -216,7 +243,8 @@ class SessionAnswers:
                         result = self._failure(request, "dispatch_superseded")
                     if not self._current(request, cancel):
                         break
-                    if (attempt == 0 and self.retry_failed and result.status is AnswerStatus.FAILED
+                    if (attempt == 0 and standby_resume is None and self.retry_failed
+                            and result.status is AnswerStatus.FAILED
                             and result.retryable and self.memory.answer_retry_available(
                                 self.scope, request.question_id, request.question_revision, str(request.answer_id))):
                         self._notify(self.on_retry, request)
@@ -234,7 +262,16 @@ class SessionAnswers:
                     self._notify(self.on_result, result)
                     break
             except asyncio.CancelledError:
-                pass
+                # Replacement/STOP revokes the owner first. A provider can also
+                # cancel its own child; in that case there is no successor to
+                # clear the streaming state for us.
+                if self._current(request, cancel):
+                    if self.memory.complete_answer(
+                            self.scope, request.question_id, request.question_revision, str(request.answer_id),
+                            status=AnswerStatus.CANCELLED):
+                        self._notify(self.on_result, AnswerResult(
+                            request.answer_id, AnswerStatus.CANCELLED, "", "",
+                            question_revision=request.question_revision))
             finally:
                 self._running = None
                 # Each replacement can interrupt its own provider await once;
@@ -243,10 +280,13 @@ class SessionAnswers:
                 while task.cancelling():
                     task.uncancel()
             if self._request is request:
+                # A result callback can already have submitted the next batch.
+                if request.image_attachments:
+                    self._request = self._cancel = None
                 break
 
     async def _consume(self, request: AnswerRequest, physical: AnswerRequest,
-                       cancel: CancellationToken) -> AnswerResult:
+                       cancel: CancellationToken, *, standby_resume: StandbyResume | None = None) -> AnswerResult:
         committed: tuple[CompletedConversationTurn, AnswerResult] | None = None
 
         async def before_commit(turn: CompletedConversationTurn, result: AnswerResult) -> None:
@@ -285,7 +325,7 @@ class SessionAnswers:
             committed = (turn, result)
 
         observing_dispatch = True
-        dispatched = False
+        dispatched = standby_resume is not None  # Keep the first physical dispatch clock.
 
         def native_dispatch() -> None:
             nonlocal dispatched
@@ -296,13 +336,28 @@ class SessionAnswers:
         def check_dispatch(_wire_request: AnswerRequest) -> None:
             if not self._current(request, cancel):
                 raise asyncio.CancelledError("session_answer_retired")
+            if self._dispatch_blocked is not None and self._dispatch_blocked(request):
+                raise DeepSeekDispatchSuperseded()
             # The scene can revoke spoken context or an automatic topic
             # while the provider waits to send this prepared payload.
             if self._prepare_attempt is not None and self._prepare_attempt(physical) is not physical:
                 raise DeepSeekDispatchSuperseded()
+            # A projection callback can retire this owner while returning the same request.
+            if not self._current(request, cancel):
+                raise asyncio.CancelledError("session_answer_retired")
+
+        def observe_route(mark: str) -> None:
+            if (mark in ("answer_standby_timeout_at", "answer_standby_unavailable_at", "answer_standby_locked_at")
+                    and observing_dispatch and self._current(request, cancel)):
+                self._on_standby(request, mark == "answer_standby_timeout_at")
 
         dispatch_hooks = {}
         if isinstance(self.provider, DeepSeekAnswerProvider):
+            if standby_resume is not None:
+                dispatch_hooks["standby_resume"] = standby_resume
+            if (self._on_standby is not None and getattr(self.provider, "standby_enabled", False)
+                    and not physical.image_attachments):
+                dispatch_hooks["timeline_callback"] = observe_route
             if self._on_dispatch is not None or self._broaden_full_pack is not None:
                 dispatch_hooks["on_native_request_dispatch"] = native_dispatch
             if self._prepare_attempt is not None or self._stop_requested is not None:
@@ -336,6 +391,12 @@ class SessionAnswers:
                     if item.status is AnswerStatus.COMPLETE and committed is None:
                         terminal = self._failure(request, "normal_completion_missing")
                     break
+        except asyncio.CancelledError:
+            if committed is None or not self._current(request, cancel):
+                raise
+            # A completed turn already passed the atomic commit gate. If a
+            # provider child is cancelled before yielding its terminal event,
+            # use the exact stored result instead of leaving the UI streaming.
         except DeepSeekDispatchSuperseded:
             raise
         except DeepSeekFullPackPreparationRejected as error:
@@ -350,6 +411,12 @@ class SessionAnswers:
             if isinstance(error, (DeepSeekApiUnavailable, DeepSeekProviderUnavailable)):
                 terminal = self._failure(request, error.code, retryable=error.retryable,
                                          response_byte_limit=error.response_byte_limit)
+                if physical.image_attachments or isinstance(error.__cause__, DeepSeekApiUnavailable):
+                    # Finished frames can retain the entire text pack or PNG
+                    # after the provider error has been converted to a result.
+                    traceback.clear_frames(error.__traceback__)
+                    if error.__cause__ is not None and error.__cause__.__traceback__ is not None:
+                        traceback.clear_frames(error.__cause__.__traceback__)
             else:
                 terminal = self._failure(request, "provider_failed",
                                          retryable=isinstance(error, (ConnectionError, TimeoutError)))

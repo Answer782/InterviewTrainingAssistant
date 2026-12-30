@@ -1,7 +1,8 @@
-"""Two disposable capture/ASR lanes inside the isolated session worker.
+"""Two capture/ASR lanes inside the isolated session worker.
 
-No replay, recovery recording, device substitution across roles or answer
-requests live here. The outer process owner enforces the two-second STOP.
+Short ASR outages retain a bounded FIFO from the still-open native recorder so
+the replacement recognition task can replay verified frames. The outer process
+owner still enforces the two-second STOP and owns process-level recovery.
 """
 from __future__ import annotations
 
@@ -9,15 +10,22 @@ import asyncio
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from enum import Enum, IntFlag
+from enum import Enum
+from math import ceil, isfinite
 from threading import Lock
 from time import monotonic, monotonic_ns, perf_counter_ns
 from uuid import uuid4
 
 import numpy as np
 
-from ..asr.cloud_protocol import CloudAsrConfig, CloudAsrError, current_pack_hints, project_language_hints
-from ..asr.cloud_transport import ESTABLISHED_ASR_CLOSE_BUDGET_SECONDS, CloudAsrTask
+from ..asr.cloud_protocol import (
+    CloudAsrConfig,
+    CloudAsrError,
+    current_pack_hints,
+    project_language_hints,
+)
+from ..asr.cloud_transport import CloudAsrTask
+from ..audio.buffer_limits import MAX_BUFFER_SECONDS
 from ..audio.device_selection import resolve_audio_device_selection
 from ..audio.endpoint_microphone import (
     MicrophoneEndpointUnavailable,
@@ -27,38 +35,33 @@ from ..audio.fallbacks import LoopbackEndpointUnavailable, SoundCardLoopbackSour
 from ..audio.preprocess import AudioPreprocessor, NonFiniteAudioError
 from ..audio.soundcard_helper import CaptureStopReceipt
 from ..audio.types import AudioDevice, AudioFrame
+from ..audio.recovery import ASR_RATE, AudioWindow, NS, SentAudio
 from ..domain import CancellationToken
 from ..session.speaker_transcripts import ConfirmedTranscript, TranscriptSpeaker
-from .process_lifecycle import (
-    RECENT_ASR_PROGRESS_SECONDS,
-    WorkerFault,
-    remember_audio_device_loss,
-    remember_worker_failure,
-    worker_reopen_delay,
-)
+from .process_lifecycle import remember_audio_device_loss, remember_worker_failure
 
-# Native capture and the established ASR task close in parallel. Reserve the
-# cloud close envelope plus time to join the sender and settle local ownership.
-_LANE_RECOVERY_CLOSE_TIMEOUT_SECONDS = ESTABLISHED_ASR_CLOSE_BUDGET_SECONDS + 2.0
 # Resume can spend up to 10s enumerating twice, 25s starting recognition,
 # and 5s opening the original recorder. Leave room for local handoffs.
 _LANE_OPEN_TIMEOUT_SECONDS = 45.0
 _RECENT_SOUND_SECONDS = 1.5
 _SOUND_PEAK = 0.01
-_FRAME_CAPACITY = 50
-# The two production sources each deliver one 20 ms block. Bound the
-# in-memory opening to the 25 s ASR startup and 5 s recorder open budgets.
-_OPENING_FRAME_CAPACITY = 30 * 50
-_NATIVE_GAP_REARM_SAMPLES = 2 * 16_000
-_RECENT_SENT_PCM_NS = 2_000_000_000
-_NATIVE_GAP_REPEAT_DELAY_SECONDS = 2.0
-_ASR_ESTABLISHED_CONNECTION_MS = 60_000
+_LIVE_NS = NS
+# Keep automatic questions waiting briefly if live input is still behind.
+_MAX_CATCHUP_SECONDS = 2.0
+# Both live recorders emit idle callbacks even without a hardware packet.
+# A stalled native read is distinct from silence or a slow cloud write.
+_CALLBACK_TIMEOUT_NS = 5 * NS
+_OPENING_NS = 30 * NS
+_RETRY_MIN_SECONDS = 0.15
+_RETRY_MAX_SECONDS = 30.0
 
 
-class _LaneRecovery(IntFlag):
-    ORDINARY = 1
-    INTERVIEWER_NATIVE_GAP = 2
-    CANDIDATE_NATIVE_GAP = 4
+def _capture_released(receipt):
+    if not isinstance(receipt, CaptureStopReceipt):
+        return True  # In-process adapters may raise on failure and return None on success.
+    return (receipt.owner_close_confirmed and receipt.process_exit_confirmed
+            and receipt.reader_exit_confirmed is not False and receipt.parent_handles_closed is not False
+            and not receipt.unconfirmed_parent_handles and receipt.outcome != "failed")
 
 
 class _CaptureCancellation(CancellationToken):
@@ -76,6 +79,7 @@ class _Onset:
     start_ns: int
     generation: int
     pending_sample: int | None = None
+    begin_sample: int = 0
 
 
 @dataclass
@@ -83,36 +87,61 @@ class _Lane:
     speaker: TranscriptSpeaker
     source: object
     task: object = None
-    queue: deque[AudioFrame] = field(default_factory=deque)
-    frame_limit: int = _FRAME_CAPACITY
+    queue: AudioWindow = field(default_factory=AudioWindow)
+    unconfirmed: AudioWindow = field(default_factory=AudioWindow)
+    live_limit_ns: int = _LIVE_NS
+    replay_remaining: int = 0
+    replay_pauses: deque[int] = field(default_factory=deque)
+    catchup_timer: asyncio.TimerHandle | None = None
+    source_closing: asyncio.Task | None = None
     first_pcm_origin_ns: int | None = None
     first_pcm_ms: int | None = None
     frame_lock: Lock = field(default_factory=Lock)
     frame_ready: asyncio.Event = field(default_factory=asyncio.Event)
     wake_pending: bool = False
     overflowed: bool = False
-    clocks: deque[tuple[int, int, int, int, int]] = field(default_factory=lambda: deque(maxlen=4096))
+    clocks: deque[tuple[int, int, int, int, int]] = field(default_factory=lambda: deque(maxlen=16_384))
     onsets: dict[str, _Onset] = field(default_factory=dict)
     samples: int = 0
-    capture_generation_start_sample: int = 0
     last_pcm_captured_at_ns: int | None = None
-    native_early_retry_used: bool = False
     native_gap_suspended: bool = False
     capture_id: str = field(default_factory=lambda: uuid4().hex)
     generation: int = 0
     accepting: bool = False
     cancel: CancellationToken = field(default_factory=CancellationToken)
     closing: asyncio.Task | None = None
+    # A lane can finish capture release while recognition cleanup still fails.
+    # Keep that proof so a SessionAudio retry never closes the native source twice.
+    capture_close_confirmed: bool = False
+    close_confirmed: bool = False
     recognition_closing: asyncio.Task | None = None
     sender: asyncio.Task | None = None
-    last_network_progress: float | None = None
     last_sound_sent: float | None = None
+    # During a short ASR outage the physical source remains open and appends
+    # verified frames here. Recognition admission is revoked separately so an
+    # old task cannot send while the replacement task is being opened.
+    recovery_buffering: bool = False
+    recovery_limit_ns: int = 10 * NS
+    recovery_dropped_blocks: int = 0
+    recovery_partial_heads: set[int] = field(default_factory=set)
+    recovery_count_known: bool = True
+    recovery_dropped_ns: int = 0
+    recovery_device_gap: bool = False
+    recovered_at: float = 0.0
+    recovery_started_ns: int = 0
+    consecutive_failures: int = 0
     # None revokes PCM. Zero is an original newly opened native endpoint.
     asr_admitted_after_qpc_ns: int | None = 0
     waiting_for_candidate_permission: bool = False
     # Last valid window admission as (capture generation, producer sequence).
     qpc_window_admitted_frame: tuple[int, int] | None = None
+    last_sequence: tuple[int, int] | None = None
     sending_since_ns: int | None = None
+    last_callback_ns: int | None = None
+    zero_start_sample: int | None = None
+    # Observed capture intervals, with the actual duration of zero PCM.
+    # Persist through a socket replacement, never through a permission reset.
+    quiet_spans: deque[tuple[int, int, int, bool]] = field(default_factory=lambda: deque(maxlen=16_384))
 
     def candidate_onset_is_retired(self, onset: _Onset | None) -> bool:
         return (self.speaker is TranscriptSpeaker.CANDIDATE and onset is not None
@@ -169,6 +198,8 @@ def _capture_gap_timing(frame: AudioFrame) -> dict[str, int | bool]:
         timing["wasapi_flags"] = native_gap.wasapi_flags
         if native_gap.padded_frames:
             timing["padded_frames"] = native_gap.padded_frames
+        if native_gap.after_synthetic_idle:
+            timing["after_synthetic_idle"] = True
         if native_gap.quality_warning:
             timing["quality_warning"] = True
         for key in ("native_position_delta_samples", "native_clock_delta_us", "native_packet_age_us"):
@@ -240,8 +271,8 @@ class _OpeningRoute:
     speaker: TranscriptSpeaker
     saved: str | None
     original: bool
-    prepared: tuple[AudioDevice, ...] = ()
-    devices: tuple[AudioDevice, ...] = ()
+    recovering: bool = False
+    devices: tuple[AudioDevice, ...] | None = None
     selected: str = ""
     temporary_output: str = ""
 
@@ -256,19 +287,17 @@ class _OpeningRoute:
         selected = selection.loopback_device_id if loopback else selection.microphone_device_id
         if self.original and selected != self.saved:
             raise OriginalEndpointUnavailable(self.speaker)
-        if self.saved and selected != self.saved:
-            if loopback and self.saved.startswith("soundcard-loopback:"):
-                selected, self.temporary_output = SessionAudio._default_output(self.devices, self.saved)
-            elif not loopback and self.saved.startswith("wasapi-mic:"):
-                # A different default microphone never inherits consent.
-                return ""
         if not selected:
             return ""
-        if loopback and self.prepared:
-            previous = next((item for item in self.prepared if item.device_id == selected), None)
-            if previous and any(item.device_id == selected and item.channels != previous.channels
-                                for item in self.devices):
-                raise LoopbackEndpointUnavailable("loopback_endpoint_changed")
+        if self.saved and selected != self.saved:
+            if loopback and self.saved.startswith("soundcard-loopback:"):
+                if self.recovering:
+                    selected, self.temporary_output = SessionAudio._default_output(devices, self.saved)
+                else:
+                    self.temporary_output = next(item.name for item in devices if item.device_id == selected)
+            elif self.recovering and not loopback:
+                # Reopening a running scene must not transfer an active microphone.
+                return ""
         self.selected = selected
         return selected
 
@@ -292,7 +321,7 @@ async def prepare_capture_devices(settings, *, stop_requested=lambda: False,
             timings.append((f"{speaker.value.lower()}_enumerate", (monotonic_ns() - before) // 1_000_000))
         finally:
             receipt = await source.close()
-            if isinstance(receipt, CaptureStopReceipt) and not receipt.owner_close_confirmed:
+            if not _capture_released(receipt):
                 raise CloudAsrError("ASR-CLOSE-UNCONFIRMED")
     if stop_requested():
         raise asyncio.CancelledError
@@ -320,7 +349,7 @@ async def find_capture_endpoint(speaker: TranscriptSpeaker, endpoint: str) -> st
         return next(item.name for item in devices if item.device_id == endpoint) if device == endpoint else ""
     finally:
         receipt = await source.close()
-        if isinstance(receipt, CaptureStopReceipt) and not receipt.owner_close_confirmed:
+        if not _capture_released(receipt):
             raise CloudAsrError("ASR-CLOSE-UNCONFIRMED")
 
 
@@ -328,13 +357,18 @@ class SessionAudio:
     def __init__(self, settings, pack, asr_key, *, on_onset, on_final,
                  on_empty, on_partial, scope, source_factory=None, task_factory=None, usage=None,
                  required_endpoint: tuple[TranscriptSpeaker, str] | None = None,
+                 preferred_endpoint: tuple[TranscriptSpeaker, str] | None = None,
                  recovery_key_getter=None, lane_recovery_used=None, on_gap=None, stop_requested=lambda: False,
                  on_startup_progress=lambda _stage: None, require_network_stability=False,
                  paused_interviewer_endpoint: str | None = None, startup_failure_slot=None,
                  lost_audio_endpoint=None, on_candidate_onset_confirmed=None, candidate_muted=False,
                  candidate_mute_requested: Callable[[], bool] | None = None, prepare_before_capture=None,
-                 prepared_devices: PreparedCaptureDevices | None = None, clicked_at: float = 0.0):
+                 prepared_devices: PreparedCaptureDevices | None = None, clicked_at: float = 0.0,
+                 read_recovery_seconds=None, on_replay_drained=None,
+                 recovering_scene: bool = False, scene_microphone_id: str | None = None):
         self.settings, self.pack, self.scope = settings, pack, scope
+        self._read_recovery_seconds = read_recovery_seconds
+        self._on_replay_drained = on_replay_drained
         self._key = asr_key
         self.on_onset, self.on_final = on_onset, on_final
         self._on_candidate_onset_confirmed = on_candidate_onset_confirmed
@@ -343,15 +377,16 @@ class SessionAudio:
         self._task_factory = task_factory
         self._usage = usage
         self._required_endpoint = required_endpoint
+        self._preferred_endpoint = preferred_endpoint
+        self._recovering_scene = recovering_scene
+        self._scene_microphone_id = scene_microphone_id
         self._recovery_key_getter = recovery_key_getter
         self._lane_recovery_used = lane_recovery_used
-        # The shared process bitmask is a receipt, not permission for a
-        # different speaker or failure type to spend this lane's next retry.
-        self._lane_recovery_reserved: set[tuple[TranscriptSpeaker, str]] = set()
         self.temporary_loopback_name = ""
         self._candidate_endpoint = ""
         self.candidate_unavailable = False
         self._on_gap = on_gap
+        self._gap_callback_error = ""
         self._stop_requested = stop_requested
         self._on_startup_progress = on_startup_progress
         self._prepare_before_capture = prepare_before_capture
@@ -401,9 +436,10 @@ class SessionAudio:
         # available to the settings UI in that case as well.
         return {
             name: tuple((item.device_id, item.name) for item in route.devices)
-            if (route := self._opening_routes.get(speaker)) else ()
             for name, speaker in (("loopbacks", TranscriptSpeaker.INTERVIEWER),
-                                  ("microphones", TranscriptSpeaker.CANDIDATE))}
+                                  ("microphones", TranscriptSpeaker.CANDIDATE))
+            # Disabled or failed probes say nothing about which devices still exist.
+            if (route := self._opening_routes.get(speaker)) and route.devices is not None}
 
     def activity(self) -> dict[str, str]:
         return {speaker: state for speaker, (_, state) in self.activity_observation().items()}
@@ -463,7 +499,7 @@ class SessionAudio:
         self._startup_finished.set()
 
     def _transport_failed(self, lane, error):
-        if (self._closed or self._stop_requested() or lane.asr_admitted_after_qpc_ns is None
+        if (self._closed or self._stop_requested() or lane.recovery_buffering or lane.asr_admitted_after_qpc_ns is None
                 or self._candidate_close_requested(lane)
                 or not any(current is lane for current in self._lanes)):
             return
@@ -476,6 +512,7 @@ class SessionAudio:
 
     def _lane_failed(self, lane, error):
         if (self._accepts(lane) and not self._candidate_close_requested(lane)
+                and not lane.recovery_buffering
                 and not self._try_lane_recovery(lane, error)):
             if (lane.speaker is TranscriptSpeaker.CANDIDATE and self.ready and self._on_gap is not None
                     and lane.speaker not in self._lane_transitions and isinstance(error, CloudAsrError)
@@ -487,7 +524,7 @@ class SessionAudio:
                 self._lane_transitions[lane.speaker] = asyncio.create_task(self._suspend_candidate_recognition(lane))
                 details = {key: value for key in ("capture_timing", "queue_timing", "asr_disconnect")
                            if (value := getattr(error, key, None)) is not None}
-                self._on_gap(lane.speaker, "suspended", self._suspension_code(error), **details)
+                self._notify_gap(lane.speaker, "suspended", self._suspension_code(error), **details)
                 return
             if isinstance(error, CloudAsrError):
                 error.capture_speaker = lane.speaker.value
@@ -501,8 +538,34 @@ class SessionAudio:
             return error.code
         return "ASR-CONNECTION-LOST" if error.code == "ASR-CONNECTION-LOST" else "ASR-LANE-RECOVERY-FAILED"
 
+    def _notify_gap(self, *args, **kwargs):
+        """Deliver an observational gap event without taking recovery ownership.
+
+        UI/diagnostic observers are outside the audio recovery owner.  A broken
+        observer must be recorded and ignored so it cannot leave a lane frozen
+        in ``recovery_buffering`` before its replacement task is installed.
+        """
+        callback = self._on_gap
+        if callback is None:
+            return
+        try:
+            callback(*args, **kwargs)
+        except Exception as error:  # noqa: BLE001 - observer is non-authoritative
+            self._gap_callback_error = type(error).__name__
+
+    def _recovery_ns(self):
+        seconds = (self._read_recovery_seconds() if self._read_recovery_seconds is not None
+                   else getattr(self.settings, "audio_recovery_buffer_seconds", 10.0))
+        if type(seconds) not in (int, float) or not isfinite(seconds):
+            seconds = 10.0
+        # Recovery capacity is a safety bound.  Round half-up toward the next
+        # whole second so a bypassed fractional setting never allocates less
+        # than requested (Python's round would map 2.5 to 2).
+        return ceil(min(MAX_BUFFER_SECONDS, max(1.0, seconds))) * NS
+
     def _new_lane(self, speaker):
-        return _Lane(speaker, self._source_factory(speaker), cancel=_CaptureCancellation(self._stop_requested))
+        return _Lane(speaker, self._source_factory(speaker), cancel=_CaptureCancellation(self._stop_requested),
+                     recovery_limit_ns=self._recovery_ns())
 
     async def _timed_startup(self, lane, step, operation, *args, **kwargs):
         before = monotonic_ns()
@@ -533,9 +596,10 @@ class SessionAudio:
             inventory = self._prepared_devices
             # Recovery must prove the original device and the replacement
             # network's stability before it is allowed to open either source.
+            recovering = (self._recovering_scene or self._interviewer_paused or self._required_endpoint is not None
+                          or self._require_network_stability)
             warm = (inventory is not None and inventory.matches(self.settings)
-                    and inventory.project_id == self.scope.project_id and not self._interviewer_paused
-                    and not self._required_endpoint and not self._require_network_stability
+                    and inventory.project_id == self.scope.project_id and not recovering
                     and self._prepare_before_capture is None)
             speaker, endpoint = self._required_endpoint or (None, None)
             routes = self._opening_routes
@@ -546,10 +610,19 @@ class SessionAudio:
                     raise asyncio.CancelledError
                 loopback = lane.speaker is TranscriptSpeaker.INTERVIEWER
                 saved = self.settings.loopback_device_id if loopback else self.settings.microphone_device_id
+                if not recovering and self._preferred_endpoint and self._preferred_endpoint[0] is lane.speaker:
+                    saved = self._preferred_endpoint[1]
                 original = lane.speaker is speaker
+                if self._recovering_scene and not loopback:
+                    # Automatic replacement inherits only the microphone
+                    # actually opened in this scene, never a settings default.
+                    saved = self._scene_microphone_id
+                    original = False  # An absent optional input suspends only this lane.
                 route = routes[lane.speaker] = _OpeningRoute(
-                    lane.speaker, endpoint if original else saved, original,
-                    inventory.loopbacks if warm and loopback else ())
+                    lane.speaker, endpoint if original else saved, original, recovering=recovering)
+                if self._recovering_scene and not loopback and not saved:
+                    self._suspend_missing_microphone(lane)
+                    continue
                 # Native recorders already resolve the live endpoints in their
                 # owning thread. Use that single lookup for warm selection.
                 if warm and isinstance(lane.source, (SoundCardLoopbackSource, SoundCardEndpointMicrophoneSource)):
@@ -558,7 +631,7 @@ class SessionAudio:
                     lane, "enumerate", list_capture_devices, lane.source))
                 self._startup = [enumeration]
                 if not route.select(await enumeration):
-                    if not loopback and route.saved and route.saved.startswith("wasapi-mic:"):
+                    if not loopback:
                         self._suspend_missing_microphone(lane)
                     else:
                         raise CloudAsrError("ASR-AUDIO-DEVICE-MISSING")
@@ -593,7 +666,7 @@ class SessionAudio:
                 self._accepting = True
                 captures = []
                 for lane in active:
-                    lane.frame_limit = _OPENING_FRAME_CAPACITY
+                    lane.live_limit_ns = _OPENING_NS
                     route = routes[lane.speaker]
                     captures.append(asyncio.create_task(self._timed_startup(
                         lane, "capture", self._start_capture, lane, route.selected,
@@ -639,6 +712,7 @@ class SessionAudio:
                     original=lane.speaker is speaker))
                                  for lane in active]
                 await asyncio.gather(*self._startup)
+                active = [lane for lane in active if not lane.native_gap_suspended]
             self._startup = []
             if self._closed or not self._accepting:
                 if self.failure.done():
@@ -662,7 +736,7 @@ class SessionAudio:
                             if (frame.capture_discontinuity or frame.gap_before_frames
                                     or generation not in (None, frame.capture_generation)):
                                 raise AudioFrameGap(lane.speaker, capture_timing=_capture_gap_timing(frame))
-                        lane.frame_limit = min(lane.frame_limit, len(lane.queue) + _FRAME_CAPACITY)
+                        lane.live_limit_ns = min(lane.live_limit_ns, lane.queue.duration_ns + _LIVE_NS)
                 for lane in active:
                     if lane.task is not None:
                         lane.sender = asyncio.create_task(self._send(lane))
@@ -759,20 +833,26 @@ class SessionAudio:
 
     def _create_task(self, lane, key, *, require_open=None):
         async def sentence(value):
-            await self._sentence(lane, value)
+            if lane.task is task:
+                await self._sentence(lane, value)
+
+        def failed(error):
+            if lane.task is task:
+                self._transport_failed(lane, error)
+
         if self._task_factory is None:
-            lane.task = CloudAsrTask(
-                self._config, key, sentence, pcm_is_current=lambda: self._accepts_pcm(lane),
-                stop_requested=self._stop_requested, require_open=require_open,
-                on_failure=lambda error: self._transport_failed(lane, error))
+            task = CloudAsrTask(
+                self._config, key, sentence, pcm_is_current=lambda: lane.task is task and self._accepts_pcm(lane),
+                stop_requested=lambda: self._closed or self._stop_requested(),
+                require_open=require_open, on_failure=failed)
         else:
-            lane.task = self._task_factory(self._config, key, sentence)
+            task = self._task_factory(self._config, key, sentence)
+        lane.task = task
         if self._usage is not None:
             self._usage.bind_asr_task(lane.task)
 
     async def _open_lane(self, lane):
         await lane.task.open()
-        lane.last_network_progress = monotonic()  # The remote task-started handshake completed.
 
     async def _start_capture(self, lane, device, *, original=False, current=None, buffer_only=False, select_current=None):
         if self._closed or self._stop_requested() or (current is not None and not current()):
@@ -788,7 +868,8 @@ class SessionAudio:
         except (LoopbackEndpointUnavailable, MicrophoneEndpointUnavailable) as error:
             if self._closed or self._stop_requested():
                 raise asyncio.CancelledError from None
-            if buffer_only and isinstance(error, MicrophoneEndpointUnavailable):
+            if (isinstance(error, MicrophoneEndpointUnavailable)
+                    and (buffer_only or self._recovering_scene and not self._startup_finished.is_set())):
                 self._suspend_missing_microphone(lane)
                 await self._close_lane(lane)
                 return
@@ -801,9 +882,10 @@ class SessionAudio:
         except Exception as error:
             self._attach_capture_failure(error, lane)
             raise
+        lane.last_callback_ns = monotonic_ns()
         # A ready source can fill its queue while the other device is still
         # opening. Drain each source as soon as its own native open returns.
-        if (not buffer_only and self._accepts(lane) and lane.asr_admitted_after_qpc_ns is not None
+        if (not buffer_only and not lane.recovery_buffering and self._accepts_pcm(lane)
                 and (current is None or current())):
             lane.sender = asyncio.create_task(self._send(lane))
 
@@ -811,13 +893,19 @@ class SessionAudio:
                                     on_confirm=lambda: True) -> bool:
         """Retire/reopen one lane and synchronously confirm its admitted state."""
         speaker = TranscriptSpeaker.INTERVIEWER
+        if paused and self._lanes and self._lanes[0].speaker is speaker and self._lanes[0].recovery_buffering:
+            self._lanes[0].accepting = False
+            await self._interrupt_recovery(self._lanes[0])
         if not self.ready or self._closed or self._stop_requested() or speaker in self._lane_transitions:
             return False
         if paused == self._interviewer_paused:
             return on_confirm()
         if paused:
             # Reject old capture/ASR callbacks before yielding to physical shutdown.
-            self._lanes[0].accepting = False
+            lane = self._lanes[0]
+            lane.accepting = False
+            with lane.frame_lock:
+                self._discard_pending_pcm_locked(lane)
         transition = asyncio.create_task(self._change_interviewer(paused, key_getter, on_confirm))
         self._lane_transitions[speaker] = transition
         if paused and on_pause is not None:
@@ -867,6 +955,12 @@ class SessionAudio:
             return on_confirm()
         finally:
             self._lane_transitions.pop(TranscriptSpeaker.INTERVIEWER)
+            if not paused and not self._interviewer_paused and self.ready:
+                # The device may have filled the live queue before start()
+                # returned. Its first wake was owned by this manual transition.
+                lane = self._lanes[0]
+                if lane.overflowed:
+                    self._wake_sender(lane)
 
     @staticmethod
     def _default_output(devices, failed):
@@ -907,17 +1001,17 @@ class SessionAudio:
                 raise
             # The original can disappear between inventory and native start.
             # Keep its cloud connection, but never reuse an unconfirmed owner.
-            lane.accepting = False
-            receipt = await lane.source.close()
-            if isinstance(receipt, CaptureStopReceipt) and not receipt.owner_close_confirmed:
-                raise CloudAsrError("ASR-CLOSE-UNCONFIRMED") from failure
+            await self._retire_source(lane)
             if not current():
                 return
             with lane.frame_lock:
-                lane.queue.clear()
+                if not lane.recovery_buffering:
+                    lane.queue.clear()
                 lane.frame_ready.clear()
                 lane.overflowed = False
             lane.source = self._source_factory(lane.speaker)
+            lane.source_closing = None
+            lane.cancel = _CaptureCancellation(self._stop_requested)
             devices = await list_capture_devices(lane.source, wait_current=current)
             if not current():
                 return
@@ -926,7 +1020,7 @@ class SessionAudio:
             except OriginalEndpointUnavailable:
                 # Preserve a recorder/driver fault when no different output
                 # qualifies. A still-enumerated device is not a missing ID.
-                raise failure
+                raise failure from failure.__cause__
             await self._start_capture(lane, endpoint, original=True, current=current)
         if current() and lane.speaker is TranscriptSpeaker.INTERVIEWER:
             self._check_lane_ready(lane)
@@ -968,27 +1062,21 @@ class SessionAudio:
     async def set_candidate_muted(self, muted: bool, *, key_getter, on_muted) -> bool:
         """Keep the native microphone open. Each unmute starts fresh cloud ASR."""
         speaker = TranscriptSpeaker.CANDIDATE
-        notified = False
         original = self._lane_transitions.get(speaker)
         lane = next((item for item in self._lanes if item.speaker is speaker), None)
-        if original is not None and not muted and lane is not None and lane.native_gap_suspended:
-            # A click on the suspension notice may arrive before the old task closes.
-            await asyncio.shield(original)
-        elif original is not None:
-            if not muted or not self.ready or self._candidate_close_pending:
+        if not self.ready or lane is None or self._closed or self._stop_requested():
+            return False
+        if muted and lane.recovery_buffering:
+            if self._candidate_close_pending:
                 return False
-            # The recoverer owns its original retirement. Ask it to leave
-            # the candidate microphone in the muted state and join that task.
             self._candidate_close_pending = True
             try:
-                on_muted()
-                notified = True
-                await asyncio.shield(original)
+                await self._interrupt_recovery(lane)
             finally:
                 self._candidate_close_pending = False
-        lane = next((item for item in self._lanes if item.speaker is speaker), None)
-        if (not self.ready or lane is None or self._closed or self._stop_requested()
-                or not (self._accepts(lane) or lane.native_gap_suspended) or speaker in self._lane_transitions):
+        elif original is not None and not muted and lane.native_gap_suspended:
+            await asyncio.shield(original)
+        if not self.ready or self._closed or self._stop_requested() or speaker in self._lane_transitions:
             return False
         if muted == (lane.asr_admitted_after_qpc_ns is None):
             return True
@@ -996,9 +1084,24 @@ class SessionAudio:
             self._revoke_candidate_pcm(lane)
         transition = asyncio.create_task(self._change_candidate_recognition(lane, muted, key_getter))
         self._lane_transitions[speaker] = transition
-        if muted and not notified:
+        if muted:
             on_muted()
         return await asyncio.shield(transition)
+
+    @staticmethod
+    def _discard_pending_pcm_locked(lane):
+        # Admission must already be revoked. A slow close still owns its
+        # resource, but must never own a replay backlog on behalf of the user.
+        lane.queue.clear()
+        lane.frame_ready.clear()
+        lane.unconfirmed.clear()
+        lane.quiet_spans.clear()
+        lane.zero_start_sample = None
+        lane.replay_remaining = 0
+        lane.replay_pauses.clear()
+        lane.recovery_partial_heads.clear()
+        lane.recovery_count_known = True
+        SessionAudio._cancel_catchup(lane)
 
     @staticmethod
     def _revoke_candidate_pcm(lane):
@@ -1007,9 +1110,12 @@ class SessionAudio:
             lane.asr_admitted_after_qpc_ns = None
             lane.waiting_for_candidate_permission = False
             lane.qpc_window_admitted_frame = None
-            lane.queue.clear()
-            lane.frame_ready.clear()
-            lane.frame_limit = _FRAME_CAPACITY
+            lane.last_sequence = None
+            SessionAudio._discard_pending_pcm_locked(lane)
+            lane.live_limit_ns = _LIVE_NS
+            lane.recovery_buffering = False
+            lane.recovery_dropped_ns = lane.recovery_dropped_blocks = 0
+            lane.recovery_device_gap = False
             lane.first_pcm_origin_ns = None
             lane.first_pcm_ms = None
             lane.overflowed = False
@@ -1019,9 +1125,9 @@ class SessionAudio:
     async def _change_candidate_recognition(self, lane, muted, key_getter):
         try:
             if muted:
-                await self._close_candidate_recognition(lane)
-                return self._accepts(lane)
-            if not self._source_ready(lane) or lane.closing is not None:
+                await self._close_recognition(lane)
+                return self.ready and not self._closed and not self._stop_requested()
+            if not lane.accepting or not self._source_ready(lane) or lane.closing is not None:
                 lane = await self._reopen_candidate_capture(lane)
                 if not self.ready or not self._accepts(lane):
                     return False
@@ -1032,10 +1138,11 @@ class SessionAudio:
                     return False  # STOP already owns the new task.
                 self._check_lane_ready(lane)
             except Exception:
-                await self._close_candidate_recognition(lane)
+                await self._close_recognition(lane)
                 raise
             with lane.frame_lock:
                 lane.asr_admitted_after_qpc_ns = perf_counter_ns()
+                lane.last_callback_ns = monotonic_ns()
                 lane.qpc_window_admitted_frame = None
                 # A successful handshake precedes the desktop's ACK. Only
                 # after its shared permission opens can fresh samples qualify.
@@ -1046,14 +1153,13 @@ class SessionAudio:
                 lane.native_gap_suspended = False
                 self.candidate_unavailable = False
                 self._devices = self._devices[0], self._candidate_endpoint
-                self._lane_recovery_reserved = {key for key in self._lane_recovery_reserved if key[0] != lane.speaker}
             lane.sender = asyncio.create_task(self._send(lane))
             return True
         finally:
             self._lane_transitions.pop(lane.speaker, None)
 
     async def _reopen_candidate_capture(self, old):
-        """Reacquire the exact original microphone while PCM is still revoked."""
+        """Reacquire the original microphone, or select one if none opened at startup."""
         await self._close_lane(old)
         if not self.ready or self._stop_requested():
             return old
@@ -1070,9 +1176,15 @@ class SessionAudio:
             if not current():
                 return lane
             endpoint = self._candidate_endpoint
-            _require_original_endpoint(lane.speaker, endpoint, devices)
+            if self.candidate_unavailable:
+                endpoint = self._opening_routes[lane.speaker].select(devices)
+                if not endpoint:
+                    raise OriginalEndpointUnavailable(lane.speaker)
+            else:
+                _require_original_endpoint(lane.speaker, endpoint, devices)
             await self._start_capture(lane, endpoint, original=True, current=current)
             self._check_lane_ready(lane)
+            self._candidate_endpoint = endpoint
         except Exception as error:
             await self._close_lane(lane)
             if isinstance(error, CloudAsrError):
@@ -1080,13 +1192,13 @@ class SessionAudio:
             raise AudioSourceLost(lane.speaker) from error
         return lane
 
-    async def _close_candidate_recognition(self, lane) -> None:
+    async def _close_recognition(self, lane) -> None:
         if lane.recognition_closing is None:
-            lane.recognition_closing = asyncio.create_task(self._close_candidate_recognition_owned(lane))
+            lane.recognition_closing = asyncio.create_task(self._close_recognition_owned(lane))
         await asyncio.shield(lane.recognition_closing)
         lane.recognition_closing = None
 
-    async def _close_candidate_recognition_owned(self, lane) -> None:
+    async def _close_recognition_owned(self, lane) -> None:
         if lane.sender is not None:
             lane.sender.cancel()
         if lane.task is not None:
@@ -1104,7 +1216,7 @@ class SessionAudio:
             await asyncio.gather(lane.sender, return_exceptions=True)
             lane.sender = None
         lane.samples = 0
-        lane.capture_generation_start_sample = 0
+        lane.zero_start_sample = None
         lane.last_pcm_captured_at_ns = None
         lane.clocks.clear()
 
@@ -1117,6 +1229,11 @@ class SessionAudio:
     def _source_ready(self, lane) -> bool:
         return self._source_state(lane)[0] == "ready"
 
+    @staticmethod
+    def _capture_stalled(lane):
+        last = lane.last_callback_ns
+        return last is not None and monotonic_ns() - last >= _CALLBACK_TIMEOUT_NS
+
     def _check_lane_ready(self, lane) -> None:
         if not self._source_ready(lane):
             error = AudioSourceLost(lane.speaker)
@@ -1125,244 +1242,311 @@ class SessionAudio:
         if lane.task is not None:
             lane.task.check_ready_to_send()
 
-    def _try_lane_recovery(self, lane, error) -> bool:
-        if (not isinstance(error, CloudAsrError) or not (error.retryable is True or isinstance(error, AudioSourceLost))
-                or not self.ready or not self._accepts(lane)
-                or self._stop_requested() or self._recovery_key_getter is None
-                or self._lane_recovery_used is None):
-            return False
-        capture_timing = queue_timing = None
-        recovery = _LaneRecovery.ORDINARY
-        if isinstance(error, AudioFrameGap) and error.speaker is lane.speaker:
-            fault = WorkerFault.AUDIO_CONTINUITY
-            capture_timing = error.capture_timing
-            queue_timing = error.queue_timing
-            if capture_timing and capture_timing.get("native_discontinuity"):
-                recovery = (_LaneRecovery.INTERVIEWER_NATIVE_GAP if lane.speaker is TranscriptSpeaker.INTERVIEWER
-                            else _LaneRecovery.CANDIDATE_NATIVE_GAP)
-        elif isinstance(error, AudioSourceLost) and error.speaker is lane.speaker:
-            fault = WorkerFault.AUDIO_CONTINUITY
-        elif error.code == "ASR-CONNECTION-LOST":
-            fault = WorkerFault.NETWORK
-        else:
-            return False
-        source_code, source_generation = self._source_state(lane)
-        if self._stop_requested() or self._candidate_close_requested(lane):
+    @staticmethod
+    def _recoverable(error):
+        if isinstance(error, (AudioSourceLost, OriginalEndpointUnavailable)):
             return True
-        if source_code != "ready":
-            # The local source can fail while a cloud send is in flight.
-            # A simultaneous EOF must not spend the network retry as well.
-            error = AudioSourceLost(lane.speaker)
-            fault = WorkerFault.AUDIO_CONTINUITY
-            recovery = _LaneRecovery.ORDINARY
-            capture_timing = queue_timing = None
-        # A native reopen must deliver fresh PCM before that endpoint can
-        # recover again. Keep the history bits for ordinary and desktop recovery.
-        reservation = (lane.speaker, error.code)
-        spent = reservation in self._lane_recovery_reserved
-        asr_disconnect = getattr(error, "asr_disconnect", None)
-        age_ms = (asr_disconnect or {}).get("connection_age_ms", 0)
-        pcm_age_ns = None if lane.last_pcm_captured_at_ns is None else max(0, monotonic_ns() - lane.last_pcm_captured_at_ns)
-        if asr_disconnect is not None:
-            asr_disconnect["ordinary_recovery_spent"] = spent
-            if pcm_age_ns is not None:
-                asr_disconnect["last_sent_pcm_age_ms"] = pcm_age_ns // 1_000_000
-        # An acknowledged task that was still sending PCM after a stable stretch
-        # has reached a distinct outage. A replacement that fails early has not.
-        after_stable_connection = (fault is WorkerFault.NETWORK and age_ms >= _ASR_ESTABLISHED_CONNECTION_MS
-                                   and pcm_age_ns is not None and pcm_age_ns <= _RECENT_SENT_PCM_NS)
+        if not isinstance(error, CloudAsrError):
+            return False
+        return error.code in {"ASR-START-NOT-CONFIRMED", "ASR-TASK-NOT-SENDING"} or (
+            error.retryable is True and error.code in {
+                "ASR-CONNECTION-LOST", "ASR-CONNECT", "ASR-RECEIVE", "ASR-SEND", "ASR-RATE-LIMIT",
+                "ASR-REMOTE-TASK-FINISHED", "ASR-REMOTE-REQUEST-TIMEOUT", "ASR-AUDIO-GAP",
+                "ASR-AUDIO-QUEUE-FULL", "ASR-AUDIO-CLOCK", "ASR-AUDIO-UTTERANCE-LIMIT",
+            })
+
+    @staticmethod
+    def _trim_recovery_locked(lane):
+        blocks, duration = lane.queue.trim(lane.recovery_limit_ns, partial_heads=lane.recovery_partial_heads)
+        lane.recovery_dropped_blocks += blocks
+        lane.recovery_dropped_ns += duration
+
+    @staticmethod
+    def _keep_valid_samples(lane, frame):
+        if isinstance(frame, SentAudio):
+            return frame if frame.has_device_pcm else None
+        if frame.capture_discontinuity or frame.gap_before_frames:
+            lane.recovery_device_gap = True
+            frame = replace(frame, capture_discontinuity=False, gap_before_frames=0)
+        if ((lane.recovery_buffering or lane.overflowed) and frame.samples is not None
+                and frame.sample_rate > 0 and frame.channels > 0):
+            # A callback during an outage cannot be observed by the sender.
+            # With older speech at risk, store an all-zero device interval
+            # as timing only. Keep the original first hardware packet.
+            values = np.asarray(frame.samples)
+            if (not frame.has_device_pcm or (lane.queue and frame.native_capture_gap is None
+                    and values.dtype.kind in "iuf" and values.size
+                    and values.size % frame.channels == 0 and not np.any(values))):
+                duration = round(values.size * NS / (frame.channels * frame.sample_rate))
+                SessionAudio._note_quiet(lane, SessionAudio._capture_end_ns(frame), duration,
+                                         frame.has_device_pcm, queued=True)
+                return None
+        return frame if frame.has_device_pcm and frame.samples is not None and np.size(frame.samples) else None
+
+    def _buffer_captured_pcm_locked(self, lane, pending):
+        # Filter before the first trim, including overflow on the producer
+        # thread. Synthetic driver idle must not evict actual device samples.
+        captured, lane.queue = lane.queue, pending
+        for item in captured:
+            if (block := self._keep_valid_samples(lane, item)) is not None:
+                pending.append(block)
+        self._trim_recovery_locked(lane)
+
+    def _try_lane_recovery(self, lane, error):
+        if not self.ready or self._recovery_key_getter is None or not self._recoverable(error):
+            return False
         if lane.speaker in self._lane_transitions:
-            return False
-        early_native_repeat = False
-        if recovery == _LaneRecovery.ORDINARY:
-            if spent and not after_stable_connection:
-                return False
-        elif spent:
-            # Before first PCM admission, only the original ready recorder can prove its generation.
-            generation = lane.generation or source_generation
-            if (not generation or capture_timing.get("capture_generation") != generation
-                    or source_generation not in (None, generation)):
-                return False
-            fresh_samples = lane.samples - lane.capture_generation_start_sample
-            fresh = (fresh_samples > 0 and lane.last_pcm_captured_at_ns is not None
-                     and monotonic_ns() - lane.last_pcm_captured_at_ns <= _RECENT_SENT_PCM_NS)
-            verified = (capture_timing.get("native_timestamp_verified") is True
-                        and capture_timing.get("dropped_blocks") == 0)
-            early_native_repeat = fresh_samples < _NATIVE_GAP_REARM_SAMPLES
-            if not fresh or early_native_repeat and (lane.native_early_retry_used or not verified):
-                return False
-        recent = lane.last_network_progress
-        delay = worker_reopen_delay(fault, self.settings.recovery_mode,
-                                    recent_network_ok=recent is not None and
-                                    monotonic() - recent <= RECENT_ASR_PROGRESS_SECONDS)
-        if self._stop_requested() or self._candidate_close_requested(lane):
             return True
-        if delay is None:
-            return False
-        if spent and recovery != _LaneRecovery.ORDINARY:
-            delay = max(delay, _NATIVE_GAP_REPEAT_DELAY_SECONDS)
-        self._lane_recovery_reserved.add(reservation)
-        lane.accepting = False  # Revocation precedes any old close or later callback.
+        started_ns = monotonic_ns()
+        if isinstance(error, (AudioSourceLost, OriginalEndpointUnavailable)):
+            code = "ASR-AUDIO-SOURCE"
+        elif error.code.startswith("ASR-AUDIO-"):
+            code = "ASR-AUDIO-QUEUE-FULL" if error.code == "ASR-AUDIO-QUEUE-FULL" else "ASR-AUDIO-GAP"
+        else:
+            code = "ASR-CONNECTION-LOST"
+        details = {name: getattr(error, name, None) for name in ("capture_timing", "queue_timing", "asr_disconnect")}
+        # Preserve the existing native permission boundary. Closing that gate
+        # would silently discard the very microphone audio we need to recover.
+        limit = self._recovery_ns()
+        with lane.frame_lock:
+            if not lane.overflowed:
+                lane.recovery_started_ns = started_ns
+                lane.recovery_limit_ns = limit
+            lane.recovery_buffering = True
+            lane.replay_remaining = 0
+            lane.replay_pauses.clear()
+            self._cancel_catchup(lane)
+            lane.overflowed = False
+            lane.recovery_device_gap |= isinstance(error, AudioSourceLost) or (
+                isinstance(error, AudioFrameGap) and error.capture_timing is not None)
+            pending = lane.unconfirmed
+            lane.recovery_device_gap |= pending.eviction_uncertain
+            # ACKs can split and compact evicted sample ranges. They no
+            # longer identify original frames, so omit an unknowable count.
+            uncertain = pending.eviction_uncertain
+            evicted_ns = pending.take_evicted_ns()
+            lane.recovery_count_known &= not (uncertain or evicted_ns)
+            lane.recovery_dropped_ns += evicted_ns
+            lane.unconfirmed = AudioWindow()
+            self._buffer_captured_pcm_locked(lane, pending)
+            lane.frame_ready.clear()
+        if self._lane_recovery_used is not None:
+            self._lane_recovery_used.value = 1  # Only a receipt for the outer process restart policy.
+        if self._on_gap is not None:
+            self._notify_gap(lane.speaker, "reconnecting", code, **details)
+        for utterance in tuple(lane.onsets):
+            self.on_empty(lane.speaker, utterance)
+        lane.onsets.clear()
+        # A fresh discontinuity from the device says nothing about service
+        # health. Silence between native packets is not a failed ASR retry.
+        # Keep independent network, rate-limit and queue backoff intact.
+        native_edge = (isinstance(error, AudioFrameGap) and code == "ASR-AUDIO-GAP"
+                       and (error.capture_timing or {}).get("native_discontinuity") is True)
+        if native_edge or monotonic() - lane.recovered_at > 20:
+            lane.consecutive_failures = 0
         self._lane_transitions[lane.speaker] = asyncio.create_task(
-            self._recover_lane(lane, delay, error.code, recovery, capture_timing=capture_timing,
-                               queue_timing=queue_timing, native_early_retry_used=early_native_repeat,
-                               asr_disconnect=asr_disconnect))
+            self._recover_lane(lane, code, details, error.code))
         return True
+
+    async def _retire_source(self, lane):
+        lane.accepting = False
+        lane.cancel.cancel()
+        if lane.source_closing is None:
+            lane.source_closing = asyncio.create_task(lane.source.close())
+        try:
+            receipt = await asyncio.shield(lane.source_closing)
+        except Exception as error:
+            raise CloudAsrError("ASR-CLOSE-UNCONFIRMED") from error
+        if not _capture_released(receipt):
+            raise CloudAsrError("ASR-CLOSE-UNCONFIRMED")
+
+    async def _restore_source(self, lane, current):
+        # A real unplug is different from a websocket outage. Reopen the same
+        # recorder first so local audio can accumulate during the handshake.
+        await self._retire_source(lane)
+        if not current():
+            return
+        lane.source = self._source_factory(lane.speaker)
+        lane.source_closing = None
+        lane.cancel = _CaptureCancellation(self._stop_requested)
+        lane.generation = 0
+        lane.qpc_window_admitted_frame = None
+        lane.last_sequence = None
+        endpoint = (self._interviewer_endpoint if lane.speaker is TranscriptSpeaker.INTERVIEWER
+                    else self._candidate_endpoint)
+        try:
+            endpoint, name = await self._recovery_endpoint(lane, endpoint, current)
+            if current():
+                await self._start_recovered_capture(lane, endpoint, name, current)
+                self._check_lane_ready(lane)
+        except CloudAsrError:
+            raise
+        except (OSError, RuntimeError) as error:
+            raise AudioSourceLost(lane.speaker) from error
+
+    def _publish_first_pcm_locked(self, lane):
+        if lane.first_pcm_ms is not None:
+            self.startup_ms[f"{lane.speaker.value.lower()}_first_pcm"] = lane.first_pcm_ms
+            lane.first_pcm_ms = None
+
+    def _resume_stream(self, lane, code, details, attempts, retry_wait_ms):
+        with lane.frame_lock:
+            self._publish_first_pcm_locked(lane)
+            self._trim_recovery_locked(lane)
+            lane.queue.align_burst_timing()
+            lane.replay_remaining = len(lane.queue)
+            pause_truncated = self._reserve_replay_pauses(lane)
+            # Measure in this worker so a busy desktop event loop cannot
+            # inflate the recommendation or miss a sub-second boundary.
+            elapsed_ns = max(0, monotonic_ns() - lane.recovery_started_ns)
+            demand_ns = lane.queue.duration_ns + lane.recovery_dropped_ns
+            report = {
+                "reconnect_ms": (elapsed_ns + 999_999) // 1_000_000,
+                "required_ms": (max(elapsed_ns, demand_ns) + 999_999) // 1_000_000,
+                "buffered_frames": lane.replay_remaining,
+                "buffered_span_ms": round(lane.queue.duration_ns / 1_000_000),
+                "buffer_limit_ms": lane.recovery_limit_ns // 1_000_000,
+                "dropped_ms": (lane.recovery_dropped_ns + 999_999) // 1_000_000,
+                "attempts": attempts,
+                "retry_wait_ms": retry_wait_ms,
+                "buffered_bytes": lane.queue.nbytes,
+                "quality_warning": bool(lane.recovery_device_gap or lane.recovery_dropped_blocks
+                                        or lane.recovery_dropped_ns or pause_truncated),
+            }
+            if lane.recovery_count_known:
+                report["dropped_frames"] = lane.recovery_dropped_blocks
+            lane.recovery_count_known = True
+            lane.recovery_partial_heads.clear()
+            lane.live_limit_ns = lane.queue.duration_ns + _LIVE_NS
+            lane.recovery_dropped_ns = lane.recovery_dropped_blocks = 0
+            lane.recovery_device_gap = False
+            lane.recovery_buffering = False
+            lane.capture_id = uuid4().hex
+            lane.last_sound_sent = None
+            lane.recovered_at = monotonic()
+            if lane.queue:
+                lane.frame_ready.set()
+        if self._on_gap is not None:
+            timing = dict(details["capture_timing"] or {})
+            timing["recovery_buffer"] = report
+            if report["quality_warning"]:
+                timing["quality_warning"] = True
+            self._notify_gap(lane.speaker, "resumed", code, **{**details, "capture_timing": timing})
+        # The host can revoke the scene or mute from the notification.
+        if self._accepts(lane) and not self._candidate_close_requested(lane):
+            lane.sender = asyncio.create_task(self._send(lane))
+
+    async def _recover_lane(self, lane, code, details, reason):
+        owner = asyncio.current_task()
+
+        def current():
+            # A completed inventory Future can win a wait_for cancellation.
+            # The pause still revokes this owner before its cleanup finishes.
+            return (self.ready and not self._closed and not self._stop_requested()
+                    and not owner.cancelling() and not self._candidate_close_requested(lane)
+                    and self._lane_transitions.get(lane.speaker) is owner)
+
+        def require_recovery_open():
+            # The connector can return after mute intent but before the host
+            # has processed the command. Only this recovery owner may start
+            # its remote task. A manual unmute has its own ACK protocol.
+            if not current() or not lane.recovery_buffering or not lane.accepting or lane.cancel.cancelled:
+                raise asyncio.CancelledError
+            if not self._source_ready(lane):
+                raise AudioSourceLost(lane.speaker)
+            # Reading the native state can wait on the capture thread's lock.
+            if not current():
+                raise asyncio.CancelledError
+
+        attempts = retry_wait_ms = 0
+        try:
+            while current():
+                await self._close_recognition(lane)
+                if not current():
+                    return
+                delay = min(_RETRY_MAX_SECONDS, _RETRY_MIN_SECONDS * 2 ** min(8, lane.consecutive_failures))
+                if reason == "ASR-RATE-LIMIT":
+                    delay = max(5.0, delay)
+                lane.consecutive_failures += 1
+                attempts += 1
+                retry_wait_ms += round(delay * 1000)
+                await asyncio.sleep(delay)
+                if not current():
+                    return
+                try:
+                    if (not self._source_ready(lane) or not lane.accepting or lane.source_closing is not None
+                            or self._capture_stalled(lane)):
+                        lane.recovery_device_gap = True
+                        await self._restore_source(lane, current)
+                    if not current():
+                        return
+                    key = self._recovery_key_getter()
+                    if not current():
+                        return
+                    self._create_task(lane, key, require_open=require_recovery_open)
+                    del key
+                    await self._open_lane(lane)
+                    if not current():
+                        return
+                    self._check_lane_ready(lane)
+                except CloudAsrError as error:
+                    if not self._recoverable(error):
+                        raise
+                    reason = error.code
+                    continue
+                if current():
+                    if (attempts == 1 and code == "ASR-AUDIO-GAP"
+                            and (details["capture_timing"] or {}).get("native_discontinuity") is True):
+                        lane.consecutive_failures = 0
+                    self._resume_stream(lane, code, details, attempts, retry_wait_ms)
+                return
+        except Exception as error:
+            if current():
+                if (lane.speaker is TranscriptSpeaker.CANDIDATE and isinstance(error, CloudAsrError)
+                        and error.code != "ASR-CLOSE-UNCONFIRMED" and self._on_gap is not None):
+                    self._revoke_candidate_pcm(lane)
+                    lane.native_gap_suspended = True
+                    self._notify_gap(lane.speaker, "suspended", self._suspension_code(error))
+                    await self._close_recognition(lane)
+                else:
+                    self._fail(error)
+        finally:
+            if self._lane_transitions.get(lane.speaker) is owner:
+                self._lane_transitions.pop(lane.speaker)
+
+    async def _interrupt_recovery(self, lane):
+        # Both callers have already fenced the producer. Cancelling an open
+        # can wait for socket rollback, so release retained samples first.
+        with lane.frame_lock:
+            self._discard_pending_pcm_locked(lane)
+        owner = self._lane_transitions.get(lane.speaker)
+        if owner is not None and lane.recovery_buffering:
+            owner.cancel()
+            await asyncio.gather(owner, return_exceptions=True)
+            if self._lane_transitions.get(lane.speaker) is owner:
+                self._lane_transitions.pop(lane.speaker)
 
     async def _suspend_candidate_recognition(self, lane):
         try:
-            await self._close_candidate_recognition(lane)
+            await self._close_recognition(lane)
         except Exception:
             # The close owner already published the unconfirmed release via self.failure.
             pass
         finally:
             self._lane_transitions.pop(lane.speaker)
 
-    async def _recover_lane(self, old, delay, code, recovery, *, capture_timing=None, queue_timing=None,
-                            native_early_retry_used=False, asr_disconnect=None):
-        loop = asyncio.get_running_loop()
-        lane = old
-        expires_at = loop.time() + _LANE_RECOVERY_CLOSE_TIMEOUT_SECONDS
-        deadline = asyncio.timeout_at(expires_at)
-        old_released = False
-        candidate = old.speaker is TranscriptSpeaker.CANDIDATE
-
-        def current():
-            if (not self.ready or self._closed or self._stop_requested()
-                    or not any(item is lane for item in self._lanes)):
-                return False
-            # A native result may return in the same turn as expiry, before
-            # the timer callback can run. Check before making it observable.
-            if loop.time() >= expires_at:
-                raise TimeoutError
-            return True
-
-        def require_replacement_open():
-            if self._candidate_close_requested(lane):
-                # The transport rechecks this after its connector returns,
-                # before sending run-task on the original replacement socket.
-                raise CloudAsrError("ASR-START-NOT-CONFIRMED")
-
-        async def settle_replacement_mute():
-            if self._candidate_close_requested(lane):
-                self._revoke_candidate_pcm(lane)
-                if lane.task is not None:
-                    await self._close_candidate_recognition(lane)
-
-        try:
-            async with deadline:
-                if not current() or self._stop_requested():
-                    return
-                # The final STOP read admits the attempt. Publish it before
-                # cancellation, IPC or any yield; a queued task spends nothing.
-                self._lane_recovery_used.value |= recovery
-                if not candidate:
-                    old.cancel.cancel()
-                if self._on_gap is not None and not self._candidate_close_requested(old):
-                    details = {} if capture_timing is None else {"capture_timing": capture_timing}
-                    if queue_timing is not None:
-                        details["queue_timing"] = queue_timing
-                    if asr_disconnect is not None:
-                        details["asr_disconnect"] = asr_disconnect
-                    self._on_gap(old.speaker, "reconnecting", code, **details)
-                if not current():
-                    return
-                if candidate:
-                    self._revoke_candidate_pcm(old)
-                    await self._close_candidate_recognition(old)
-                    if not current():
-                        return
-                    if self._candidate_close_requested(old):
-                        # Only recognition was retired. The original endpoint
-                        # can stay muted, but its old recognition identity
-                        # cannot confirm audio activity after the next unmute.
-                        old.capture_id = uuid4().hex
-                        old.accepting = True
-                        return
-                await self._close_lane(old)
-                if not current():
-                    return
-                if not candidate and getattr(old.task, "close_confirmed", False) is not True:
-                    raise CloudAsrError("ASR-CLOSE-UNCONFIRMED")
-                old_released = True
-
-                # Only a confirmed release starts the original backoff and
-                # full reopen allowance. Neither borrows time from retirement.
-                expires_at = loop.time() + delay + _LANE_OPEN_TIMEOUT_SECONDS
-                deadline.reschedule(expires_at)
-                await asyncio.sleep(delay)
-                if not current():
-                    return
-                endpoint = self._devices[0 if old.speaker is TranscriptSpeaker.INTERVIEWER else 1]
-                # The healthy lane may pause or resume while this owner waits.
-                slot = next(index for index, item in enumerate(self._lanes) if item is lane)
-                lane = self._new_lane(old.speaker)
-                # One closely spaced gap can recur before an otherwise healthy
-                # recording sends two seconds. Carry that spent retry to the
-                # replacement until it demonstrates a full new interval.
-                lane.native_early_retry_used = native_early_retry_used
-                self._lanes[slot] = lane  # STOP now owns this candidate before its first await.
-                if not current():
-                    return
-                endpoint, name = await self._recovery_endpoint(lane, endpoint, current)
-                if not current():
-                    return
-                if not self._candidate_close_requested(lane):
-                    key = self._recovery_key_getter()
-                    if not current():
-                        return
-                    if not self._candidate_close_requested(lane):
-                        self._create_task(lane, key, require_open=require_replacement_open if candidate else None)
-                        del key
-                        try:
-                            await self._open_lane(lane)
-                        except Exception:
-                            if not self._candidate_close_requested(lane):
-                                raise
-                if not current():
-                    return
-                await settle_replacement_mute()
-                await self._start_recovered_capture(lane, endpoint, name, current)
-                if not current():
-                    return
-                await settle_replacement_mute()
-                if not current():
-                    return
-                self._check_lane_ready(lane)
-                if self._on_gap is not None and not self._candidate_close_requested(lane):
-                    self._on_gap(lane.speaker, "resumed", code)
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            if not self._closed and not self._stop_requested():
-                # An unconfirmed original close cannot qualify for recheck.
-                if not isinstance(error, CloudAsrError):
-                    failure = CloudAsrError("ASR-LANE-RECOVERY-FAILED")
-                    if capture_failure := getattr(error, "capture_failure", None):
-                        failure.capture_failure = capture_failure
-                        failure.capture_speaker = lane.speaker.value
-                    error = failure
-                elif error.retryable and not old_released:
-                    error = CloudAsrError(error.code)
-                error.capture_speaker = lane.speaker.value
-                if candidate and old_released and self._on_gap is not None and error.code != "ASR-CLOSE-UNCONFIRMED":
-                    # The replacement was never published. A suspension must
-                    # settle the same capture ID as the reconnecting event.
-                    self._revoke_candidate_pcm(lane)
-                    lane.capture_id = old.capture_id
-                    lane.native_gap_suspended = True
-                    self._on_gap(lane.speaker, "suspended", self._suspension_code(error))
-                    try:
-                        await self._close_lane(lane)
-                    except Exception:
-                        self._fail(CloudAsrError("ASR-CLOSE-UNCONFIRMED"))
-                    return
-                self._fail(error)
-        finally:
-            self._lane_transitions.pop(old.speaker)
-
     def _accepts(self, lane):
         return self._accepting and lane.accepting and not self._closed and not self._stop_requested()
+
+    def _accepts_capture(self, lane):
+        """Whether the native source may keep appending frames.
+
+        Recognition admission is intentionally separate.  During a short ASR
+        outage the source remains open and feeds the bounded recovery buffer,
+        while the failed CloudAsrTask is being closed and replaced.
+        """
+        return (self._accepts(lane) and not self._candidate_close_requested(lane)
+                and lane.asr_admitted_after_qpc_ns is not None)
 
     def _candidate_close_requested(self, lane):
         return (lane.speaker is TranscriptSpeaker.CANDIDATE
@@ -1371,7 +1555,8 @@ class SessionAudio:
 
     def _accepts_pcm(self, lane):
         return (self._accepts(lane) and lane.asr_admitted_after_qpc_ns is not None
-                and not lane.overflowed and not self._candidate_close_requested(lane))
+                and not lane.recovery_buffering and not lane.overflowed
+                and not self._candidate_close_requested(lane))
 
     def _sink(self, lane):
         source = lane.source
@@ -1381,8 +1566,11 @@ class SessionAudio:
             untimed_gap = packet is None and frame.capture_discontinuity
             capture = self._source_state(lane) if untimed_gap else None
             with lane.frame_lock:
-                if source is not lane.source or not self._accepts_pcm(lane) or frame.capture_generation < lane.generation:
+                if source is not lane.source or not self._accepts_capture(lane) or frame.capture_generation < lane.generation:
                     return
+                # Count native progress before the sample-time gate. A driver
+                # idle callback can legitimately lack a QPC value after unmute.
+                lane.last_callback_ns = monotonic_ns()
                 if lane.waiting_for_candidate_permission:
                     # A packet arriving just after the ACK may have started
                     # while permission was still closed. Fence the first
@@ -1394,6 +1582,13 @@ class SessionAudio:
                 admitted = lane.qpc_window_admitted_frame
                 if boundary:
                     if packet is None:
+                        if (not frame.has_device_pcm and not frame.capture_discontinuity
+                                and not frame.gap_before_frames
+                                and lane.last_sequence == (identity[0], identity[1] - 1)):
+                            # Count a contiguous idle callback without admitting
+                            # untimed samples or concealing a real sequence gap.
+                            lane.last_sequence = identity
+                            return
                         if (capture is None or admitted is None or identity[0] != admitted[0]
                                 or identity <= admitted or capture[0] != "ready"
                                 or capture[1] not in (None, identity[0])):
@@ -1403,26 +1598,47 @@ class SessionAudio:
                         frame = replace(frame, samples=None)
                     elif not boundary <= packet[0] < packet[1]:
                         return
+                previous = lane.last_sequence
+                if previous is not None and identity <= previous:
+                    # Native/helper producers are idempotent at this boundary.
+                    # Replaying the same or an older packet would duplicate PCM
+                    # and corrupt the recovery clock, so discard it before any
+                    # queue or missing-frame accounting.
+                    return
+                if previous is not None and previous[0] == identity[0]:
+                    missing = identity[1] - previous[1] - 1
+                    if missing > frame.gap_before_frames:
+                        frame = replace(frame, gap_before_frames=missing)
+                lane.last_sequence = identity
                 wake = not lane.queue
-                if len(lane.queue) >= lane.frame_limit:
+                # First capture belongs to the hardware clock even if the
+                # cloud socket is being replaced or the live FIFO is full.
+                origin = lane.first_pcm_origin_ns
+                if (origin is not None and frame.has_device_pcm and not frame.capture_discontinuity
+                        and not frame.gap_before_frames
+                        and type(frame.captured_at_monotonic_ns) is int
+                        and origin <= frame.captured_at_monotonic_ns <= monotonic_ns()
+                        and isinstance(frame.samples, np.ndarray) and frame.samples.size
+                        and frame.sample_rate > 0 and frame.channels > 0 and frame.samples.size % frame.channels == 0
+                        and frame.samples.dtype.kind in "iuf" and np.isfinite(frame.samples).all()):
+                    lane.first_pcm_ms = (frame.captured_at_monotonic_ns - origin) // 1_000_000
+                    lane.first_pcm_origin_ns = None
+                    wake = True
+                if lane.recovery_buffering or lane.overflowed:
+                    if (block := self._keep_valid_samples(lane, frame)) is not None:
+                        lane.queue.append(block)
+                        self._trim_recovery_locked(lane)
+                    return
+                lane.queue.append(frame)
+                if lane.queue.exceeds(lane.live_limit_ns):
+                    # Latch the fault on the producer thread. Include this
+                    # very packet and any packets delivered before the wake.
                     lane.overflowed = True
-                    wake = True  # Report the exact loss even if a send is blocked.
+                    lane.recovery_started_ns = monotonic_ns()
+                    lane.recovery_limit_ns = self._recovery_ns()
+                    self._buffer_captured_pcm_locked(lane, AudioWindow())
+                    wake = True
                 else:
-                    lane.queue.append(frame)
-                    # Capture timestamp, not sender admission or device open.
-                    # Only the original enabled recording can establish this
-                    # receipt. A metadata-only gap or an empty block cannot.
-                    origin = lane.first_pcm_origin_ns
-                    if (origin is not None and frame.has_device_pcm and not frame.capture_discontinuity
-                            and not frame.gap_before_frames
-                            and type(frame.captured_at_monotonic_ns) is int
-                            and origin <= frame.captured_at_monotonic_ns <= monotonic_ns()
-                            and isinstance(frame.samples, np.ndarray) and frame.samples.size
-                            and frame.sample_rate > 0 and frame.channels > 0 and frame.samples.size % frame.channels == 0
-                            and frame.samples.dtype.kind in "iuf" and np.isfinite(frame.samples).all()):
-                        lane.first_pcm_ms = (frame.captured_at_monotonic_ns - origin) // 1_000_000
-                        lane.first_pcm_origin_ns = None
-                        wake = True  # A metadata-only block may have already woken the queue.
                     if (boundary and packet is not None and not frame.capture_discontinuity
                             and not frame.gap_before_frames and (admitted is None or identity > admitted)):
                         count = np.size(frame.samples)
@@ -1437,21 +1653,18 @@ class SessionAudio:
     def _wake_sender(self, lane):
         with lane.frame_lock:
             lane.wake_pending = False
-            if not self._accepts(lane):
+            if not self._accepts(lane) or lane.recovery_buffering:
                 return
             lost = lane.overflowed
             if not lost and lane.queue:
-                if lane.first_pcm_ms is not None:
-                    self.startup_ms[f"{lane.speaker.value.lower()}_first_pcm"] = lane.first_pcm_ms
-                    lane.first_pcm_ms = None
+                self._publish_first_pcm_locked(lane)
                 lane.frame_ready.set()
             if lost:
                 now = monotonic_ns()
                 timing = {"queued_frames": len(lane.queue)}
                 if lane.queue:
                     earliest = lane.queue[0].captured_at_monotonic_ns
-                    latest = lane.queue[-1].captured_at_monotonic_ns
-                    timing["queued_span_ms"] = max(0, latest - earliest) // 1_000_000
+                    timing["queued_span_ms"] = round(lane.queue.duration_ns / 1_000_000)
                     timing["oldest_wait_ms"] = max(0, now - earliest) // 1_000_000
                 if lane.sending_since_ns is not None:
                     timing["send_wait_ms"] = (now - lane.sending_since_ns) // 1_000_000
@@ -1498,16 +1711,15 @@ class SessionAudio:
         previous_generation = lane.generation
         if generation != previous_generation:
             lane.generation = generation
-            lane.capture_generation_start_sample = clock[0]
             lane.last_pcm_captured_at_ns = None
             lane.last_sound_sent = None
         elif lane.clocks:
             first, last, start_ns, end_ns, _ = clock
             previous_end_ns = lane.clocks[-1][3]
             if start_ns < previous_end_ns:
-                # Buffered reads can return faster than their PCM duration.
-                # Keep the admitted samples in order without closing a real gap.
-                clock = (first, last, previous_end_ns, previous_end_ns + (end_ns - start_ns), generation)
+                # A delayed read can straddle two queue drains. Maintain order
+                # without inventing speech after the last observed capture.
+                clock = (first, last, previous_end_ns, max(previous_end_ns, end_ns), generation)
         lane.clocks.append(clock)
         lane.samples = clock[1]
         for utterance, onset in lane.onsets.items():
@@ -1517,10 +1729,29 @@ class SessionAudio:
                 self.on_empty(lane.speaker, utterance)
             elif onset.pending_sample == clock[0] and onset.generation == generation:
                 # The start belongs to this chunk even if its clock is later evicted.
-                lane.onsets[utterance] = _Onset(clock[2], generation)
+                lane.onsets[utterance] = replace(onset, start_ns=clock[2], pending_sample=None)
                 if lane.speaker is TranscriptSpeaker.CANDIDATE and self._on_candidate_onset_confirmed is not None:
                     self._on_candidate_onset_confirmed(utterance, clock[2])
         return self._accepts_pcm(lane)
+
+    @staticmethod
+    def _acknowledge(lane, begin_sample, end_sample):
+        if end_sample <= begin_sample:
+            # A zero-width terminal settles its preview only. It does not
+            # establish an acoustic frontier for any earlier utterance.
+            return
+        # A terminal proves only its own acoustic interval. The first
+        # preview of earlier speech can still arrive after this terminal.
+        pending = lane.unconfirmed
+        pending.acknowledge(end_sample, begin_sample=begin_sample)
+        # A finalized phrase may retire its leading digital silence, never
+        # a nonzero sample or a block still owned by an open utterance.
+        earliest = min((onset.begin_sample for onset in lane.onsets.values()
+                        if onset.generation == lane.generation), default=begin_sample)
+        while (pending and pending[0].end_sample <= min(earliest, begin_sample)
+               and not pending[0].pcm.strip(b"\0")):
+            pending.popleft()
+        lane.consecutive_failures = 0
 
     async def _sentence(self, lane, sentence):
         task = lane.task
@@ -1534,29 +1765,42 @@ class SessionAudio:
         await self._startup_finished.wait()
         if not self._accepts_pcm(lane) or lane.task is not task:
             return
-        lane.last_network_progress = monotonic()
         try:
             utterance = sentence.task_id + ":" + str(sentence.sentence_id)
+            onset = lane.onsets.get(utterance)
+            begin, finish = sentence.begin_ms, sentence.end_ms
+            if begin < 0 and finish != -1 and onset is not None and onset.generation == lane.generation:
+                # Only the exact task and sentence can supply a missing start.
+                begin = onset.begin_sample / 16
             if sentence.is_final and not sentence.text:
-                onset = lane.onsets.pop(utterance, None)
+                lane.onsets.pop(utterance, None)
                 if not lane.candidate_onset_is_retired(onset):
                     self.on_empty(lane.speaker, utterance)
+                if finish is not None and 0 <= begin <= finish <= lane.samples / 16:
+                    self._acknowledge(lane, round(begin * 16), round(finish * 16))
                 return
-            begin_sample = round(sentence.begin_ms * 16)
+            position = onset
+            if begin < 0:
+                if not sentence.is_final or finish is None or onset is not None:
+                    return
+                # Preserve a final's words at its proven end. It supplies no
+                # interval ACK and must never use the next packet's start.
+                begin = finish
+                stamp, generation = self._time(lane, round(finish * 16), ending=True)
+                position = _Onset(stamp, generation, begin_sample=round(finish * 16))
+            begin_sample = round(begin * 16)
             if begin_sample > lane.samples:
                 raise CloudAsrError("ASR-AUDIO-CLOCK", retryable=True)
-            onset = lane.onsets.get(utterance)
-            position = onset
             if position is None:
                 start, generation = self._time(lane, begin_sample)
                 # The current frontier can announce open speech, but its
                 # preceding end time cannot prove the next chunk's start.
                 pending_sample = begin_sample if begin_sample == lane.samples else None
-                position = _Onset(start, generation, pending_sample)
+                position = _Onset(start, generation, pending_sample, begin_sample)
             start, generation = position.start_ns, position.generation
             if sentence.is_final:
-                end, end_generation = self._time(lane, round((sentence.end_ms or sentence.begin_ms) * 16),
-                                                 ending=True)
+                end_sample = round((finish if finish is not None else begin) * 16)
+                end, end_generation = self._time(lane, end_sample, ending=True)
                 if generation != end_generation:
                     raise CloudAsrError("ASR-AUDIO-GAP", retryable=True)
             if not self._accepts_pcm(lane):
@@ -1581,99 +1825,322 @@ class SessionAudio:
                 self.on_final(ConfirmedTranscript(self.scope, lane.speaker, lane.capture_id,
                     generation, utterance, 0, sentence.text, start, end,
                     sentence.received_ns))
+                self._acknowledge(lane, begin_sample, end_sample)
             elif sentence.text:
                 self.on_partial(lane.speaker, utterance, sentence.text, start)
         except Exception as error:
-            if (lane.speaker is TranscriptSpeaker.CANDIDATE and self._on_gap is not None
-                    and isinstance(error, CloudAsrError)):
+            if isinstance(error, CloudAsrError) and self.ready:
                 self._lane_failed(lane, error)
                 return
             self._fail(error)
             raise
 
+    @staticmethod
+    def _capture_end_ns(frame):
+        captured_ns = frame.captured_at_monotonic_ns
+        if not isinstance(frame, SentAudio):
+            packet = frame.capture_qpc_bounds_ns
+            # A queued raw frame can first reach this converter during
+            # replay. SentAudio already carries its corrected time.
+            if packet is not None and 0 < packet[0] < packet[1]:
+                # A native backlog can drain one callback at a time, leaving
+                # no shared queue to align. Convert verified QPC *age* only.
+                # Ignore one coarse Windows clock tick and never advance a
+                # capture time (including a burst already aligned in the FIFO).
+                age = perf_counter_ns() - packet[1]
+                if age > 0:
+                    measured_end = max(0, monotonic_ns() - age)
+                    if captured_ns - measured_end > 16_000_000:
+                        captured_ns = measured_end
+        return captured_ns
+
+    def _prepare_block(self, lane, frame, replaying):
+        captured_ns = self._capture_end_ns(frame)
+        if not isinstance(frame, SentAudio):
+            if frame.gap_before_frames or frame.capture_discontinuity:
+                if frame.samples is None:
+                    state, generation = self._source_state(lane)
+                    if state != "ready" or generation not in (None, frame.capture_generation):
+                        return None
+                # A discontinuity can precede a completely valid new packet.
+                # Keep the data once, without recycling the fault marker.
+                with lane.frame_lock:
+                    if (block := self._keep_valid_samples(lane, frame)) is not None:
+                        lane.queue.appendleft(block)
+                raise AudioFrameGap(lane.speaker, capture_timing=_capture_gap_timing(frame))
+            if ((gap := frame.native_capture_gap) is not None
+                    and gap.padded_frames > 0 and self._on_gap is not None):
+                self._notify_gap(lane.speaker, "padded", "ASR-AUDIO-GAP", capture_timing=_capture_gap_timing(frame))
+            if frame.samples is None or not np.size(frame.samples):
+                return None
+            try:
+                values = self._preprocessor.process(frame).samples
+            except NonFiniteAudioError:
+                raise CloudAsrError("ASR-PCM-NONFINITE") from None
+            if not np.isfinite(values).all():
+                raise CloudAsrError("ASR-PCM-NONFINITE")
+            pcm = (values * 32767).astype("<i2").tobytes()
+        else:
+            # Already normalized on its first trip. Do not quantize twice.
+            pcm = frame.pcm
+        generation = frame.capture_generation
+        if replaying:
+            # Only verified blocks retained before a physical reopen can
+            # cross to its new clock. Stale producer callbacks remain fenced.
+            _, active = self._source_state(lane)
+            if active is not None:
+                generation = active
+        return SentAudio(pcm, captured_ns, generation,
+                         frame.has_device_pcm, lane.samples + len(pcm) // 2)
+
+    @staticmethod
+    def _note_quiet(lane, end_ns, duration, compact=False, *, queued=False):
+        if duration <= 0:
+            return
+        start = max(0, end_ns - duration)
+        if lane.quiet_spans and end_ns < lane.quiet_spans[-1][1]:
+            return False  # Replaying earlier samples must not reorder the timeline.
+        while lane.quiet_spans and start <= lane.quiet_spans[-1][1] + 16_000_000:
+            left, _, known, earlier = lane.quiet_spans.pop()
+            duration += known
+            compact |= earlier
+            start = left
+            if not queued:
+                break
+            # A driver may deliver several 20 ms idle blocks together.
+            # Align compacted callbacks as the FIFO would, counting only
+            # observed samples. A scheduling gap alone adds no silence.
+            start = min(left, max(0, end_ns - duration))
+        lane.quiet_spans.append((start, end_ns, duration, compact))
+        return compact
+
+    def _completed_zero(self, lane, block, limit):
+        # Only after every chunk was admitted and its write completed. An
+        # unlabelled nonzero sample, however quiet, is never silence evidence.
+        duration = block.count * NS // 16000
+        if lane.zero_start_sample is None:
+            lane.zero_start_sample = block.start_sample
+        first = lane.zero_start_sample
+        pending = lane.unconfirmed
+        # Keep short hardware SILENT runs for capture and onset alignment.
+        # With older speech, a full VAD boundary already suffices.
+        vad_ms = self.settings.cloud_asr_silence_ms
+        older = bool(pending and pending[0].start_sample < first)
+        guard = vad_ms if older else max(round(_RECENT_SOUND_SECONDS * 1000), vad_ms)
+        # Leave space for a VAD interval when speech is already pending.
+        # Otherwise a new syllable can evict speech before we see its ACK.
+        squeeze = block.has_device_pcm and older and pending.exceeds(limit - vad_ms * 1_000_000)
+        with lane.frame_lock:
+            compact = self._note_quiet(lane, block.captured_at_monotonic_ns, duration, squeeze)
+        if compact or block.end_sample - first >= guard * 16:
+            pending.acknowledge(block.end_sample, begin_sample=first)
+        pending.trim(limit, track_evictions=True)
+
+    def _pause_between(self, previous, start_ns, spans, index, *, open_tail=False):
+        # Only restore a pause that was observed but removed from this
+        # socket's input. A scheduling stall alone proves nothing.
+        needed = self.settings.cloud_asr_silence_ms * 1_000_000
+        if start_ns > previous:
+            for i in range(index, -1, -1):
+                left, right, known, compact = spans[i]
+                if right <= previous:
+                    break
+                overlap = min(known, min(start_ns, right) - max(previous, left))
+                # A short idle gap fully surrounded by speech is not a VAD
+                # boundary. At the live edge, however, the pause can continue
+                # after reconnect. Real silent packets may cover part of a
+                # verified full gap on the next replay. Fill only the rest.
+                if overlap > 0 and (known >= needed or compact or open_tail):
+                    return min(overlap, needed) * ASR_RATE // NS
+        return 0
+
+    def _reserve_replay_pauses(self, lane):
+        # Compacted gaps must not turn seconds of retained sound into minutes
+        # of repeated silence. Reserve every device sample first, then whole
+        # observed separators, newest first, including the edge to live input.
+        plan = lane.replay_pauses
+        plan.clear()
+        if not lane.queue or not lane.quiet_spans:
+            return False
+        remaining = lane.recovery_limit_ns * ASR_RATE // NS
+        bounds = []
+        preceding_sound = False
+        for frame in lane.queue:
+            end = self._capture_end_ns(frame)
+            count = frame.count if isinstance(frame, SentAudio) else max(1, round(
+                np.size(frame.samples) // max(1, frame.channels) * ASR_RATE / max(1, frame.sample_rate)))
+            remaining -= count
+            # Keep the first hardware SILENT packet as capture evidence.
+            # Repeating idle before any sound cannot separate two utterances.
+            if not preceding_sound:
+                preceding_sound = (bool(frame.pcm.strip(b"\0")) if isinstance(frame, SentAudio)
+                                   else bool(np.any(frame.samples)))
+            bounds.append((end - count * NS // ASR_RATE, end, preceding_sound))
+        spans = tuple(lane.quiet_spans)
+        index = len(spans) - 1
+        following = spans[-1][1]
+        truncated = False
+        for start, end, preceding_sound in reversed(bounds):
+            while index >= 0 and spans[index][0] >= following:
+                index -= 1
+            pause = (self._pause_between(end, following, spans, index, open_tail=not plan)
+                     if preceding_sound else 0)
+            if pause > max(0, remaining):
+                truncated = True
+                pause = 0
+            remaining -= pause
+            plan.appendleft(pause)
+            following = start
+        plan.appendleft(0)  # No separator before the first retained packet.
+        return truncated
+
+    def _pause_samples(self, lane, start_ns):
+        if lane.replay_pauses:
+            pause = lane.replay_pauses.popleft()
+            # Recheck actual space if a native timestamp was refined later.
+            space = max(0, start_ns - lane.clocks[-1][3]) if lane.clocks else 0
+            return min(pause, space * ASR_RATE // NS)
+        with lane.frame_lock:
+            if not lane.clocks or not lane.quiet_spans:
+                return 0
+            return self._pause_between(lane.clocks[-1][3], start_ns, lane.quiet_spans,
+                                       len(lane.quiet_spans) - 1)
+
+    @staticmethod
+    def _cancel_catchup(lane):
+        if lane.catchup_timer is not None:
+            lane.catchup_timer.cancel()
+            lane.catchup_timer = None
+
+    def _finish_catchup(self, lane, task):
+        # This timer also releases a wait if the next write never completes.
+        # A new socket, a new recovery or STOP must never inherit this callback.
+        if lane.task is not task:
+            return
+        self._cancel_catchup(lane)
+        if self._accepts_pcm(lane) and self._on_replay_drained is not None:
+            try:
+                self._on_replay_drained(lane.speaker)
+            except Exception as error:
+                self._lane_failed(lane, error)
+
     async def _send(self, lane):
-        check_ready = getattr(lane.task, "check_ready_to_send", None)
+        task = lane.task
+        check_ready = getattr(task, "check_ready_to_send", None)
         try:
-            while self._accepts(lane):
+            while self._accepts(lane) and lane.task is task:
+                if lane.waiting_for_candidate_permission and self._candidate_close_requested(lane):
+                    # An explicit unmute is still awaiting desktop confirmation.
+                    # Do not open a replacement or exit the only sender if the
+                    # device disappears between the handshake and that ACK.
+                    lane.last_callback_ns = monotonic_ns()
+                    await asyncio.sleep(0.02)
+                    continue
                 if not self._source_ready(lane):
-                    # A lost endpoint requires a new device selection/start,
-                    # rather than spending the network-reconnect budget on it.
                     raise AudioSourceLost(lane.speaker)
                 try:
                     await asyncio.wait_for(lane.frame_ready.wait(), 0.02)
-                    with lane.frame_lock:
-                        if not self._accepts_pcm(lane):
-                            return
-                        frame = lane.queue.popleft()
-                        if lane.frame_limit > _FRAME_CAPACITY:
-                            # Retire extra startup capacity as the head drains;
-                            # normal live backpressure stays at 50 frames.
-                            lane.frame_limit = min(lane.frame_limit, len(lane.queue) + _FRAME_CAPACITY)
-                        if not lane.queue:
-                            # The producer shares this lock and schedules a
-                            # new wake if its next frame arrives to an empty lane.
-                            lane.frame_ready.clear()
-                    if frame.capture_generation < lane.generation:
-                        continue  # A delayed old frame cannot turn the lane's generation backwards.
-                    if frame.gap_before_frames or frame.capture_discontinuity:
-                        if frame.samples is None:
-                            state, generation = self._source_state(lane)
-                            if state != "ready" or generation not in (None, frame.capture_generation):
-                                continue  # This metadata-only gap belongs to the prior native open.
-                        raise AudioFrameGap(lane.speaker, capture_timing=_capture_gap_timing(frame))
-                    if ((native_gap := frame.native_capture_gap) is not None and native_gap.padded_frames
-                            and self._on_gap is not None):
-                        self._on_gap(lane.speaker, "padded", "ASR-AUDIO-GAP", capture_timing=_capture_gap_timing(frame))
-                    try:
-                        processed = self._preprocessor.process(frame)
-                    except NonFiniteAudioError:
-                        raise CloudAsrError("ASR-PCM-NONFINITE") from None
-                    values = processed.samples
-                    if not np.isfinite(values).all():
-                        raise CloudAsrError("ASR-PCM-NONFINITE")
-                    pcm = (values * 32767).astype("<i2").tobytes()
-                    end_ns = processed.captured_at_monotonic_ns
                 except TimeoutError:
-                    # Both capture sources already supply endpoint silence.
-                    # A delayed callback must not get a second PCM interval
-                    # here and then send its original samples when it arrives.
-                    if check_ready is not None and self._accepts(lane):
-                        check_ready()  # Observe receiver EOF even without a queued frame.
+                    if self._accepts_pcm(lane):
+                        if self.ready and self._capture_stalled(lane):
+                            raise AudioSourceLost(lane.speaker)
+                        if check_ready is not None:
+                            check_ready()
                     continue
-                start_ns = max(0, end_ns - len(pcm) * 1_000_000_000 // 32000)
+                with lane.frame_lock:
+                    if not self._accepts_pcm(lane) or lane.task is not task:
+                        return
+                    if not lane.queue:
+                        lane.frame_ready.clear()
+                        continue
+                    frame = lane.queue.take_for_send()
+                    lane.live_limit_ns = min(lane.live_limit_ns, lane.queue.duration_ns + _LIVE_NS)
+                    if not lane.queue:
+                        lane.frame_ready.clear()
+                replaying = lane.replay_remaining > 0
+                if not replaying and frame.capture_generation < lane.generation:
+                    continue
+                if (not replaying and lane.clocks and frame.capture_generation != lane.generation
+                        and (lane.onsets or lane.unconfirmed)):
+                    # Some native recorders reopen internally without ever
+                    # reporting a failed state to this coroutine. Rebase the
+                    # old unconfirmed tail and the first new block together.
+                    with lane.frame_lock:
+                        lane.queue.appendleft(frame)
+                    raise AudioFrameGap(lane.speaker, capture_timing=_capture_gap_timing(frame))
+                block = self._prepare_block(lane, frame, replaying)
+                if block is None:
+                    continue
+                pcm = block.pcm
+                end_ns = block.captured_at_monotonic_ns
+                start_ns = max(0, end_ns - len(pcm) * NS // 32000)
+                pause = self._pause_samples(lane, start_ns)
+                if pause:
+                    # Give the separator its own range on the replacement
+                    # socket, outside the audio cache. Preserve the exact
+                    # original start/end of the following speech.
+                    block = replace(block, end_sample=block.end_sample + pause)
+                    start_ns -= pause * NS // 16000
+                    pcm = bytes(pause * 2) + pcm
+                # Register before the first await. An EOF can precede either
+                # admission or completion of the write, even for a large block.
+                # All live chunks advance the original socket's sample
+                # clock below. Retain only hardware-backed chunks, including
+                # actual SILENT packets, at those original sample offsets.
+                zero = not block.pcm.strip(b"\0")
+                limit = lane.recovery_limit_ns if replaying else self._recovery_ns()
+                if block.has_device_pcm:
+                    lane.unconfirmed.append(block)
+                    # Keep an in-flight zero as well. A completed zero can be
+                    # compacted before it evicts speech. A failed write still
+                    # enters normal recovery and its usual bounded trim.
+                    if not zero:
+                        lane.unconfirmed.trim(limit, track_evictions=True)
                 for offset in range(0, len(pcm), 16384):
-                    # The peer lane can fail while this lane awaits a send.
-                    if not self._accepts_pcm(lane):
+                    if not self._accepts_pcm(lane) or lane.task is not task:
                         return
                     chunk = pcm[offset:offset + 16384]
                     samples = len(chunk) // 2
                     clock = (lane.samples, lane.samples + samples,
-                        start_ns + offset * 1_000_000_000 // 32000,
-                        start_ns + (offset + len(chunk)) * 1_000_000_000 // 32000,
-                        processed.capture_generation)
+                        start_ns + offset * NS // 32000,
+                        start_ns + (offset + len(chunk)) * NS // 32000, block.capture_generation)
                     lane.sending_since_ns = monotonic_ns()
                     try:
-                        await lane.task.send_pcm(
+                        await task.send_pcm(
                             chunk, on_admitted=lambda clock=clock: self._admit_pcm_clock(lane, clock),
                         )
                     finally:
                         lane.sending_since_ns = None
-                    if not self._accepts_pcm(lane):
+                    if not self._accepts_pcm(lane) or lane.task is not task:
                         return
                     if lane.samples == clock[0]:
-                        break  # The original capture changed before this chunk was admitted.
-                    if not frame.has_device_pcm:
-                        continue  # Keep the ASR clock, never claim a device receipt for software silence.
-                    lane.last_pcm_captured_at_ns = end_ns
-                    sent = values[offset // 2:offset // 2 + samples]
-                    if sent.max() >= _SOUND_PEAK or sent.min() <= -_SOUND_PEAK:
-                        lane.last_sound_sent = monotonic()
+                        # Native generation changed while waiting for admission.
+                        raise AudioFrameGap(lane.speaker)
+                    if block.has_device_pcm and offset + len(chunk) > pause * 2:
+                        lane.last_pcm_captured_at_ns = end_ns
+                        sent = np.frombuffer(chunk, dtype="<i2")
+                        if sent.max() >= _SOUND_PEAK * 32767 or sent.min() <= -_SOUND_PEAK * 32767:
+                            lane.last_sound_sent = monotonic()
+                if zero:
+                    self._completed_zero(lane, block, limit)
+                else:
+                    lane.zero_start_sample = None
+                if replaying:
+                    lane.replay_remaining -= 1
+                if (self._on_replay_drained is not None and not lane.replay_remaining
+                        and (replaying or lane.catchup_timer is not None)):
+                    with lane.frame_lock:
+                        behind = lane.queue.duration_ns > _LIVE_NS
+                    if not behind:
+                        self._finish_catchup(lane, task)
+                    elif lane.catchup_timer is None:
+                        lane.catchup_timer = self._loop.call_later(
+                            _MAX_CATCHUP_SECONDS, self._finish_catchup, lane, task)
         except asyncio.CancelledError:
             raise
         except Exception as error:
-            # A pending send can fail after pause or STOP revoked this lane.
-            # Only the original close owner can report a cleanup failure.
-            if lane.asr_admitted_after_qpc_ns is not None and not self._candidate_close_requested(lane):
+            if (lane.task is task and lane.asr_admitted_after_qpc_ns is not None
+                    and not self._candidate_close_requested(lane)):
                 self._lane_failed(lane, error)
 
     async def close(self):
@@ -1692,6 +2159,7 @@ class SessionAudio:
             self._startup_finished.set()
             for lane in self._lanes:
                 lane.cancel.cancel()
+                self._cancel_catchup(lane)
                 if self._prepared_devices is not None:
                     # Never retain pre-authorization PCM while waiting for
                     # the network's original open/close operation to settle.
@@ -1699,7 +2167,15 @@ class SessionAudio:
                         lane.queue.clear()
                         lane.frame_ready.clear()
             self._closing = asyncio.create_task(self._close_owned())
-        await asyncio.shield(self._closing)
+        try:
+            await asyncio.shield(self._closing)
+        except BaseException:
+            # A failed close is retryable. Preserve a successful task as the
+            # idempotent completion record, while allowing a later caller to
+            # create a fresh owner for an unconfirmed release.
+            if self._closing is not None and self._closing.done():
+                self._closing = None
+            raise
 
     async def _close_owned(self):
         self._key = ""
@@ -1707,6 +2183,7 @@ class SessionAudio:
         for task in pending:
             task.cancel()
         await asyncio.gather(*pending, return_exceptions=True)
+        self._lane_transitions.clear()
         results = await asyncio.gather(*(self._close_lane(lane) for lane in self._lanes),
                                        return_exceptions=True)
         for result in results:
@@ -1714,6 +2191,18 @@ class SessionAudio:
                 raise result
 
     async def _close_lane(self, lane):
+        if lane.close_confirmed:
+            return
+        if lane.closing is not None and lane.closing.done():
+            try:
+                lane.closing.result()
+            except BaseException:
+                # The previous owner completed with an unconfirmed release.
+                # Drop only that failed lane gate before the next retry.
+                lane.closing = None
+            else:
+                lane.close_confirmed = True
+                return
         if lane.closing is None:
             lane.accepting = False
             lane.cancel.cancel()
@@ -1723,24 +2212,83 @@ class SessionAudio:
     async def _close_lane_owned(self, lane):
         if lane.sender is not None:
             lane.sender.cancel()
-        operations = [lane.source.close()]
+
+        # Retain the exact source-close task. A confirmed capture release can
+        # coexist with an ASR close failure, and must not be repeated on retry.
+        source_in_operations = not lane.capture_close_confirmed
+        if source_in_operations and lane.source_closing is None:
+            lane.source_closing = asyncio.create_task(lane.source.close())
+        operations = []
+        source_index = None
+        if source_in_operations:
+            source_index = len(operations)
+            operations.append(asyncio.shield(lane.source_closing))
+        recognition_index = None
         if lane.recognition_closing is not None:
+            recognition_index = len(operations)
             operations.append(asyncio.shield(lane.recognition_closing))
         elif lane.task is not None:
-            operations.append(lane.task.close())
+            recognition_index = len(operations)
+            lane.recognition_closing = asyncio.create_task(lane.task.close())
+            operations.append(asyncio.shield(lane.recognition_closing))
         results = await asyncio.gather(*operations, return_exceptions=True)
         if lane.sender is not None:
             await asyncio.gather(lane.sender, return_exceptions=True)
         with lane.frame_lock:
-            lane.queue.clear()
-            lane.frame_ready.clear()
+            self._discard_pending_pcm_locked(lane)
+            lane.recovery_buffering = False
         lane.clocks.clear()
         lane.onsets.clear()
-        for result in results:
-            if isinstance(result, BaseException):
-                raise result
-        receipt = results[0]
-        if isinstance(receipt, CaptureStopReceipt) and not receipt.owner_close_confirmed:
-            raise CloudAsrError("ASR-CLOSE-UNCONFIRMED")
-        if lane.task is not None and getattr(lane.task, "close_confirmed", True) is not True:
-            raise CloudAsrError("ASR-CLOSE-UNCONFIRMED")
+
+        source_exception = None
+        source_unconfirmed = False
+        recognition_exception = None
+        recognition_unconfirmed = False
+        if source_index is not None:
+            source_result = results[source_index]
+            if isinstance(source_result, BaseException):
+                lane.source_closing = None
+                source_exception = source_result
+            elif not _capture_released(source_result):
+                # An unconfirmed receipt is a retry signal, not a terminal
+                # success. Recreate the source-close task on the next call.
+                lane.source_closing = None
+                # Native helper-parent ownership has a stable, source-level
+                # error contract. Preserve that contract on every retry so a
+                # second close cannot be misreported as an unrelated ASR
+                # retirement failure while the exact parent handles remain
+                # unconfirmed.
+                if getattr(source_result, "error_code", "") == "helper_parent_handles_close_unconfirmed":
+                    source_exception = RuntimeError("SoundCard helper 退出未确认。")
+                else:
+                    source_unconfirmed = True
+            else:
+                lane.capture_close_confirmed = True
+
+        if recognition_index is not None:
+            recognition_result = results[recognition_index]
+            if isinstance(recognition_result, BaseException):
+                lane.recognition_closing = None
+                recognition_exception = recognition_result
+            elif lane.task is not None and getattr(lane.task, "close_confirmed", True) is not True:
+                lane.recognition_closing = None
+                recognition_unconfirmed = True
+            else:
+                # A confirmed ASR close has released its transport and socket.
+                # Do not retain the closed task on a lane that survives long
+                # enough for diagnostics or a later capture transition.
+                lane.task = None
+            # Keep the closed recognition owner attached to the lane. The
+            # caller uses its confirmed receipt for late-send diagnostics, and
+            # the retained recognition_closing task remains the idempotent
+            # close owner on a later SessionAudio retry.
+
+        # Preserve the original operation ordering. Explicit operation errors
+        # win over receipt validation, with source before recognition.
+        close_failure = (source_exception or recognition_exception
+                         or (CloudAsrError("ASR-CLOSE-UNCONFIRMED") if source_unconfirmed else None)
+                         or (CloudAsrError("ASR-CLOSE-UNCONFIRMED") if recognition_unconfirmed else None))
+        if close_failure is not None:
+            raise close_failure
+        lane.close_confirmed = True
+

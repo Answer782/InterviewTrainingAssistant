@@ -6,6 +6,7 @@ from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from typing import Literal
 
+from .audio.buffer_limits import whole_buffer_seconds
 from .discourse import _INLINE_CODE_SPAN
 
 ANSWER_DETAIL_LEVELS = ("concise", "standard", "deep")
@@ -515,10 +516,12 @@ class AnswerPreferenceSlot:
     _INDEX_BITS = 16
     _INDEX_MASK = (1 << _INDEX_BITS) - 1
 
-    def __init__(self, context, initial: AnswerExpressionPreferences, *, final_delay_ms: int = 500) -> None:
+    def __init__(self, context, initial: AnswerExpressionPreferences, *, final_delay_ms: int = 500,
+                 recovery_buffer_seconds: float = 10.0) -> None:
         # Speech timing is sampled per admitted final, independently of the
         # expression preferences frozen for the entire logical question.
         self._final_delay = context.RawValue("I", final_delay_ms)
+        self._recovery_seconds = context.RawValue("I", self._whole_seconds(recovery_buffer_seconds))
         width = 4 * (MAX_CUSTOM_CODE_LANGUAGE_LENGTH + len(CUSTOM_CODE_LANGUAGE_PREFIX)) + 1
         self._custom = (context.RawArray("c", width), context.RawArray("c", width))
         self._state = context.RawValue("I", 0)
@@ -527,7 +530,17 @@ class AnswerPreferenceSlot:
     def read_final_delay_ms(self) -> int:
         return self._final_delay.value
 
-    def write(self, preferences: AnswerExpressionPreferences, *, final_delay_ms: int | None = None) -> None:
+    @staticmethod
+    def _whole_seconds(value):
+        return whole_buffer_seconds(value)
+
+    def read_recovery_buffer_seconds(self) -> int:
+        return self._recovery_seconds.value
+
+    def write(self, preferences: AnswerExpressionPreferences, *, final_delay_ms: int | None = None,
+              recovery_buffer_seconds: float | None = None) -> None:
+        if recovery_buffer_seconds is not None:
+            self._recovery_seconds.value = self._whole_seconds(recovery_buffer_seconds)
         if final_delay_ms is not None:
             self._final_delay.value = final_delay_ms
         version = ((self._state.value >> self._INDEX_BITS) + 1) & self._INDEX_MASK

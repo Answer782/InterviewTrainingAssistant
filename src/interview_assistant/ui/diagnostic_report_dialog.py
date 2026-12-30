@@ -1,6 +1,7 @@
 """Nonmodal, selectable receipt for a successful diagnostic export."""
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
+from PySide6.QtGui import QCloseEvent
 from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit, QPushButton, QVBoxLayout
 
 from .dialog_geometry import (
@@ -18,8 +19,11 @@ class DiagnosticReportDialog(WorkAreaDialog):
     def __init__(self, parent):
         super().__init__(parent)
         self.setObjectName("diagnosticReport")
-        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        # Reuse this child across rapid END/START transitions. Deleting it on
+        # close races late diagnostic events and can leave a blank dialog.
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setWindowTitle("诊断报告")
+        self._timeline = ""
         layout = QVBoxLayout(self)
         body = ReadableColumn(scroll_dialog_body(layout, fit_dialog=self))
         body.setContentsMargins(0, 0, 0, 0)
@@ -47,6 +51,38 @@ class DiagnosticReportDialog(WorkAreaDialog):
         for button in (self.copy, self.toggle, done):
             actions.addWidget(button)
         layout.addLayout(actions)
+
+    def _clear_surface_before_close(self) -> None:
+        """Retire the native surface before any accept/reject path."""
+        self.setUpdatesEnabled(False)
+        self.setWindowOpacity(0.0)
+        self.hide()
+        owner = self.parentWidget()
+        if owner is not None and owner.isVisible():
+            owner.raise_()
+            owner.update()
+            owner.repaint()
+
+    def showEvent(self, event: QEvent) -> None:  # noqa: N802 - Qt API
+        # Do not undo CaptureProtection's opacity fallback before the first
+        # painted frame. DWM cloak normally hides this interval, but when the
+        # cloak call is unavailable the frame ticket must keep the report
+        # transparent until _FirstFrame releases it.
+        frame = getattr(self, "_initial_frame", None)
+        if frame is None or getattr(frame, "_opacity", None) is None:
+            self.setWindowOpacity(1.0)
+        else:
+            self.setWindowOpacity(0.0)
+        self.setUpdatesEnabled(True)
+        super().showEvent(event)
+
+    def done(self, result: int) -> None:  # noqa: N802 - Qt API
+        self._clear_surface_before_close()
+        super().done(result)
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802 - Qt API
+        event.accept()
+        self.reject()
 
     def set_report(self, path, timeline):
         self._timeline = timeline

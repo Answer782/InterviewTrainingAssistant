@@ -34,12 +34,11 @@ def _compile(paths, stop, scratch, projects, project_id, epoch, context_digest):
                               check_cancelled=lambda: _check_stop(stop))
 
 
-def _self_check(paths, stop, _scratch, project_id, staged, question):
-    from .personal_materials import PersonalMaterials, check_prepared_pack
+def _self_check(paths, stop, _scratch, project_id, staged, question, expected_identity=None):
+    from .personal_materials import PersonalMaterials
 
-    prepared, _ = PersonalMaterials(paths)._prepared(project_id, staged)
-    return asyncio.run(check_prepared_pack(
-        prepared, question, passage_model_root=paths.models, check_cancelled=lambda: _check_stop(stop)))
+    return asyncio.run(PersonalMaterials(paths).self_check(
+        project_id, staged=staged, question=question, cancelled=stop, expected_identity=expected_identity))
 
 
 def _material_model_process(stop, connection, operation, paths, scratch, args):
@@ -123,6 +122,6 @@ def compile_in_worker(paths, prepared, destination, *, check_cancelled):
     ), check_cancelled=check_cancelled, destination=destination)
 
 
-def self_check_in_worker(paths, project_id, staged, question, *, cancelled):
-    return _run_model_work(paths, _self_check, (project_id, staged, question),
+def self_check_in_worker(paths, project_id, staged, question, *, cancelled, expected_identity=None):
+    return _run_model_work(paths, _self_check, (project_id, staged, question, expected_identity),
                            check_cancelled=lambda: _check_stop(cancelled))

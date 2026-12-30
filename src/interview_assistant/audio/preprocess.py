@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -45,6 +46,17 @@ class NonFiniteAudioError(ValueError):
     """Incoming samples cannot be represented as finite PCM."""
 
 
+# Only normalized, read-only time axes may cross frames or audio lanes.
+# Eight 4096-point float64 grids retain at most 256 KiB of sample positions.
+def _time_axis(length: int) -> np.ndarray:
+    axis = np.linspace(0.0, 1.0, num=length, endpoint=False)
+    axis.setflags(write=False)
+    return axis
+
+
+_frame_axis = lru_cache(maxsize=8)(_time_axis)
+
+
 class AudioPreprocessor:
     def __init__(self, target_sample_rate: int = 16_000) -> None:
         if target_sample_rate <= 0:
@@ -58,10 +70,19 @@ class AudioPreprocessor:
         if not np.isfinite(values).all():
             raise NonFiniteAudioError("audio contains non-finite samples")
         if frame.channels > 1:
-            values = values.reshape(-1, frame.channels).mean(axis=1, dtype=np.float64)
+            channels = values.reshape(-1, frame.channels)
+            if frame.channels == 2:
+                # Match mean's double accumulator, including its positive-zero initial sum.
+                values = np.add(channels[:, 0], channels[:, 1], dtype=np.float64)
+                values += 0.0
+                values *= 0.5
+            else:
+                values = channels.mean(axis=1, dtype=np.float64)
+            np.clip(values, -1.0, 1.0, out=values)
+            values = values.astype(np.float32)
         else:
-            values = values.reshape(-1)
-        values = np.clip(values, -1.0, 1.0).astype(np.float32, copy=False)
+            # Mono may alias the capture buffer. Always produce independent PCM.
+            values = np.clip(values.reshape(-1), -1.0, 1.0)
         if frame.sample_rate != self.target_sample_rate and values.size:
             values = self._resample(values, frame.sample_rate, self.target_sample_rate)
         return ProcessedAudioFrame(
@@ -82,9 +103,8 @@ class AudioPreprocessor:
     @staticmethod
     def _resample(values: np.ndarray, source_rate: int, target_rate: int) -> np.ndarray:
         target_length = max(1, round(values.size * target_rate / source_rate))
-        source_positions = np.linspace(0.0, 1.0, num=values.size, endpoint=False)
-        target_positions = np.linspace(0.0, 1.0, num=target_length, endpoint=False)
-        return np.interp(target_positions, source_positions, values).astype(np.float32)
+        axis = _frame_axis if max(values.size, target_length) <= 4096 else _time_axis
+        return np.interp(axis(target_length), axis(values.size), values).astype(np.float32)
 
 
 def trim_silence(

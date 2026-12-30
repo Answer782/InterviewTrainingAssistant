@@ -229,6 +229,8 @@ async def _test_cloud(lane, settings, read_key, task_factory, emit, stop_request
 
     if stop_requested():
         return
+    if getattr(settings, "asr_enabled", True) is not True:
+        raise CloudAsrError("START-ASR-DISABLED")
     lane.require_capture()
     try:
         key = read_key()
@@ -337,6 +339,11 @@ async def _run_audio_probe(stop_event, connection, settings, *, read_key,
 
     def emit(value):
         if not stop_requested():
+            if value["kind"] == "audio_probe_cloud" and value["status"] in ("complete", "failed"):
+                # The saved selection may have fallen back to a different
+                # endpoint. Only this worker knows which lane it opened.
+                device = lanes[value["speaker"]].device
+                value = {**value, "device_id": device.device_id if device is not None else ""}
             outbox.send(value)
 
     def capture_failed(lane, code):

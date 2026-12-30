@@ -129,6 +129,8 @@ class DeepSeekKeyStore:
         return bool(self.read())
 
     def write(self, key: str) -> None:
+        if type(key) is not str:
+            raise DeepSeekKeyStoreError("DeepSeek Key 必须是文本。")
         value = key.strip()
         if not value:
             self.delete()
@@ -139,7 +141,7 @@ class DeepSeekKeyStore:
             if self._secret_file.load() != raw:
                 raise DeepSeekKeyStoreError("DeepSeek Key 保存回读验证失败。")
             self.legacy_path.unlink(missing_ok=True)
-        except (OSError, SecretProtectionError) as exc:
+        except (OSError, SecretProtectionError, UnicodeError) as exc:
             raise DeepSeekKeyStoreError("DeepSeek Key 无法安全保存到 DPAPI 文件。") from exc
         self.migration_pending = False
         self.last_error = ""

@@ -215,9 +215,11 @@ async def iter_bounded_provider_stream(
                 # Judge content and slow-notice timing at the reader.
                 reader_ready_at = loop.time()
                 ready.set()
-        except asyncio.CancelledError:
-            # The consumer owns cancellation and waits for this task's close.
-            pass
+        except asyncio.CancelledError as exc:
+            # Only an intentional consumer shutdown can end this reader
+            # silently. A source that cancels itself did not supply EOF.
+            if not stop_requested:
+                reader_error = exc
         except BaseException as exc:
             reader_error = exc
             # Once the original read has reported its timeout, a later

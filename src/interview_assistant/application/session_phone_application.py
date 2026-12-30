@@ -10,9 +10,8 @@ from threading import Event, Thread
 from time import monotonic
 from uuid import uuid4
 
-from ..web.session_phone_server import load_or_create_role_tokens
+from ..web.session_phone_server import RECEIPT_COMMANDS, load_or_create_role_tokens
 from .session_host import _PhoneListenerOwner
-
 
 _PHONE_CALL_LIMIT = 8
 _READ_SECONDS = 2
@@ -26,6 +25,7 @@ class PhoneSceneCall:
     operation: str
     payload: dict
     response: Future
+    dispatch: Future | None = None
 
 
 class ApplicationPhone(_PhoneListenerOwner):
@@ -34,7 +34,7 @@ class ApplicationPhone(_PhoneListenerOwner):
     def __init__(self, paths, settings, *, address_reader=None, phone_factory=None):
         self._paths = paths
         self._settings = settings
-        self._requested_scene = ""
+        self._scene_state = ("", "")  # Active scene, or original ID while recovery is pending.
         self._requests: Queue[PhoneSceneCall] = Queue(maxsize=_PHONE_CALL_LIMIT)
         self._stop = Event()
         self._done = Event()
@@ -134,19 +134,35 @@ class ApplicationPhone(_PhoneListenerOwner):
             except RuntimeError:
                 pass
 
-    def set_scene(self, session_id):
-        if self._requested_scene != session_id:
-            # The HTTP scope check sees revocation before the loop consumes
-            # its cleanup callback, including while an old poll awaits IPC.
-            self._requested_scene = session_id
+    @property
+    def _requested_scene(self):
+        return self._scene_state[0]
+
+    def set_scene(self, session_id, *, recovering_session_id=""):
+        state = (session_id, "" if session_id else recovering_session_id)
+        if self._scene_state != state:
+            # Publish revocation and the optional proof together. An explicit
+            # END during recovery must invalidate the previous idle snapshot.
+            self._scene_state = state
             self._notify(self._retire_scene)
 
     def _retire_scene(self):
         if self.phone is not None:
             self.phone.retire_scene()
+        self._retire_projections()
+
+    def _retire_projections(self):
         for task in self._call_tasks.values():
             task.cancel()
         self._call_tasks.clear()
+
+    async def _stop_phone(self, *, closing_session=False):
+        try:
+            await super()._stop_phone(closing_session=closing_session)
+        finally:
+            # Cancelling the HTTP observers leaves the shared IPC read alive.
+            # A manual restart must not adopt it, even in the same scene.
+            self._retire_projections()
 
     def configure(self, settings):
         self._settings = settings
@@ -220,34 +236,51 @@ class ApplicationPhone(_PhoneListenerOwner):
         return "pending" if monotonic() < deadline else "unconfirmed"
 
     def next_request(self):
-        try:
-            return self._requests.get_nowait()
-        except Empty:
-            return None
+        while True:
+            try:
+                call = self._requests.get_nowait()
+            except Empty:
+                return None
+            # Only one side can claim the queued screenshot or expire it.
+            if call.dispatch is None or call.dispatch.set_running_or_notify_cancel():
+                return call
 
     async def _call_scene(self, session, operation, payload, seconds):
         if session != self._requested_scene or self.stop_requested():
             return None
         response = Future()
-        call = PhoneSceneCall(uuid4().hex, session, operation, payload, response)
+        dispatch = Future() if operation == "command" and payload.get("command") in RECEIPT_COMMANDS else None
+        call = PhoneSceneCall(uuid4().hex, session, operation, payload, response, dispatch)
         try:
             self._requests.put_nowait(call)
         except Full:
             return None
+        reply = asyncio.wrap_future(response)
         try:
-            return await asyncio.wait_for(asyncio.wrap_future(response), seconds)
+            if dispatch is not None:
+                done, _ = await asyncio.wait((reply,), timeout=seconds)
+                if not done and dispatch.cancel():
+                    return None
+                # Once claimed, a delayed IPC reply is not a refusal. Give
+                # that same operation one bounded grace period, never retry it.
+            return await asyncio.wait_for(reply, seconds)
         except TimeoutError:
-            return None
+            return {"error": "receipt_unconfirmed"} if dispatch is not None else None
+        finally:
+            response.cancel()
 
     async def _projection(self, operation):
-        session = self._requested_scene
+        session, recovering = self._scene_state
         if not session:
             if operation == "transcripts":
                 return {"session_id": "", "transcripts": ()}
-            return {"session_id": "", "phase": "等待开始本场", "scene_idle": True}
+            idle = {"session_id": "", "phase": "等待开始本场", "scene_idle": True}
+            if operation == "reader" and recovering:
+                idle.update(phase="recovering", recovering_session_id=recovering)
+            return idle
         key = (session, operation)
         task = self._call_tasks.get(key)
-        if task is None:
+        if task is None or task.done():
             task = self._call_tasks[key] = asyncio.create_task(self._call_scene(
                 session, operation, {}, _READ_SECONDS,
             ))

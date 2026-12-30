@@ -246,7 +246,13 @@ def _metadata(path: Path, *, missing: bool = False) -> os.stat_result | None:
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
-    return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_dev, info.st_ino
+    # ``st_ctime_ns`` is not a stable cross-API identity on Windows.  The
+    # lstat path exposes the creation-time field while fstat on an open handle
+    # may expose the metadata-change time, so the same unchanged file can
+    # compare unequal before and after opening.  Size, write time, device and
+    # inode remain stable across both calls and still detect replacement or
+    # content mutation for this local backup boundary.
+    return info.st_size, info.st_mtime_ns, info.st_dev, info.st_ino
 
 
 def _read_metadata(path: Path, *, max_bytes: int = _MAX_METADATA) -> tuple[bytes, tuple[int, ...]]:

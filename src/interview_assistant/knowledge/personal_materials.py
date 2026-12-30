@@ -161,7 +161,8 @@ class PersonalMaterials:
     def retry_retirement(self, project_id: str, *, cancelled=None) -> tuple[str, ...]:
         return retry_version_retirement(self.paths, project_id, cancelled=cancelled)
 
-    async def self_check(self, project_id: str, *, staged=False, question='', cancelled=None) -> tuple[CheckResult, ...]:
+    async def self_check(self, project_id: str, *, staged=False, question='', cancelled=None,
+                         expected_identity: tuple[str, str] | None = None) -> tuple[CheckResult, ...]:
         """Run cases from the verified manifest or a locally entered question."""
         from .passage_index import gte_asset_directory
 
@@ -169,9 +170,45 @@ class PersonalMaterials:
             from .material_model_worker import self_check_in_worker
 
             return await asyncio.to_thread(self_check_in_worker, self.paths, project_id, staged, question,
-                                           cancelled=cancelled or (lambda: False))
-        prepared, _row = await asyncio.to_thread(self._prepared, project_id, staged)
-        return await check_prepared_pack(prepared, question, passage_model_root=self.paths.models)
+                                           cancelled=cancelled or (lambda: False), expected_identity=expected_identity)
+
+        def check_cancelled():
+            if cancelled is not None and cancelled():
+                raise PackRegistryError("本地资料包操作已取消。")
+
+        check_cancelled()
+        try:
+            prepared, _row = await asyncio.to_thread(self._prepared, project_id, staged)
+        except FileNotFoundError as exc:
+            raise PackRegistryError("资料版本已变化或文件缺失，请重新预览后测试。") from exc
+        if expected_identity is not None and (prepared.pack_epoch, prepared.material_fingerprint) != expected_identity:
+            raise PackRegistryError("资料版本已变化，请重新预览后测试。")
+        check_cancelled()
+        results = await check_prepared_pack(prepared, question, passage_model_root=self.paths.models,
+                                            check_cancelled=check_cancelled)
+        check_cancelled()
+        if expected_identity is not None:
+            try:
+                await asyncio.to_thread(
+                    self._verify_checked_version, project_id, staged, expected_identity[1], check_cancelled)
+            except FileNotFoundError as exc:
+                raise PackRegistryError("资料版本已变化或文件缺失，请重新预览后测试。") from exc
+        return results
+
+    def _verify_checked_version(self, project_id, staged, fingerprint, check_cancelled):
+        # Recheck the files and the selected slot after a potentially long local measurement.
+        if staged:
+            from .material_versions import version_registry
+            registry = version_registry(self.paths, project_id, fingerprint)
+        else:
+            registry = ProjectPackRegistry(self.paths)
+        if registry.material_fingerprint_changed(project_id, fingerprint, check_cancelled=check_cancelled):
+            raise PackRegistryError("测试期间资料包已变化，请重新预览后测试。")
+        if staged:
+            row = read_local_catalog(self.paths).get("material_versions", {}).get(project_id, {})
+            if row.get("staged") != fingerprint:
+                raise PackRegistryError("待试用版本已变化，请重新预览后测试。")
+        check_cancelled()
 
 
 async def check_prepared_pack(prepared, question='', *, passage_model_root=None,
@@ -196,14 +233,16 @@ async def check_prepared_pack(prepared, question='', *, passage_model_root=None,
             # Report alias diagnostics for the same result without re-ranking
             # it through the older context evidence selector.
             diagnostics = await asyncio.to_thread(
-                lambda: retriever._compound_diagnostics(
+                lambda: {} if retriever._is_hard_negative(text) else retriever._compound_diagnostics(
                     text, PASSAGE_LIMIT, retriever._compound_groups(text), {}, retrieval.hits))
         else:
             retrieval, diagnostics = await retriever.retrieve_many_with_diagnostics(
                 text, limit=min(DEFAULT_COMPOUND_EVIDENCE_LIMIT, prepared.context.maximum_evidence_chunks),
             )
         evidence = tuple(item.evidence_id for item in retrieval.hits)
-        anchors = tuple(dict.fromkeys(
+        # A denied query can have matching rules in its diagnostic trace,
+        # but the retrieval gate stopped before any of them could be used.
+        anchors = () if diagnostics.get("status") == "hard_negative" else tuple(dict.fromkeys(
             item for group in diagnostics.get("groups", ()) for item in group.get("query_alias_anchors", ())))
         locators = tuple(item.location for item in retrieval.hits)
         if expected_fixed is None and not expected_evidence:
@@ -211,7 +250,8 @@ async def check_prepared_pack(prepared, question='', *, passage_model_root=None,
         else:
             status = "passed" if (
                 (expected_fixed is None or set(fixed) == set(expected_fixed))
-                and all(any(expected in label for label in (*evidence, *locators))
+                and all((expected in evidence if re.fullmatch(r"context:[0-9a-f]{16}:[0-9]+", expected)
+                         else any(expected in label for label in (*evidence, *locators)))
                         for expected in expected_evidence)) else "mismatch"
         results.append(CheckResult(case_id, text, fixed, evidence, anchors, status))
     return tuple(results)
@@ -230,14 +270,14 @@ def parse_self_check(value):
             raise PackRegistryError("资料包自检案例字段无效。")
         case_id, question = item.get("id"), item.get("question")
         if (not isinstance(case_id, str) or not _CASE_ID.fullmatch(case_id) or case_id in seen
-                or not isinstance(question, str) or not 0 < len(question.strip()) <= 4096):
+                or not isinstance(question, str) or len(question) > 4096 or not question.strip()):
             raise PackRegistryError("资料包自检案例 ID 或问题无效。")
         seen.add(case_id)
         requested = []
         for field in ("fixed_ids", "evidence_contains"):
             expected = item.get(field, [])
             if (not isinstance(expected, list) or len(expected) > 16 or any(
-                    not isinstance(term, str) or not 0 < len(term.strip()) <= 128 for term in expected)):
+                    not isinstance(term, str) or len(term) > 128 or not term.strip() for term in expected)):
                 raise PackRegistryError("资料包自检预期项无效。")
             requested.append(tuple(expected))
         cases.append((case_id, question, requested[0] if "fixed_ids" in item else None, requested[1]))

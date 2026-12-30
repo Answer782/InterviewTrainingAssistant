@@ -63,10 +63,21 @@ class _OpenAIUltrafastRoute:
 class _OpenAIUltrafastStream:
     def __init__(self):
         self._received_text = sha256()
+        self._response_id = None
 
     def receive(self, native_event):
         """Translate visible deltas and bind successful completion to the final response."""
         kind = native_event.get("type")
+        if kind != "error" and native_event.get("error") is not None:
+            return _error(native_event["error"]), True
+        response = native_event.get("response")
+        # An omitted ID is compatible. Two explicit response IDs must agree.
+        for identity in (native_event.get("response_id"),
+                         response.get("id") if isinstance(response, dict) else None):
+            if identity is not None:
+                if not isinstance(identity, str) or not identity or self._response_id not in (None, identity):
+                    return _error(), True
+                self._response_id = identity
         if kind == "response.output_text.delta":
             delta = native_event.get("delta")
             if not isinstance(delta, str):
@@ -80,7 +91,6 @@ class _OpenAIUltrafastStream:
         if kind not in ("response.completed", "response.incomplete", "response.failed"):
             return None, False
 
-        response = native_event.get("response")
         if not isinstance(response, dict) or kind != f"response.{response.get('status')}":
             return _error(), True
         text, reason, error = _read_response(response)

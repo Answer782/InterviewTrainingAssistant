@@ -21,14 +21,18 @@ NAME = "InterviewAssistantSimplified"
 ARCHIVE_NAME = f"{NAME}-windows-x64.zip"
 PORTABLE_MARKER = "portable-mode.txt"
 MAX_PACKAGE_BYTES = 1_000_000_000
+MATH_RENDERER = "src/interview_assistant/answer/tex_svg.js"
+MATH_LICENSE = "docs/licenses/mathjax-3.2.2-LICENSE.txt"
+RUNTIME_FILES = ("src/interview_assistant/ui/check_mark.png", MATH_RENDERER)
 PUBLIC_FILES = (
     "README.md", "LICENSE", "docs/PORTABLE_WINDOWS.md", "docs/LOCAL_PROJECT_PACK.md",
     "docs/PROJECT_PACK_FICTIONAL_EXAMPLE.zip", "docs/preview-desktop.png",
     "docs/privacy.md", "docs/THIRD_PARTY_NOTICES.md", "docs/licenses/tokenizers-0.23.2-LICENSE.txt",
     "docs/licenses/flagembedding-MIT.txt", "docs/licenses/legacy-application-MIT.txt",
-    "docs/licenses/qt/GPL-3.0-only.txt", "docs/licenses/qt/LGPL-3.0-only.txt",
+    "docs/licenses/qt/GPL-3.0-only.txt", "docs/licenses/qt/LGPL-3.0-only.txt", MATH_LICENSE,
 )
-QT_MODULES = ("QtCore", "QtGui", "QtWidgets")
+QT_MODULES = ("QtCore", "QtGui", "QtWidgets", "QtNetwork", "QtQml", "QtSvg")
+QT_DLLS = frozenset(f"qt6{module[2:].lower()}.dll" for module in QT_MODULES)
 QT_PLUGINS = (
     "pyside6/plugins/platforms/qwindows.dll",
     "pyside6/plugins/styles/qmodernwindowsstyle.dll",
@@ -39,9 +43,10 @@ NUMPY_LINALG_EXTENSION = "numpy/linalg/_umath_linalg.cp311-win_amd64.pyd"
 # PE imports determine the matching OpenBLAS and Visual C++ runtime DLLs.
 REQUIRED_NATIVE_MEMBERS = frozenset((
     *(f"pyside6/{module.lower()}.pyd" for module in QT_MODULES),
-    *(f"pyside6/qt6{module[2:].lower()}.dll" for module in QT_MODULES),
+    *(f"pyside6/{dll}" for dll in QT_DLLS),
     *QT_PLUGINS,
-    "pyside6/pyside6.abi3.dll", "shiboken6/shiboken6.abi3.dll", "shiboken6/shiboken.pyd",
+    "pyside6/pyside6.abi3.dll", "pyside6/pyside6qml.abi3.dll",
+    "shiboken6/shiboken6.abi3.dll", "shiboken6/shiboken.pyd",
     NUMPY_ARRAY_EXTENSION, NUMPY_LINALG_EXTENSION, "numpy/fft/_pocketfft_umath.cp311-win_amd64.pyd",
 ))
 _CRT_DLL_PREFIXES = ("msvcp140", "vcruntime140", "concrt140", "vccorlib140", "vcomp140")
@@ -90,8 +95,13 @@ def _keep_bundle_entry(target: str) -> bool:
     # build machine's PATH must not become a redistributable input.
     if basename.startswith(("api-ms-win-", "ext-ms-win-")) or basename == "ucrtbase.dll":
         return False
+    # QJSEngine executes the local typesetter without a QML scene or Qt Quick.
+    if name.startswith("pyside6/qml/"):
+        return False
+    if name.startswith("pyside6/qt") and name.endswith(".pyd"):
+        return name in REQUIRED_NATIVE_MEMBERS
     if basename.startswith("qt6") and basename.endswith(".dll"):
-        return basename in {"qt6core.dll", "qt6gui.dll", "qt6widgets.dll"}
+        return basename in QT_DLLS
     if any(part in name for part in ("providers_cuda", "providers_tensorrt", "directml", "cudnn", "cublas")):
         return False
     if name.startswith("pyside6/plugins/"):
@@ -111,24 +121,26 @@ from PyInstaller.utils.hooks import collect_data_files
 
 stage = Path({str(stage)!r})
 sys.path.insert(0, str(stage))
-from portable_build_helper import _keep_bundle_entry, QT_MODULES
+from portable_build_helper import _keep_bundle_entry, QT_MODULES, RUNTIME_FILES
 binary_roots = {{Path(sys.base_prefix).resolve(), Path(sys.prefix).resolve()}}
-qt_excludes = ["PySide6." + path.stem for path in Path(PySide6.__file__).parent.glob("Qt*.pyd")
+qt_root = Path(PySide6.__file__).parent
+qt_excludes = ["PySide6." + path.stem for path in qt_root.glob("Qt*.pyd")
                if path.stem not in QT_MODULES]
 analysis = Analysis([str(stage / "entry.py")], pathex=[str(stage / "src")],
-    binaries=[], datas=[(str(stage / "project_registry.json"), "config"),
-                        (str(stage / {PORTABLE_MARKER!r}), "."),
-                        (str(stage / "src/interview_assistant/ui/check_mark.png"), "interview_assistant/ui")]
-                        + collect_data_files("soundcard", includes=["mediafoundation.py.h"])
-                        + collect_data_files("PySide6", includes=["translations/qtbase_zh_CN.qm"])
-                        + collect_data_files("winrt", includes=["**/_table.pywinrt"]),
-    hiddenimports=["soundcard.mediafoundation", "_cffi_backend", "onnxruntime",
+    binaries=[(str(qt_root / "pyside6qml.abi3.dll"), "PySide6")],
+    datas=[(str(stage / "project_registry.json"), "config"), (str(stage / {PORTABLE_MARKER!r}), ".")]
+          + [(str(stage / name), Path(name).relative_to("src").parent.as_posix()) for name in RUNTIME_FILES]
+          + collect_data_files("soundcard", includes=["mediafoundation.py.h"])
+          + collect_data_files("PySide6", includes=["translations/qtbase_zh_CN.qm"])
+          + collect_data_files("winrt", includes=["**/_table.pywinrt"]),
+    hiddenimports=["PySide6." + module for module in QT_MODULES] +
+                  ["soundcard.mediafoundation", "_cffi_backend", "onnxruntime",
                    "tokenizers", "websockets.asyncio.client", "winrt.windows.foundation",
                    "winrt.windows.foundation.collections"],
     excludes=qt_excludes + ["torch", "transformers", "torchaudio", "torchvision", "faster_whisper",
         "ctranslate2", "nvidia", "av", "qasync", "sounddevice", "pyaudio", "pyaudiowpatch", "webrtcvad",
         "onnxruntime.quantization", "onnxruntime.transformers"],
-    hookspath=[], runtime_hooks=[], noarchive=False)
+    hookspath=[str(stage / "hooks")], runtime_hooks=[], noarchive=False)
 
 analysis.binaries = [item for item in analysis.binaries if _keep_bundle_entry(item[0])]
 analysis.datas = [item for item in analysis.datas if _keep_bundle_entry(item[0])]
@@ -173,7 +185,7 @@ def _stage_sources(stage: Path) -> dict[str, str]:
         if staged != original:
             destination.write_bytes(staged)
         inventory[relative.as_posix()] = hashlib.sha256(staged).hexdigest()
-    for relative in (*PUBLIC_FILES, "src/interview_assistant/ui/check_mark.png",
+    for relative in (*PUBLIC_FILES, *RUNTIME_FILES,
                      "requirements.lock", "maintenance/build_portable.py",
                      "maintenance/build_environment.py",
                      "maintenance/portable_sources.py"):
@@ -186,6 +198,13 @@ def _stage_sources(stage: Path) -> dict[str, str]:
         raise ValueError("Source inputs changed during snapshot; retry with a new output directory")
     (stage / "entry.py").write_text(WRAPPER, encoding="utf-8")
     _copy(stage / "maintenance/build_portable.py", stage / "portable_build_helper.py")
+    # The default QtQml hook copies all installed QML plugins and their Qt Quick dependencies.
+    # Use the normal binding dependency scan without collecting the QML import tree.
+    (stage / "hooks").mkdir()
+    (stage / "hooks/hook-PySide6.QtQml.py").write_text(
+        "from PyInstaller.utils.hooks.qt import add_qt6_dependencies\n"
+        "hiddenimports, binaries, datas = add_qt6_dependencies(__file__)\n", encoding="utf-8",
+    )
     (stage / PORTABLE_MARKER).write_bytes(b"1\n")
     (stage / "project_registry.json").write_text(
         '{"schema_version": 1, "formal_projects": []}\n', encoding="utf-8",
@@ -270,8 +289,8 @@ def _native_component(name: str) -> str | None:
     basename = normalized.rpartition("/")[2]
     if basename.startswith(_CRT_DLL_PREFIXES):
         return "Microsoft Visual C++ runtime"
-    if normalized.startswith(("pyside6/", "shiboken6/")) or basename in {
-        "qt6core.dll", "qt6gui.dll", "qt6widgets.dll", "pyside6.abi3.dll", "shiboken6.abi3.dll",
+    if normalized.startswith(("pyside6/", "shiboken6/")) or basename in QT_DLLS or basename in {
+        "pyside6.abi3.dll", "pyside6qml.abi3.dll", "shiboken6.abi3.dll",
     }:
         return "Qt, PySide6 and Shiboken"
     return None
@@ -346,8 +365,11 @@ def _verify_native_imports(archive: ZipFile, binaries: dict[str, str], executabl
         if name in {NUMPY_ARRAY_EXTENSION, NUMPY_LINALG_EXTENSION} and not openblas:
             raise ValueError(f"Required NumPy extension has no OpenBLAS import: {name}")
         crt = {dll for dll in imports if dll.startswith(_CRT_DLL_PREFIXES) and dll.endswith(".dll")}
-        for dll in sorted(openblas | crt):
-            if dll in openblas or "-" in dll:
+        qt = {dll for dll in imports if dll.startswith(("qt6", "pyside6", "shiboken6")) and dll.endswith(".dll")}
+        for dll in sorted(openblas | crt | qt):
+            if dll in qt:
+                providers = (f"shiboken6/{dll}" if dll.startswith("shiboken6") else f"pyside6/{dll}",)
+            elif dll in openblas or "-" in dll:
                 # The NumPy wheel adds numpy.libs to DLL resolution. This
                 # includes the upstream wheel's renamed CRT when imported.
                 providers = (f"numpy.libs/{dll}",)
@@ -431,6 +453,17 @@ def _publish_archive_files(files: list[tuple[Path, Path]]) -> None:
         raise
 
 
+def _verify_bundled_files(archive: ZipFile, package: str, files: dict[str, str], kind: str) -> None:
+    for member, expected in files.items():
+        try:
+            with archive.open(f"{package}/{member}") as stream:
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        except KeyError as error:
+            raise ValueError(f"Bundled {kind} missing from archive: {member}") from error
+        if actual != expected:
+            raise ValueError(f"Bundled {kind} digest mismatch in archive: {member}")
+
+
 def _write_archive(
     package: Path, target: Path, *, require_native_notice: bool = False,
     build_receipt: dict[str, object] | None = None,
@@ -476,14 +509,14 @@ def _write_archive(
             retrieval = (build_receipt or {}).get("retrieval_assets_sha256", {})
             if not isinstance(retrieval, dict):
                 raise ValueError("Invalid bundled retrieval asset inventory")
-            for member, expected in retrieval.items():
-                try:
-                    with archive.open(f"{package.name}/{member}") as stream:
-                        actual = hashlib.file_digest(stream, "sha256").hexdigest()
-                except KeyError as error:
-                    raise ValueError(f"Bundled retrieval asset missing from archive: {member}") from error
-                if actual != expected:
-                    raise ValueError(f"Bundled retrieval asset digest mismatch in archive: {member}")
+            _verify_bundled_files(archive, package.name, retrieval, "retrieval asset")
+            inputs = (build_receipt or {}).get("inputs_sha256")
+            if inputs:
+                # A successful PyInstaller analysis does not guarantee that a data file
+                # reached the exact path used by Path(__file__).with_name() in the EXE.
+                assets = {"_internal/" + name.removeprefix("src/"): inputs[name] for name in RUNTIME_FILES}
+                assets[MATH_LICENSE] = inputs[MATH_LICENSE]
+                _verify_bundled_files(archive, package.name, assets, "runtime asset")
         digest = _sha256(temporary)
         staged_checksum = staged / checksum.name
         staged_checksum.write_text(f"{digest}  {target.name}\n", encoding="ascii")

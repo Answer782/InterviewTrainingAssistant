@@ -23,13 +23,20 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, fields, replace
 from enum import Enum
 from time import monotonic
-from typing import TYPE_CHECKING, NoReturn
+from typing import TYPE_CHECKING, NoReturn, Protocol
 from uuid import UUID, uuid4
 
 from .bundle_sections import MAX_BUNDLE_MEMBERS, MAX_RESPONSE_TEXT_BYTES, parse_bundle_sections
 
 if TYPE_CHECKING:
-    from ..session.contracts import RuntimeScope
+    class RuntimeScope(Protocol):
+        """Structural identity required to fence one answer attempt."""
+
+        project_id: str
+        pack_epoch: str
+        session_id: str
+        question_id: str
+        revision: int
 
 BUNDLE_PROTOCOL_VERSION = "INTERVIEW_ANSWER_BUNDLE_V1"
 MAX_MEMBER_TEXT_BYTES = 320 * 1024
@@ -759,13 +766,14 @@ class AnswerRequestBundle:
         if self.member_count == 1:
             text = str(response_text or "")
             too_large = len(text.encode("utf-8")) > MAX_RESPONSE_TEXT_BYTES
+            answered = not too_large and bool(text.strip())
             return CoverageReceipt(
                 self.bundle_id,
                 1,
-                () if too_large else (1,),
-                (1,) if too_large else (),
-                not too_large and bool(text.strip()),
-                "response_too_large" if too_large else "empty_response" if not text.strip() else "",
+                (1,) if answered else (),
+                () if answered else (1,),
+                answered,
+                "response_too_large" if too_large else "" if answered else "empty_response",
             )
         text = str(response_text or "")
         sections = parse_bundle_sections(text, self.member_count)
