@@ -103,9 +103,11 @@ def test_frozen_portable_entry_uses_executable_location_and_custom_data(monkeypa
         def release(self):
             pass
 
-    def guardian(desktop, paths, session_ended, mute_intent, **kwargs):
+    def guardian(desktop, paths, session_ended, mute_intent, desktop_seen=None, **kwargs):
         assert not session_ended.value
         assert not mute_intent.value
+        assert desktop_seen is not None
+        assert not desktop_seen.value
         launched.append(paths)
         return 0
 
