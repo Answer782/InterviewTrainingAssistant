@@ -31,7 +31,7 @@ def parse_structured_answer(value: str) -> ParsedAnswer:
     text = value.strip()
     try:
         raw = json.loads(text)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         if text.startswith(("{", "[")):
             return ParsedAnswer("", "", (), "提供商返回的结构化内容不完整或无效", False)
         return ParsedAnswer(text, "", (), "提供商未返回结构化内容", False)

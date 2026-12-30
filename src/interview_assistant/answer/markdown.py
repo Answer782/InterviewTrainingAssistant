@@ -9,16 +9,35 @@ The caller retains the original answer and owns all business state.
 from __future__ import annotations
 
 import re
+from collections.abc import Callable, Collection
 from html import escape
 
-# A shorter opener cannot rescue an invalid suffix. Keep the maximal run.
-_FENCE = re.compile(r"^ {0,3}(`{3,}+|~{3,}+)([^`]*)$")
+from .formulas import _READING_NOTE as _READING_PARENTHESES
+from .formulas import FENCE as _FENCE
+from .formulas import Formula, fence_closer, split_math
+from .formulas import code_spans as _code_spans
+
+_SLOT = re.compile(r"[\ue000-\uf8ff]")
+# Keep terminal punctuation on the equation's line, even outside emphasis.
+_MATH_SLOT = re.compile(r"([\ue000-\uf8ff])((?:</(?:strong|em|del)>)*[。！？；、，：,.!?;:…）】》’”」』]+)?")
+# A word-joiner brackets a presentation-only line break.  Qt keeps the
+# character in its plain-text representation, allowing EquationLayout to
+# remove the synthetic break when the answer is copied while the browser still
+# lays the pronunciation annotation out on a separate visual row.
+_VISUAL_BREAK = "\u2060"
+_HTML_CODE_BLOCK = re.compile(r"<pre\b[^>]*>.*?</pre\s*>|<code\b[^>]*>.*?</code\s*>", re.DOTALL | re.IGNORECASE)
+_HTML_BLOCK_OPEN = re.compile(r"<(?:p|li|td|th|h[1-6]|blockquote)\b[^>]*>\s*$", re.IGNORECASE)
+_HTML_BLOCK_CLOSE = re.compile(r"^\s*</(?:p|li|td|th|h[1-6]|blockquote)\s*>", re.IGNORECASE)
+_HTML_BREAK_END = re.compile(r"(?:<br\s*/?>)\s*$", re.IGNORECASE)
 _LIST = re.compile(r"^(?P<indent>[ \t]*)(?:[-+*]|(?P<number>[0-9]{1,9})[.)])[ \t]+(?P<body>\S.*)$")
 _TASK = re.compile(r"^\[([ xX])\][ \t]+(\S.*)$")
 _MAX_LIST_DEPTH = 6
+# Bound the layout grid as well as the serialized text. A short row can
+# otherwise force both Qt and the phone to allocate a whole header width.
+_MAX_TABLE_COLUMNS = 64
+_MAX_TABLE_CELLS = 4096
 _HEADING = re.compile(r"^ {0,3}(#{1,6})[ \t]+(\S.*)$")
 _HEADING_CLOSER = re.compile(r"(?<![ \t])[ \t]+#+[ \t]*$")
-_BACKTICKS = re.compile(r"`+")
 _TABLE_TOKEN = re.compile(r"\\[\\|`]|`+|\|")
 _DIVIDER = re.compile(r":?-{3,}:?")
 _QUOTE = re.compile(r"^ {0,3}>[ \t]?(.*)$")
@@ -29,19 +48,6 @@ _EMPHASIS = {
     "*": re.compile(r"(?<!\*)\*(?!\*)(?=\S)([^*]+?)(?<=\S)\*(?!\*)"),
     "_": re.compile(r"(?<!\w)_(?=\S)([^_]+?)(?<=\S)_(?!\w)"),
 }
-
-
-def _code_spans(text: str) -> dict[int, tuple[int, int, int]]:
-    """Map each backtick opener to its body and end using the next run of equal width."""
-    next_run: dict[int, tuple[int, int]] = {}
-    spans: dict[int, tuple[int, int, int]] = {}
-    for run in reversed(list(_BACKTICKS.finditer(text))):
-        width = run.end() - run.start()
-        if width in next_run:
-            close, after = next_run[width]
-            spans[run.start()] = (run.end(), close, after)
-        next_run[width] = run.span()
-    return spans
 
 
 def _strike_closers(text: str) -> dict[int, int]:
@@ -144,7 +150,8 @@ def _table(lines: list[str], index: int) -> tuple[str, int] | None:
     if index + 1 == len(lines):
         return None
     divider = _table_cells(lines[index + 1])
-    if not divider or not all(_DIVIDER.fullmatch(cell) for cell in divider):
+    if (not divider or len(divider) > _MAX_TABLE_COLUMNS
+            or not all(_DIVIDER.fullmatch(cell) for cell in divider)):
         return None
     header = _table_cells(lines[index])
     if len(header) != len(divider):
@@ -153,19 +160,31 @@ def _table(lines: list[str], index: int) -> tuple[str, int] | None:
                  else "right" if cell.endswith(":") else "left" for cell in divider]
 
     def row(tag: str, cells: list[str]) -> str:
+        missing = len(header) - len(cells)
+        padding = f'<td colspan="{missing}"></td>' if missing else ""
         return "<tr>" + "".join(f'<{tag} align="{align}">{_inline(value)}</{tag}>'
-                                for align, value in zip(alignment, cells, strict=True)) + "</tr>"
+                                for align, value in zip(alignment, cells)) + padding + "</tr>"
 
+    start = index
     index += 2
     body = []
+    overflow = False
     while index < len(lines):
         line = lines[index]
         cells = _table_cells(line)
         if (not cells or len(cells) > len(header) or _FENCE.fullmatch(line)
                 or _HEADING.fullmatch(line) or _LIST.fullmatch(line) or _QUOTE.fullmatch(line)):
             break
-        body.append(row("td", cells + [""] * (len(header) - len(cells))))
+        if (index - start) * len(header) > _MAX_TABLE_CELLS:
+            overflow = True
+        else:
+            body.append(row("td", cells))
         index += 1
+    if overflow:
+        # Consume the entire run once. Retrying the table at each next line
+        # can repeatedly render thousands of rows when dividers are repeated.
+        text = "<br>".join(_inline(value) for value in lines[start:index])
+        return '<p style="margin:0">' + text + "</p>", index
     return ('<table border="1" cellspacing="0" cellpadding="4" width="100%">'
             + "<thead>" + row("th", header) + "</thead><tbody>" + "".join(body) + "</tbody></table>", index)
 
@@ -185,13 +204,14 @@ def _open_list(tag: str, number: int | None) -> str:
     return f'<{tag}{start} style="margin-top:0;margin-bottom:0">'
 
 
-def _render_list(lines: list[str], index: int, item: re.Match[str], depth: int = 1) -> tuple[str, int]:
-    indent = _list_indent(item)
-    ordered = item["number"] is not None
+def _render_list(lines: list[str], index: int, first: re.Match[str], depth: int = 1) -> tuple[str, int]:
+    indent = _list_indent(first)
+    ordered = first["number"] is not None
     tag = "ol" if ordered else "ul"
-    expected_number = int(item["number"]) if ordered else None
+    expected_number = int(first["number"]) if ordered else None
     output = [_open_list(tag, expected_number)]
     multiple_runs = False
+    item: re.Match[str] | None = first
 
     while item and _list_indent(item) == indent and (item["number"] is not None) == ordered:
         value = ""
@@ -226,10 +246,118 @@ def _render_list(lines: list[str], index: int, item: re.Match[str], depth: int =
     return (f"<div>{block}</div>" if multiple_runs else block), index
 
 
-def render_answer_blocks(text: str, *, readable_only: bool = False, wrap_code: bool = True) -> list[str]:
-    """Render safe top-level blocks, optionally omitting layout-only blank lines."""
+def _protect_math(text: str, streaming: bool) -> tuple[str, dict[str, Formula]]:
+    """Shield pipes, underscores and newlines before lists and tables are parsed."""
+    parts = split_math(text, streaming=streaming)
+    if len(parts) == 1 and isinstance(parts[0], str):
+        return parts[0], {}
+    # A single unused character cannot be forged by joining adjacent text fragments.
+    reserved = {m[0] for m in _SLOT.finditer(text)}
+    free = (chr(i) for i in range(0xE000, 0xF900) if chr(i) not in reserved)
+    lookup: dict[str, Formula] = {}
+    strings: list[str] = []
+    for part in parts:
+        if isinstance(part, str):
+            strings.append(part)
+        else:
+            slot = next(free, None)
+            if slot is None:
+                return text, {}
+            lookup[slot] = part
+            strings.append(slot)
+    return "".join(strings), lookup
+
+
+def _render_math(
+    block: str,
+    lookup: dict[str, Formula],
+    renderer: Callable[[Formula], str] | None,
+    reading_mode: str | None = None,
+    display_breaks: Collection[str] = (),
+) -> str:
+    """Restore formulas as whole non-breaking objects.
+
+    ``EquationLayout`` supplies the intrinsic width and Qt decides whether the
+    object fits after the preceding prose.  A display delimiter therefore does
+    not force a new row by itself.  Pronunciation annotations are isolated
+    after the Markdown block has been rendered.  The selected reading mode
+    then adds a visual row without changing list, quote, heading or table
+    ownership.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        formula = lookup.get(match[1])
+        if formula is None:
+            return match[0]
+        punctuation = match[2] or ""
+        if renderer is None:
+            return escape(formula.source) + punctuation
+        rendered_formula = renderer(formula)
+        if formula.display and formula.source in display_breaks:
+            # A display equation that is wider than the current viewport must
+            # remain an atomic row.  Short display equations stay inline and
+            # are allowed to use the remaining space on the current row.
+            return _VISUAL_BREAK + "<br>" + rendered_formula + punctuation + "<br>" + _VISUAL_BREAK
+        if formula.display:
+            # Keep the complete formula as one inline atom.  The desktop
+            # EquationLayout and phone reader CSS can move that atom to the
+            # next row when its intrinsic width does not fit.  The delimiter
+            # itself must not force a new row, because short display formulas
+            # are allowed to remain beside the preceding prose.
+            return rendered_formula + punctuation
+        return rendered_formula + punctuation
+
+    rendered = _MATH_SLOT.sub(replace, block)
+    return _isolate_reading_html(rendered, reading_mode) if reading_mode else rendered
+
+
+def _isolate_reading_html(html: str, mode: str) -> str:
+    """Keep reading annotations in their Markdown block while giving them a row.
+
+    This runs after Markdown block parsing.  Applying it to the raw source would
+    move a reading annotation out of a list item, quote or table cell and would
+    also alter fenced and inline code.  ``<br>`` is visual only and the markers
+    are removed by ``EquationLayout.restore`` when text is copied.
+    """
+    def protect_code(match: re.Match[str]) -> str:
+        return match[0]
+
+    def isolate_fragment(fragment: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            if mode == "phone":
+                return '<span class="reader-reading">' + match[0] + "</span>"
+            start, end = match.span()
+            prefix, suffix = fragment[:start], fragment[end:]
+            before_is_break = bool(_HTML_BREAK_END.search(prefix))
+            after_is_break = bool(re.match(r"^\s*<br\s*/?>", suffix, re.IGNORECASE))
+            at_block_start = (start == 0 or prefix.endswith(">")
+                              and bool(_HTML_BLOCK_OPEN.search(prefix)))
+            at_block_end = end == len(fragment) or bool(_HTML_BLOCK_CLOSE.match(suffix))
+            before = "" if before_is_break or at_block_start else _VISUAL_BREAK + "<br>"
+            after = "" if after_is_break or at_block_end else "<br>" + _VISUAL_BREAK
+            return before + match[0] + after
+
+        return _READING_PARENTHESES.sub(replace, fragment)
+
+    parts: list[str] = []
+    cursor = 0
+    for code in _HTML_CODE_BLOCK.finditer(html):
+        parts.append(isolate_fragment(html[cursor:code.start()]))
+        parts.append(protect_code(code))
+        cursor = code.end()
+    parts.append(isolate_fragment(html[cursor:]))
+    return "".join(parts)
+
+
+def render_answer_blocks(
+    text: str, *, readable_only: bool = False, wrap_code: bool = True,
+    math_renderer: Callable[[Formula], str] | None = None, streaming: bool = False,
+    reading_mode: str | None = None, display_breaks: Collection[str] = (),
+) -> list[str]:
+    """Render safe blocks. A trusted math renderer must escape any literal fallback."""
     if not text:
         return []
+    text, equations = _protect_math(text, streaming)
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     output: list[str] = []
     paragraph: list[str] = []
@@ -246,7 +374,7 @@ def render_answer_blocks(text: str, *, readable_only: bool = False, wrap_code: b
         if fence and index < len(lines) - 1:
             flush_paragraph()
             marker = fence[1]
-            closing = re.compile(r"^ {0,3}" + marker[0] + "{" + str(len(marker)) + r",}\s*$")
+            closing = fence_closer(marker)
             end = index + 1
             while end < len(lines) and not closing.fullmatch(lines[end]):
                 end += 1
@@ -301,9 +429,18 @@ def render_answer_blocks(text: str, *, readable_only: bool = False, wrap_code: b
         paragraph.append(_inline(line))
         index += 1
     flush_paragraph()
+    if equations:
+        return [_render_math(block, equations, math_renderer, reading_mode, display_breaks) for block in output]
     return output
 
 
-def render_answer(text: str, complete: bool = False, *, wrap_code: bool = True) -> str:
+def render_answer(
+    text: str, complete: bool = False, *, wrap_code: bool = True,
+    math_renderer: Callable[[Formula], str] | None = None, streaming: bool = False,
+    reading_mode: str | None = None, display_breaks: Collection[str] = (),
+) -> str:
     """Render streaming or final text without activating raw HTML, links or images."""
-    return "".join(render_answer_blocks(text, wrap_code=wrap_code))
+    return "".join(render_answer_blocks(
+        text, wrap_code=wrap_code, math_renderer=math_renderer, streaming=streaming,
+        reading_mode=reading_mode, display_breaks=display_breaks,
+    ))

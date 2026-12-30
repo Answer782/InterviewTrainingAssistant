@@ -6,6 +6,8 @@ cards remain prompt inputs; only the answer provider produces answer text.
 
 from __future__ import annotations
 
+from .. import _course as course
+
 import asyncio
 import inspect
 import logging
@@ -46,6 +48,7 @@ from ..knowledge.passage_retriever import (
     PASSAGE_MODE,
     PRIMARY_PASSAGE_LIMIT,
     PassageRetriever,
+    broad_selection_retriever,
     prepared_passage_retriever,
 )
 from ..knowledge.project_registry import PreparedProjectPack
@@ -123,7 +126,7 @@ _SpokenContext = tuple[tuple[ConfirmedTranscript, ...], str]
 def split_spoken_context(
     records: Iterable[ConfirmedTranscript],
 ) -> tuple[tuple[ConfirmedTranscript, ...], tuple[ConfirmedTranscript, ...]]:
-    """Split confirmed sources into older oral history and the latest 24 by acoustic time."""
+    """Split confirmed sources into older oral history and the bounded recent window by acoustic time."""
     ordered = tuple(sorted(records, key=lambda record: (record.start_ns, record.received_ns)))
     return ordered[:-RECENT_SPOKEN_SOURCE_LIMIT], ordered[-RECENT_SPOKEN_SOURCE_LIMIT:]
 
@@ -137,7 +140,14 @@ def spoken_context_items(scope, logical, transcripts):
         previous = latest.get(raw.source_key)
         if previous is None or raw.segment_revision > previous.segment_revision:
             latest[raw.source_key] = raw
-    _, recent = split_spoken_context(latest.values())
+    # A newly frozen partial can add one item to an already full window.
+    # Give original interviewer sources precedence over optional self speech.
+    ordered = sorted(latest.values(), key=lambda record: (record.start_ns, record.received_ns))
+    if len(ordered) > RECENT_SPOKEN_SOURCE_LIMIT:
+        by_priority = sorted(ordered, key=lambda r: r.speaker == TranscriptSpeaker.INTERVIEWER)
+        retained = {r.source_key for r in by_priority[-RECENT_SPOKEN_SOURCE_LIMIT:]}
+        ordered = [r for r in ordered if r.source_key in retained]
+    recent = ordered
     chosen, used = {}, 0
     # Preserve interviewer continuity before spending the shared byte budget
     # on optional candidate context. Render the admitted records chronologically.
@@ -149,7 +159,8 @@ def spoken_context_items(scope, logical, transcripts):
         source_id = sha256(repr(raw.revision_key).encode("utf-8")).hexdigest()
         chosen[raw.revision_key] = ScreenshotSpeechContext(
             scope.project_id, scope.pack_epoch, scope.session_id,
-            logical.question_id, logical.revision, source_id, raw.speaker.value, raw.raw_text)
+            logical.question_id, logical.revision, source_id, raw.speaker.value, raw.raw_text,
+            is_partial=raw.is_partial)
         used += size
     return tuple(chosen[raw.revision_key] for raw in recent if raw.revision_key in chosen)
 
@@ -169,6 +180,8 @@ class SessionRequestFactory:
                  qwen_endpoint: QwenEndpoint | None = None, qwen_app_managed: bool = False,
                  defer_passage_index: bool = False) -> None:
         self.prepared = prepared
+        self._oral_course = course.is_course(prepared)
+        settings = course.effective_settings(prepared, settings)
         self.pack = prepared.context
         self._ready_beat_grounded = bool(_READY_VALID_PAIR.search(self.pack.text))
         descriptor = prepared.descriptor
@@ -197,6 +210,7 @@ class SessionRequestFactory:
                 self.pack, semantic_candidates=ContextSemanticCandidateAdapter.from_prepared(prepared))
         if self.retriever.pack is not self.pack:
             raise ValueError("session_request_retriever_pack")
+        self._course_split_sources = course.split_method_sources(self.retriever) if self._oral_course else {}
         self._qwen = self._make_qwen(passage_model_root)
         self._qwen_started = False
         self.preferences = AnswerExpressionPreferences.from_settings(settings, project_id=self.pack.project_id)
@@ -261,6 +275,7 @@ class SessionRequestFactory:
                 if retriever.pack is not self.pack:
                     raise ValueError("session_request_retriever_pack")
                 self.retriever = retriever
+                self._course_split_sources = course.split_method_sources(retriever) if self._oral_course else {}
                 self._qwen = self._make_qwen(model_root)
                 self.start_semantic_model()
             self._deferred_passage_root = None
@@ -287,6 +302,8 @@ class SessionRequestFactory:
             # A full-pack question may downgrade later. Reuse this loaded
             # index then too, without starting a second background load.
             self._qwen_started = True
+        if not self._full_pack_answers:
+            await self.retriever.prepare_lexical_fields()
 
     def downgrade_full_pack(self) -> bool:
         """Use broad material for the rest of the scene without saving a preference."""
@@ -392,7 +409,7 @@ class SessionRequestFactory:
             if timeout_cancelled:
                 task.uncancel()
 
-    async def _select_material(self, lookup, question, topic_id, *, full_pack, images, broad):
+    async def _select_material(self, lookup, question, topic_id, *, full_pack, images, broad, previous=""):
         if images or (full_pack and not topic_id):
             return RetrievalBundle(_query_label(question), (), False), ()
         # A pack exclusion applies to the original question, even when the
@@ -405,6 +422,9 @@ class SessionRequestFactory:
         if not topic_id or self.pack.maximum_evidence_chunks < DEFAULT_COMPOUND_EVIDENCE_LIMIT:
             await self._prepare_local_passage_retriever()
         auto_pick = not full_pack and not topic_id and isinstance(self.retriever, ContextPackRetriever)
+        if self._oral_course and auto_pick:
+            # Scope and hard exclusions are checked against the unmodified question.
+            lookup = course.material_query(lookup, previous)
         if self._gte_query_character_limit and not topic_id and isinstance(self.retriever, PassageRetriever):
             lookup = lookup[-self._gte_query_character_limit:]
         qwen = self._qwen if auto_pick else None
@@ -419,8 +439,8 @@ class SessionRequestFactory:
 
     async def _select_local_material(self, lookup, question, topic_id, auto_pick, qwen_task, *, full_pack, broad):
         evidence_limit = self._evidence_limit()
-        evidence = await self.retriever.retrieve_many(lookup, limit=evidence_limit,
-                                                     topic_project_id=topic_id or None)
+        first_pass = broad_selection_retriever(self.retriever) if broad and auto_pick else self.retriever
+        evidence = await first_pass.retrieve_many(lookup, limit=evidence_limit, topic_project_id=topic_id or None)
         parts = explicit_question_parts(lookup) if auto_pick else ()
         clause_leads: list[Evidence] = []
         if parts:
@@ -466,10 +486,28 @@ class SessionRequestFactory:
             )
         ordinary = (filter_unrelated_material(lookup, evidence, ranking)
                     if auto_pick and isinstance(self.retriever, PassageRetriever) else evidence)
-        if broad and auto_pick:
-            broad_pack_evidence = await self.retriever.retrieve_half_pack(
+        # Without a semantic passage order or a single admitted lead, the
+        # lexical half-pack fallback is just file order. It cannot establish
+        # course relevance. Keep semantic paraphrase ranking independent of
+        # whether an exact word occurs in the question.
+        if broad and auto_pick and (
+            not self._oral_course or evidence.hits or isinstance(first_pass, PassageRetriever)
+        ):
+            broad_pack_evidence = await first_pass.retrieve_half_pack(
                 lookup, evidence.hits, alternate_order, minimum_leading=evidence_limit if ordinary.hits else 0,
             )
+        if self._oral_course:
+            # A selected chapter adds its separately verified dossier in
+            # build(). Shared hits still pass the same whole-method gate.
+            # Keep pinned hits on the regular evidence budget after the dossier.
+            methods = course.select_methods(
+                question, broad_pack_evidence or ordinary.hits,
+                split_sources=self._course_split_sources, lookup=lookup if auto_pick else None,
+            )
+            broad_pack_evidence = () if topic_id else methods
+            ordinary = replace(ordinary, query=_query_label(question),
+                               hits=methods if topic_id else (),
+                               evidence_sufficient=bool(methods and ordinary.hits))
         # A weak half-pack is scope, not evidence that this topic was answered.
         evidence = ordinary
         if qwen_task is not None and _LOG.isEnabledFor(logging.DEBUG):
@@ -520,6 +558,10 @@ class SessionRequestFactory:
             raise ValueError("session_request_logical_scope")
         if topic_id and topic_id not in self._topics:
             raise ValueError("session_request_topic_scope")
+        # Screenshot questions normally bypass local evidence, but the private
+        # course's explicit chapter switch still has to reach its screenshot
+        # prompt. Keep that selection as prompt metadata only.
+        course_screenshot_topic_id = topic_id if images and self._oral_course else ""
         speech = self._spoken_context(scope, logical, transcripts, summary) if freeze_spoken_context is None else ()
         images = tuple(images)
         question = logical.text
@@ -539,9 +581,16 @@ class SessionRequestFactory:
         full_pack = self._full_pack_answers and not images
         # A pinned topic still needs its scoped excerpts if its separate
         # dossier cannot fit the per-request evidence budget.
+        previous = ""
+        if (self._oral_course and not topic_id and not images and transcripts
+                and course.reference_lookup(question)):
+            # Worker-provided history has already passed the chapter and source fences.
+            # Never include the student's answer or the current turn in search.
+            prior = self._spoken_context(scope, logical, transcripts, "")
+            previous = course.latest_teacher(prior)
         evidence, broad_pack_evidence = await self._select_material(
             lookup, question, topic_id, full_pack=full_pack, images=bool(images),
-            broad=self._broad_pack_answers,
+            broad=self._broad_pack_answers, previous=previous,
         )
         if asr_candidates:
             evidence = replace(evidence, query=_query_label(question))
@@ -552,6 +601,7 @@ class SessionRequestFactory:
         use_library = not images and evidence.retrieval_mode != "EXCLUDED"
         if not use_library:
             topic_id = ""
+        request_topic_id = course_screenshot_topic_id or topic_id
         candidates = self.library.fixed_candidates(
             question, limit=self.pack.fixed_candidate_limit, topic_project_id=topic_id or None,
         ) if use_library else ()
@@ -562,11 +612,16 @@ class SessionRequestFactory:
             frozen = freeze_spoken_context()
             transcripts, summary = await frozen if inspect.isawaitable(frozen) else frozen
             speech = self._spoken_context(scope, logical, transcripts, summary)
+            if previous and previous != course.latest_teacher(speech):
+                # A teacher correction or a new chapter fence can retire the
+                # search reference while local retrieval is still running.
+                broad_pack_evidence = ()
+                evidence = replace(evidence, evidence_sufficient=False)
         return AnswerRequest(
             question, evidence, UUID(scope.session_id), project_id=scope.project_id,
             pack_epoch=scope.pack_epoch, question_id=logical.question_id,
             question_revision=logical.revision, answer_preferences=answer_preferences or self.preferences,
-            answer_language=_answer_language(question), answer_scope=classify_answer_scope(question),
+            answer_language=_answer_language(question), answer_scope=course.SCOPE if self._oral_course else classify_answer_scope(question),
             route_mode="FULL", response_policy="LOCAL_THEN_DEEPSEEK",
             fixed_answer_catalog=self._catalog if use_library else "",
             fixed_answer_catalog_snapshot=self._catalog_snapshot if use_library else None,
@@ -575,12 +630,13 @@ class SessionRequestFactory:
             fixed_candidate_mode="ALLOW_CANDIDATES" if candidates else "FORBID",
             asr_correction_mode="ALLOW_CANDIDATES" if asr_candidates else "FORBID",
             asr_correction_candidates=asr_candidates,
-            interview_context=(self.retriever.anchor_for_topic(topic_id) if topic_id
+            interview_context=(course.ANCHOR if self._oral_course else
+                               self.retriever.anchor_for_topic(topic_id) if topic_id
                                else self.retriever.anchor if use_library else ""),
             user_hint=precise_hint, human_precise_hint=precise_hint,
             hint_source="manual" if precise_hint else "",
-            manual_topic_id=topic_id, manual_topic_label=self._topics.get(topic_id, ""),
-            manual_topic_mode="FORCE" if topic_id else "NONE", forced_topic_material=material,
+             manual_topic_id=request_topic_id, manual_topic_label=self._topics.get(request_topic_id, ""),
+             manual_topic_mode="FORCE" if request_topic_id else "NONE", forced_topic_material=material,
             image_attachments=images, screenshot_context=speech if images else (),
             recent_spoken_context=speech, spoken_context_summary=summary,
             strict_unverified_personal_facts=self.strict_unverified_personal_facts,

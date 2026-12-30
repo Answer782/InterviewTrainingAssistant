@@ -2,14 +2,32 @@
 
 from math import ceil
 
-from PySide6.QtCore import QDir, QPropertyAnimation, QRect, QSize, QStandardPaths, Qt, QUrl
+from PySide6.QtCore import (
+    SIGNAL,
+    SLOT,
+    QDir,
+    QEvent,
+    QMetaObject,
+    QObject,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    Slot,
+    QStandardPaths,
+    Qt,
+    QTimer,
+    QUrl,
+    qVersion,
+)
 from PySide6.QtGui import QFontDatabase, QTextOption
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QDialog,
     QFileDialog,
     QFrame,
     QGraphicsOpacityEffect,
+    QHBoxLayout,
     QHeaderView,
     QInputDialog,
     QLabel,
@@ -25,6 +43,69 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
+import shiboken6
+
+
+def visible_transient(parent, kind, name):
+    """Only for replaceable dialogs. Qt defers deletion past the next click."""
+    for child in parent.findChildren(kind, name, Qt.FindChildOption.FindDirectChildrenOnly):
+        if child.isVisible():
+            return child
+        # Retire the action as well as the widget. A delayed Yes from an
+        # obsolete prompt must never approve the replacement action.
+        child.setObjectName("")
+        child.deleteLater()
+    return None
+
+
+def parked_transient(parent, kind, name):
+    """Return a reusable transient child without deleting a hidden instance.
+
+    Diagnostic windows can receive a late report while the main session is
+    stopping and a new scene is starting.  Deleting their hidden Qt object and
+    recreating it in the same event turn leaves a short-lived invalid widget
+    that can paint as a blank window.  These windows are deliberately parked
+    and refreshed in place instead.
+    """
+    try:
+        if parent is None or not shiboken6.isValid(parent):
+            return None
+    except RuntimeError:
+        return None
+    for child in parent.findChildren(kind, name, Qt.FindChildOption.FindDirectChildrenOnly):
+        # A Qt wrapper can remain in the Python child list for one event turn
+        # after its C++ object has already been destroyed. Never hand such a
+        # wrapper to a caller that will refresh or show it.
+        try:
+            if shiboken6.isValid(child):
+                return child
+        except RuntimeError:
+            continue
+    return None
+
+
+def _screen_area(screen) -> QRect | None:
+    """A display can be removed or report an empty area during WM_DISPLAYCHANGE."""
+    try:
+        area = screen.availableGeometry() if screen is not None and shiboken6.isValid(screen) else None
+        return area if isinstance(area, QRect) and area.isValid() else None
+    except (RuntimeError, AttributeError):
+        return None
+
+
+def owner_available_geometry(owner, window=None) -> QRect | None:
+    for widget in (owner, window):
+        try:
+            if widget is not None and shiboken6.isValid(widget):
+                area = _screen_area(widget.screen())
+                if area is not None:
+                    return area
+        except (RuntimeError, AttributeError):
+            continue
+    app = QApplication.instance()
+    if app is not None and isinstance(owner, QWidget):
+        return _screen_area(app.primaryScreen())
+    return None
 
 
 def show_with_short_feedback(widget: QWidget) -> None:
@@ -69,34 +150,20 @@ def keep_window_in_work_area(window, available) -> None:
     window.move(x, y)
 
 
-class ActionRows(QLayout):
+class ActionRows(QHBoxLayout):
     """Keep action captions intact and wrap the buttons when width runs out."""
 
     def __init__(self, *, align_right=False, fill_width=False, balance=False):
         super().__init__()
-        self._items = []
+        # Native ownership also releases QWidgetItemV2 when Qt tears down the layout.
         self._align_right = align_right
         self._balance = balance
         self._fill_width = fill_width
         self.setContentsMargins(0, 0, 0, 0)
         self.setSpacing(6)
 
-    def addItem(self, item) -> None:  # noqa: N802 - Qt API
-        self._items.append(item)
-
     def insert_after(self, anchor, widget) -> None:
-        self.addWidget(widget)
-        self._items.insert(self.indexOf(anchor) + 1, self._items.pop())
-        self.invalidate()
-
-    def count(self) -> int:
-        return len(self._items)
-
-    def itemAt(self, index: int):  # noqa: N802 - Qt API
-        return self._items[index] if 0 <= index < len(self._items) else None
-
-    def takeAt(self, index: int):  # noqa: N802 - Qt API
-        return self._items.pop(index) if 0 <= index < len(self._items) else None
+        self.insertWidget(self.indexOf(anchor) + 1, widget)
 
     def hasHeightForWidth(self) -> bool:  # noqa: N802 - Qt API
         return True
@@ -107,7 +174,8 @@ class ActionRows(QLayout):
 
     def minimumSize(self) -> QSize:  # noqa: N802 - Qt API
         size = QSize(0, 0)
-        for item in self._items:
+        for index in range(self.count()):
+            item = self.itemAt(index)
             if not item.isEmpty():
                 size = size.expandedTo(item.minimumSize())
         return size
@@ -117,7 +185,7 @@ class ActionRows(QLayout):
         return QSize(rows[0][1], rows[0][2]) if rows else QSize(0, 0)
 
     def setGeometry(self, rect: QRect) -> None:  # noqa: N802 - Qt API
-        super().setGeometry(rect)
+        QLayout.setGeometry(self, rect)
         y = rect.y()
         rows = self._rows(rect.width())
         for items, width, height in rows:
@@ -139,7 +207,8 @@ class ActionRows(QLayout):
     def _rows(self, width: int) -> list:
         rows = []
         items, used, height = [], 0, 0
-        for item in self._items:
+        for index in range(self.count()):
+            item = self.itemAt(index)
             if item.isEmpty():
                 continue
             size = item.sizeHint()
@@ -186,19 +255,56 @@ class ReadableColumn(QVBoxLayout):
     def heightForWidth(self, width: int) -> int:  # noqa: N802 - Qt API
         margins = self.contentsMargins()
         content_width = max(0, width - margins.left() - margins.right())
-        items = [self.itemAt(index) for index in range(self.count())]
-        rows = [item for item in items if not item.isEmpty()]
-        # Use the measured minimum for wrapping rows. Their width-independent
-        # minimum size may include lines wrapped to a much narrower size hint.
-        minimum = 0
-        for item in rows:
-            height = item.minimumHeightForWidth(content_width)
-            minimum += height if height >= 0 else item.minimumSize().height()
-        minimum += max(0, len(rows) - 1) * self.spacing() + margins.top() + margins.bottom()
+        minimum = visible = 0
+        for index in range(self.count()):
+            item = self.itemAt(index)
+            if item is None or item.isEmpty():
+                continue
+            # Do not hold borrowed layout items across nested Qt measurements.
+            # Measure the live widget at this width, including newly revealed rows.
+            widget = item.widget()
+            if widget is not None:
+                del item
+                height = widget.heightForWidth(content_width)
+                height = min(widget.maximumHeight(), max(widget.minimumHeight(), height))
+            else:
+                height = item.heightForWidth(content_width)
+                if height < 0:
+                    height = item.minimumSize().height()
+            minimum += height
+            visible += 1
+        minimum += max(0, visible - 1) * self.spacing() + margins.top() + margins.bottom()
         return max(super().heightForWidth(width), minimum)
 
 
+def connect_qt(sender: QObject, signature: str, receiver, slot: str | None = None) -> QMetaObject.Connection:
+    """Bind without retaining wrappers for Qt-owned senders in PySide 6.8.
+
+    Use a native receiver slot for long-lived senders with transient views.
+    A Python proxy for each such connection can survive view destruction.
+    """
+    signal = SIGNAL(signature)
+    connection = (QObject.connect(sender, signal, receiver, SLOT(slot)) if slot
+                  else QObject.connect(sender, signal, receiver))
+    if not connection:
+        raise RuntimeError(f"Unable to bind Qt signal {signature}")
+    return connection
+
+
 class WorkAreaDialog(QDialog):
+    def event(self, event: QEvent) -> bool:
+        if (event.type() == QEvent.Type.DeferredDelete and qVersion().startswith("6.8.")
+                and not isinstance(self.parentWidget(), QDialog) and not QApplication.closingDown()):
+            # Qt 6.8 caches render rules for internal editors and viewports
+            # before checking whether they have a destruction hook. Refresh
+            # the style cache once on disposal of an outer dialog.
+            style = self.style()
+            if style.metaObject().className() == "QStyleSheetStyle":
+                app = QApplication.instance()
+                style.unpolish(app)
+                style.polish(app)
+        return super().event(event)
+
     preferred_size = (500, 500)
     work_area_percent = 90
     fitted_scroll: QScrollArea | None = None
@@ -206,25 +312,59 @@ class WorkAreaDialog(QDialog):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
         owner = self.parentWidget() or self
-        if self._work_area is None:
-            self.windowHandle().screenChanged.connect(
-                lambda screen: self._fit_initial_geometry(screen.availableGeometry()))
-        self._fit_initial_geometry(owner.screen().availableGeometry())
+        handle = self.windowHandle()
+        if handle is not None and handle is not getattr(self, "_connected_handle", None):
+            connect_qt(handle, "screenChanged(QScreen*)", self._screen_changed)
+            self._connected_handle = handle
+        available = owner_available_geometry(owner, self)
+        if available is not None and self.layout() is not None:
+            self._fit_initial_geometry(available)
         super().showEvent(event)
+
+    def _screen_changed(self, screen) -> None:
+        available = _screen_area(screen)
+        if (available is not None and shiboken6.isValid(self) and self.isVisible()
+                and self.layout() is not None and self.windowHandle() is not None):
+            self._fit_initial_geometry(available)
 
     def _fit_initial_geometry(self, available) -> None:
         self._work_area = available
         fit_window_to_work_area(self, available, self.preferred_size, percent=self.work_area_percent)
         self.fit_content_height()
 
+    _pending_fit: QTimer | None = None
+
+    def queue_content_fit(self) -> None:
+        """Allow Qt to finish processing visibility and layout changes after worker results."""
+        if not self.isVisible() or self.fitted_scroll is None:
+            return
+        if self._pending_fit is None:
+            timer = self._pending_fit = QTimer(self)
+            timer.setSingleShot(True)
+            timer.timeout.connect(self._fit_settled_body)
+        self._pending_fit.start(0)
+
+    def hideEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
+        if self._pending_fit is not None:
+            self._pending_fit.stop()
+        super().hideEvent(event)
+
     def fit_content_height(self) -> None:
-        """Fit the selected scroll body at the actual width, with a capped fallback."""
+        """Synchronous initial fit for show and direct user actions."""
+        if self.fitted_scroll is None or not self.fitted_scroll.isVisible():
+            return
+        if self._pending_fit is not None:
+            self._pending_fit.stop()
+        self.layout().activate()
+        self.fitted_scroll.widget().layout().activate()
+        self._fit_settled_body()
+
+    def _fit_settled_body(self) -> None:
+        # Do not force a nested layout activation from a completion slot.
         scroll = self.fitted_scroll
         if scroll is None or not scroll.isVisible():
             return
-        self.layout().activate()
         body = scroll.widget()
-        body.layout().activate()
         width = scroll.maximumViewportSize().width()
         height = body.heightForWidth(width) if body.hasHeightForWidth() else body.sizeHint().height()
         chrome = self.height() - scroll.viewport().height()
@@ -312,7 +452,9 @@ class WorkAreaFileDialog(QFileDialog):
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt lifecycle hook
         owner = self.parentWidget() or self
-        fit_window_to_work_area(self, owner.screen().availableGeometry(), (820, 520))
+        available = owner_available_geometry(owner, self)
+        if available is not None and self.layout() is not None:
+            fit_window_to_work_area(self, available, (820, 520))
         splitter = self.findChild(QSplitter, "splitter")
         if splitter is not None:
             sidebar_width = min(self.width() // 3, max(150, self.fontMetrics().horizontalAdvance("桌面") + 56))
@@ -338,8 +480,10 @@ class WorkAreaInputDialog(QInputDialog):
         self.layout().setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         self.layout().activate()
         preferred = self.sizeHint()
-        fit_window_to_work_area(self, owner.screen().availableGeometry(),
-                                (max(width, preferred.width()), preferred.height()))
+        available = owner_available_geometry(owner, self)
+        if available is not None and self.layout() is not None:
+            fit_window_to_work_area(self, available,
+                                    (max(width, preferred.width()), preferred.height()))
         super().showEvent(event)
 
 
@@ -350,14 +494,19 @@ def fit_text_document(view) -> None:
     policy = QSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
     policy.setHeightForWidth(True)
     view.setSizePolicy(policy)
-    view.document().documentLayout().documentSizeChanged.connect(view.updateGeometry)
+    connect_qt(view.document().documentLayout(), "documentSizeChanged(QSizeF)", view, "_document_resized()")
 
 
 def text_document_height(view, width: int) -> int:
     chrome = view.size() - view.maximumViewportSize()
-    document = view.document().clone()
-    document.setTextWidth(max(1, width - chrome.width()))
-    return ceil(document.size().height()) + chrome.height()
+    # PySide does not own QTextDocument.clone() results. The view also
+    # disposes of the copy if the window closes before deferred deletion.
+    document = view.document().clone(view)
+    try:
+        document.setTextWidth(max(1, width - chrome.width()))
+        return ceil(document.size().height()) + chrome.height()
+    finally:
+        document.deleteLater()
 
 
 class FittedTextView(QTextEdit):
@@ -372,6 +521,10 @@ class FittedTextView(QTextEdit):
         if collapse_empty:
             self.textChanged.connect(self._show_text)
             self.hide()
+
+    @Slot()
+    def _document_resized(self):
+        self.updateGeometry()
 
     def _show_text(self):
         self.setVisible(not self.document().isEmpty())

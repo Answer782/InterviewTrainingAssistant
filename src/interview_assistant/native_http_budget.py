@@ -353,6 +353,9 @@ class HttpRequestBudget:
         )
         self._locked = False
         self._entered = False
+        # The event loop reads owner metadata while background transactions
+        # can hold the ledger lock across OS lock waits, fsync and replace.
+        self._scope_lock = threading.RLock()
         self._scope_by_owner: dict[str, _RegisteredOwnerScope] = {}
 
     def __enter__(self):
@@ -438,7 +441,7 @@ class HttpRequestBudget:
             return self._read()['issued']
 
     def _register_owner(self, owner_id: str, scope) -> _RegisteredOwnerScope:
-        # Called with the original budget lock. Only content-free identities
+        # Called with the scope lock. Only content-free identities
         # become part of the scope and a live one is never evicted.
         if len(owner_id) > 1024:
             raise LedgerInvalid('request_owner_over_limit')
@@ -455,25 +458,25 @@ class HttpRequestBudget:
         return entry
 
     def register_owner(self, owner_id, scope):
-        with self._thread_lock:
+        with self._scope_lock:
             self._register_owner(str(owner_id), scope).retained = True
 
     @contextmanager
     def bound_owner(self, owner_id, scope):
         owner_id = str(owner_id)
-        with self._thread_lock:
+        with self._scope_lock:
             entry = self._register_owner(owner_id, scope)
             entry.active += 1
         try:
             yield
         finally:
-            with self._thread_lock:
+            with self._scope_lock:
                 entry.active -= 1
                 if not entry.active and not entry.retained:
                     del self._scope_by_owner[owner_id]
 
     def scope(self, owner_id):
-        with self._thread_lock:
+        with self._scope_lock:
             entry = self._scope_by_owner.get(str(owner_id))
             return dict(entry.fields) if entry is not None else {}
 

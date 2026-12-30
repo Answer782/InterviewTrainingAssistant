@@ -7,8 +7,10 @@ import ctypes
 from collections.abc import Callable
 from ctypes import wintypes
 from dataclasses import dataclass
+from math import ceil
 from time import perf_counter
 
+from ..audio.buffer_limits import MAX_BUFFER_SECONDS, MAX_PROBE_SECONDS, is_probe_duration
 from ..domain import MAX_SCREENSHOT_BATCH_BYTES
 from ..screen_capture.backends import GdiPrimaryScreenBackend
 from ..screen_capture.contracts import NativeFrame, ScreenCaptureError
@@ -126,6 +128,217 @@ def windows_memory_sample() -> LocalMemory:
             or not get_counters(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.size)):
         raise OSError("local_memory_measurement_unavailable")
     return LocalMemory(status.available_physical, counters.working_set)
+
+
+@dataclass(frozen=True, slots=True)
+class AudioBufferTrial:
+    seconds: int | float
+    retained_bytes: int
+    catchup_ms: int
+    available_bytes: int
+    working_set_delta: int
+
+
+def _audio_buffer_trial(seconds, sample_memory, cancelled):
+    """Exercise both native input queues and both ASR windows without any audio I/O."""
+    from time import perf_counter_ns
+    import numpy as np
+    from ..audio.preprocess import AudioPreprocessor
+    from ..audio.recovery import ASR_RATE, AudioWindow, NS, SentAudio
+    from ..audio.types import AudioFrame
+
+    # The two WASAPI adapters normalize every endpoint to a 960-frame
+    # 48 kHz block. Test both at the widest supported channel count.
+    period = NS // 50
+    if not is_probe_duration(seconds):
+        raise ValueError("invalid buffer probe duration")
+    blocks = int(seconds * 50)
+    duration_ns = blocks * period
+    final_sample = blocks * ASR_RATE // 50
+    before = sample_memory()
+    window = (AudioWindow(), AudioWindow())
+    sent = (AudioWindow(), AudioWindow())
+    pre = AudioPreprocessor(ASR_RATE)
+    pattern = np.linspace(-0.2, 0.25, 1920, dtype=np.float32).reshape(960, 2)
+    for i in range(blocks):
+        if i % 16 == 0 and cancelled():
+            raise InterruptedError
+        for role, queue in zip(("interviewer", "candidate"), window):
+            queue.append(AudioFrame(role, i, pattern.copy(), 48000, 2, role, (i+1)*period,
+                                    capture_generation=1))
+    full = sample_memory()
+    start = perf_counter_ns()
+    for queue in window:
+        if queue.duration_ns != duration_ns or queue.trim(duration_ns) != (0, 0):
+            raise BufferError
+        queue.align_burst_timing()
+    for i in range(blocks):
+        if i % 16 == 0 and cancelled():
+            raise InterruptedError
+        for queue, pending in zip(window, sent):
+            # Keep the inputs alive to measure the conservative peak when
+            # the outgoing and not-yet-sent queues overlap.
+            frame = queue[i]
+            values = pre.process(frame).samples
+            pcm = (values*32767).astype("<i2").tobytes()
+            if len(pcm) != 2*ASR_RATE//50:
+                raise BufferError
+            pending.append(SentAudio(pcm, frame.captured_at_monotonic_ns, 1, True, (i+1)*ASR_RATE//50))
+    peak = sample_memory()
+    payload = sum(queue.nbytes for queue in (*window, *sent))
+    for pending in sent:
+        if pending.duration_ns != duration_ns or pending.trim(duration_ns) != (0, 0):
+            raise BufferError
+        pending.acknowledge(final_sample)
+        if pending or pending.nbytes:
+            raise BufferError
+    elapsed = perf_counter_ns()-start
+    last = sample_memory()
+    return AudioBufferTrial(seconds, payload, (elapsed+999999)//1000000,
+                            min(item.available_bytes for item in (before, full, peak, last)),
+                            max(item.working_set_bytes for item in (before, full, peak, last))-before.working_set_bytes)
+
+
+def measure_local_audio_buffer(
+    *, recent_recovery_ms: tuple[int, ...] = (),
+    sample_memory: Callable[[], LocalMemory] = windows_memory_sample,
+    cancelled: Callable[[], bool] = lambda: False,
+    progress: Callable[[int | float, int], None] = lambda seconds, trial: None,
+    measure: Callable = _audio_buffer_trial,
+) -> tuple[int | float | None, str]:
+    """Largest verified probe window within RAM and one live-queue period.
+
+    This is a local capacity measurement, not a prediction of the next outage.
+    Do not trim the choice down to a single good reconnect or invent a remote
+    measurement when the current process has never observed a recovery.
+    """
+    from ..audio.recovery import MAX_BLOCKS, MAX_BYTES, NS
+    from .session_audio import _LIVE_NS
+    observed = [x for x in recent_recovery_ms[-20:] if type(x) is int and 0 < x < 2**31]
+    # Raw stereo 48 kHz floats and pending mono 16 kHz int16 on both lanes
+    # require 832,000 bytes/s. Keep 1 MiB/s including object overhead.
+    # Search indices, not rounded durations. If the last half-second
+    # fails, 37 s remains a candidate. Every other probe uses whole seconds.
+    windows = (*range(ceil(MAX_PROBE_SECONDS)), MAX_PROBE_SECONDS)
+
+    def ceiling(available):
+        usable = max(0, available - _MIN_FREE_RAM)
+        frames = min(MAX_BLOCKS, MAX_BYTES // (960 * 2 * 4), usable // (2 * MIB))
+        return next(i for i in reversed(range(len(windows))) if windows[i] * 50 <= frames)
+
+    try:
+        available = sample_memory().available_bytes
+        upper = ceiling(available)
+        if upper < 1:
+            return None, "可用内存低于双路检测的保护线。已保留原设置，请释放内存后重测。"
+        # Try the RAM ceiling first. A slow system is probed downwards with
+        # integer bisection. Only a size which passed all three runs can win.
+        best, worst, payload = 0, 0, 0
+        probe = upper
+        while best < upper:
+            trials = []
+            duration = windows[probe]
+            for n in range(1, 4):
+                if cancelled():
+                    raise InterruptedError
+                progress(duration, n)
+                if ceiling(sample_memory().available_bytes) < probe:
+                    break
+                try:
+                    result = measure(duration, sample_memory, cancelled)
+                except (BufferError, MemoryError):
+                    break
+                if (result.seconds != duration or result.available_bytes < _MIN_FREE_RAM
+                        or not 0 < result.retained_bytes <= duration*MIB
+                        or result.working_set_delta > (available - _MIN_FREE_RAM)//100
+                        or result.catchup_ms*1_000_000 > _LIVE_NS):
+                    break
+                trials.append(result)
+            if len(trials) == 3:
+                best = probe
+                worst = max(t.catchup_ms for t in trials)
+                payload = max(t.retained_bytes for t in trials)
+            else:
+                upper = probe - 1
+            probe = (best + upper + 1)//2
+        if cancelled():
+            raise InterruptedError
+        if not best or ceiling(sample_memory().available_bytes) < best:
+            return None, "本次未找到稳定通过的档位。已保留原设置，请在负载降低后重测。"
+        best = windows[best]
+        detail = (f"双路各 {best} 秒连续通过 3 轮，音频数据约 {payload/MIB:.1f} MiB，"
+                  f"本机补处理最慢 {worst} 毫秒。")
+        if observed:
+            peak = max(observed)
+            detail += f"近 {len(observed)} 次断续最长需 {peak} 毫秒。"
+            if peak > best*1000:
+                detail += "已超出本机实测上限，仍可能漏字。"
+        return best, detail
+    except InterruptedError:
+        return None, "检测已取消。"
+    except (OSError, MemoryError, BufferError, ValueError, OverflowError):
+        return None, "本机检测未完成。已保留原设置，请稍后重试。"
+
+
+def recommend_audio_recovery_buffer_seconds(
+    *, recent_recovery_ms=(), cancelled=lambda: False, progress=lambda seconds, trial: None,
+    measure_cloud=None, **local_options,
+) -> tuple[int | None, str]:
+    """Use the smaller demonstrated capacity. Never label a local result as a cloud test."""
+    local, detail = measure_local_audio_buffer(
+        recent_recovery_ms=recent_recovery_ms, cancelled=cancelled, progress=progress, **local_options)
+    if not local or cancelled():
+        return None, detail if not cancelled() else "检测已取消。"
+    if measure_cloud is None:
+        return None, detail + "仅测本机。勾选云端补识别后可联合检测并填入建议值。"
+    remote = measure_cloud(local)
+    if cancelled():
+        return None, "检测已取消。"
+    if isinstance(remote, str):
+        return None, detail + remote
+    if not remote.close_confirmed or any(
+            not lane.close_confirmed for stage in remote.stages for lane in stage.lanes):
+        return None, detail + "云端任务未确认关闭，已保留原设置。请完全退出后重试。"
+    reasons = {
+        "RECOVERY-VOICE-UNAVAILABLE": "本机没有可用的简体中文合成语音，请安装中文语音包后重试。",
+        "RECOVERY-LANGUAGE-UNAVAILABLE": "当前识别语言未启用中文，无法核对中文合成语音。",
+        "RECOVERY-SEGMENTS-UNAVAILABLE": "本机可测时长不足以按当前分句间隔分开测试语音，请缩短分句间隔后重测。",
+        "ASR-PARAMETER": "云端识别设置无效，请核对服务地址、模型和语言。",
+        "ASR-RATE-LIMIT": "识别服务限流，请稍后重新检测。",
+        "RECOVERY-MARKERS-MISSING": "云端未在规定时间内识别全部测试词，请核对语言或稍后重试。",
+        "RECOVERY-CANCELLED": "检测已取消。",
+    }
+    code = remote.code
+    # A previous successful sample cannot justify a recommendation after
+    # lost authority, a broken connection or an incomplete measurement.
+    capacity = {"RECOVERY-LATE", "RECOVERY-QUEUE-FULL"}
+    if remote.status == "limited" and code in capacity:
+        # Reject a partial result if an explicit peer failure was masked by the first error.
+        allowed = capacity | {"OK", "RECOVERY-INCOMPLETE"}
+        code = next((lane.code for stage in remote.stages if not stage.passed
+                     for lane in stage.lanes if lane.code not in allowed), code)
+    limited = remote.status == "limited" and code in capacity
+    complete = remote.status == "complete" and code == "OK"
+    verified = remote.verified_seconds
+    good = [s for s in remote.stages if s.passed]
+    if (not (limited or complete) or not is_probe_duration(verified) or verified > local
+            or not good or good[-1].seconds != verified or any(
+                len(stage.lanes) != 2 or not all(lane.close_confirmed and lane.code == "OK"
+                for lane in stage.lanes) for stage in good)):
+        failure = reasons.get(code, "云端未取得可靠的双路补识别结果。请检查识别服务与网络后重试。")
+        return None, detail + failure + "已保留原设置。"
+    safe = min(MAX_BUFFER_SECONDS, max(1, int(verified * 1000) * 4 // 5000))
+    opened = [lane.open_ms for stage in remote.stages for lane in stage.lanes]
+    if (any(len(stage.lanes) != 2 for stage in remote.stages)
+            or any(type(ms) is not int or ms < 0 or ms > safe * 1000 for ms in opened)):
+        return None, detail + "无法确认双路连接能在安全时长内建立，已保留原设置，请稍后重测。"
+    detail += f"云端双路补识别通过 {verified} 秒，按较低上限的 80% 向下取整，最低 1 秒。"
+    if limited:
+        detail += "更长的档位未能及时跟上新语音。"
+    history = [x for x in recent_recovery_ms[-20:] if type(x) is int and 0 < x < 2**31]
+    if history and max(history) > safe * 1000:
+        detail += "建议值低于最近一次或多次断续所需时长，仍可能漏字。"
+    return safe, detail
 
 
 def capture_display_sample(display_id: str = "") -> NativeFrame:

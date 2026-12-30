@@ -8,7 +8,12 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..desktop_palettes import DEFAULT_CHINESE_FONT, DEFAULT_FONT_SIZE, REFERENCE_DESKTOP_PALETTES, desktop_font_families
+from ..desktop_palettes import (
+    DEFAULT_CHINESE_FONT,
+    DEFAULT_FONT_SIZE,
+    REFERENCE_DESKTOP_PALETTES,
+    desktop_font_families,
+)
 
 COLORS = {
     "canvas": "#f2f3f5",
@@ -252,8 +257,8 @@ QListWidget#settingsNavigation::item:selected:disabled {{
 QLabel[muted="true"] {{ color: {colors['text_muted']}; }}
 QLabel[state="success"], QTextEdit[state="success"] {{ color: {colors['success']}; font-weight: 700; }}
 QPushButton#sessionPhoneConnection[state="success"]:enabled {{ color: {colors['success']}; }}
-QPushButton#sessionPhoneConnection[state="success"], QPushButton#endSession {{ font-weight: 700; }}
-QLabel[state="warning"] {{ color: {colors['warning']}; font-weight: 700; }}
+QPushButton#sessionPhoneConnection[state="success"], QPushButton#endSession, QPushButton#confirmEndAction {{ font-weight: 700; }}
+QLabel[state="warning"], QTextEdit[state="warning"] {{ color: {colors['warning']}; font-weight: 700; }}
 QLabel[state="danger"], QTextEdit[state="danger"] {{ color: {colors['danger']}; font-weight: 700; }}
 QGroupBox {{
     border: 1px solid {colors['border']};
@@ -346,8 +351,8 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0; }}
 QScrollBar::add-page, QScrollBar::sub-page {{ background: transparent; }}
 QTextBrowser#sessionAnswer {{ border-radius: 11px; }}
 QPlainTextEdit#sessionTranscript {{ background: {colors['surface_muted']}; }}
-QPlainTextEdit#currentQuestion {{ padding: 0; border: none; background: transparent; min-height: 0; }}
-QPushButton#endSession:enabled:!pressed {{ color: {colors['danger']}; border-color: {colors['danger']}; }}
+QPlainTextEdit#currentQuestion {{ font-size: {round(1.5 * ((size + 3) // 2))}px; padding: 0; border: none; background: transparent; min-height: 0; }}
+QPushButton#endSession:enabled:!pressed, QPushButton#confirmEndAction:enabled:!pressed {{ color: {colors['danger']}; border-color: {colors['danger']}; }}
 QPushButton {{
     min-height: 30px;
     padding: 4px 10px;

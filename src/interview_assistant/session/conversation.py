@@ -132,6 +132,13 @@ class ConversationHistorySnapshot:
     candidate_speech: tuple[CandidateSpeechContext, ...]
 
 
+@dataclass(frozen=True, slots=True)
+class _FrozenInterviewerContext:
+    source: ConfirmedTranscript
+    candidates: tuple[ConfirmedTranscript, ...]
+    confirmed: tuple[ConfirmedTranscript, ...]
+
+
 @dataclass(frozen=True)
 class _QuestionBoundary:
     question_id: str
@@ -196,9 +203,9 @@ class ConversationCoordinator:
         self._segment_versions: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._capture_id = ''
         self._confirmed_transcripts: ConfirmedTranscriptLedger | None = None
-        self._source_candidate_context: dict[tuple[str, int], tuple[ConfirmedTranscript, ...]] = {}
+        self._frozen_interviewers: dict[tuple, _FrozenInterviewerContext] = {}
+        self._interviewer_join_keys: dict[tuple[str, int], tuple | None] = {}
         self._request_candidate_context: dict[tuple[str, int], tuple[CandidateSpeechContext, ...]] = {}
-        self._source_confirmed_context: dict[tuple[str, int], tuple[ConfirmedTranscript, ...]] = {}
         self._request_confirmed_context: dict[tuple[str, int], tuple[ConfirmedTranscript, ...]] = {}
         self._image_question = None
         self._spoken_summary_version = 0
@@ -237,9 +244,9 @@ class ConversationCoordinator:
         self._segment_versions.clear()
         self._capture_id = ''
         self._confirmed_transcripts = None
-        self._source_candidate_context.clear()
+        self._frozen_interviewers.clear()
+        self._interviewer_join_keys.clear()
         self._request_candidate_context.clear()
-        self._source_confirmed_context.clear()
         self._request_confirmed_context.clear()
         self._image_question = None
         self._spoken_summary_version = 0
@@ -364,24 +371,33 @@ class ConversationCoordinator:
 
     def freeze_interviewer_context(self, record: ConfirmedTranscript, *, now_ns: int):
         """Bind a source once; a late candidate final never alters this result."""
-        key = (record.utterance_id, record.segment_revision)
-        if key not in self._source_candidate_context:
-            if self._confirmed_transcripts is None:
-                raise ValueError('confirmed_transcript_scope_inactive')
-            if len(self._source_candidate_context) >= 16_384:
-                raise ValueError('confirmed_transcript_join_capacity')
-            boundary = InterviewerFinalJoin.begin(record)
-            selected = self._confirmed_transcripts.freeze_candidate_context(
-                boundary, now_ns=now_ns,
-            )
-            # Only the recent original prompt window is frozen per source.
-            # The full scene remains once in the ledger/SQL; retaining its
-            # growing full tuple for every interviewer final would be quadratic.
-            self._source_candidate_context[key] = selected[-self.MAX_UTTERANCES:]
-            self._source_confirmed_context[key] = self._confirmed_transcripts.freeze_confirmed_context(
-                boundary, now_ns=now_ns,
-            )[-self.MAX_UTTERANCES:]
-        return self._source_candidate_context[key]
+        ledger = self._confirmed_transcripts
+        if ledger is None:
+            raise ValueError('confirmed_transcript_scope_inactive')
+        if type(record) is not ConfirmedTranscript or record.scope != ledger.scope:
+            raise ValueError('transcript_join_scope_mismatch')
+        boundary = InterviewerFinalJoin.begin(record)
+        key = record.revision_key
+        frozen = self._frozen_interviewers.get(key)
+        if frozen is not None:
+            boundary.remaining_ns(now_ns)
+            if frozen.source != record:
+                raise ValueError('transcript_revision_conflict')
+            return frozen.candidates
+        if len(self._frozen_interviewers) >= 16_384:
+            raise ValueError('confirmed_transcript_join_capacity')
+        # Publish both bounded windows together under the complete capture identity.
+        frozen = _FrozenInterviewerContext(
+            record,
+            ledger.freeze_candidate_context(boundary, now_ns=now_ns)[-self.MAX_UTTERANCES:],
+            ledger.freeze_confirmed_context(boundary, now_ns=now_ns)[-self.MAX_UTTERANCES:],
+        )
+        self._frozen_interviewers[key] = frozen
+        # Legacy question sources carry no capture identity. Never choose
+        # between two generations by arrival order.
+        short_key = (record.utterance_id, record.segment_revision)
+        self._interviewer_join_keys[short_key] = key if short_key not in self._interviewer_join_keys else None
+        return frozen.candidates
 
     def _candidate_context_items(self, records, *, question_id='', revision=0):
         records = tuple(records)[-self.MAX_UTTERANCES:]
@@ -424,7 +440,7 @@ class ConversationCoordinator:
         if (not all(self._scope) or not 1 <= len(attachments) <= 8
                 or any(type(item) is not ImageAttachment for item in attachments)
                 or sum(len(item.png_bytes) for item in attachments) > MAX_SCREENSHOT_BATCH_BYTES
-                or len(context) > 24
+                or len(context) > 128
                 or any(type(item) is not ScreenshotSpeechContext
                        or (item.project_id, item.pack_epoch, item.session_id) != self._scope
                        or (item.question_id, item.revision) != (question_id, revision)
@@ -1023,10 +1039,12 @@ class ConversationCoordinator:
             source_keys = tuple(source_keys)
             for stream, utterance, segment_revision in source_keys:
                 if stream == 'interviewer':
-                    joined = self._source_candidate_context.get((utterance, segment_revision))
-                    if joined is not None:
-                        candidates = joined
-                    for item in self._source_confirmed_context.get((utterance, segment_revision), ()):
+                    full_key = self._interviewer_join_keys.get((utterance, segment_revision))
+                    if full_key is None:
+                        continue
+                    frozen = self._frozen_interviewers[full_key]
+                    candidates = frozen.candidates
+                    for item in frozen.confirmed:
                         previous = confirmed.get(item.source_key)
                         if previous is None or item.segment_revision > previous.segment_revision:
                             confirmed[item.source_key] = item

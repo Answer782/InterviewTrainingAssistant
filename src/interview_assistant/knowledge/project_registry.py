@@ -278,7 +278,8 @@ class ProjectPackRegistry:
         self._local_versions = {}
         if expected_catalog_sha256 is not None and catalog_path is None:
             raise PackRegistryError('绑定注册表摘要时必须提供明确的目录文件。')
-        if catalog_path is None and getattr(paths, 'portable', False):
+        self._local_catalog = catalog_path is None and getattr(paths, 'portable', False)
+        if self._local_catalog:
             from .material_versions import read_local_catalog
 
             catalog = read_local_catalog(paths)
@@ -305,7 +306,30 @@ class ProjectPackRegistry:
 
     def prepare_current(self, project_id: str):
         """Keep the original strict prepare owner behind current admission."""
-        return self.prepare(self.require_current(project_id))
+        prepared = self.prepare(self.require_current(project_id))
+        # A valid immutable directory can cease to be the selected one while
+        # the library or native encoder loads. Recheck the portable pointer.
+        if self._selection_changed(project_id):
+            raise PackRegistryError("资料版本在准备期间已切换，请重新准备。")
+        return prepared
+
+    def _inspect_current_index(self, project_id, check_cancelled):
+        """Read only index inputs. No live model or authorization for a scene."""
+        self.require_current(project_id)
+        version = self._local_version(project_id)
+        source = self
+        if version:
+            from .material_versions import check_import_index, version_registry
+
+            source = version_registry(self.paths, project_id, version)
+            check_import_index(source.paths.project_root(project_id) / "knowledge/semantic_index.npz")
+        fingerprint = source._project_material_fingerprint(project_id, check_cancelled=check_cancelled)
+        if version and fingerprint != version:
+            raise PackRegistryError("保存的资料包与已验证版本的文件摘要不符。")
+        check_cancelled()
+        pack = source._prepare_once(project_id, publication=bool(version), load_semantic_model=False)
+        # The index owner rechecks this digest after reading the passage vectors.
+        return replace(pack, material_fingerprint=fingerprint)
 
     def selection_options(self) -> tuple[tuple[tuple[str, str], ...], tuple[str, ...]]:
         """Read chooser labels without allowing a bad manifest to mask its peers."""
@@ -350,7 +374,10 @@ class ProjectPackRegistry:
                 raise PackRegistryError('资料包清单属于其他项目，拒绝激活。')
             require_strict_pack_routing(data)
             topics = manifest_topics(data, require_complete=publication)
-            company, role = str(data.get('company', '')).strip(), str(data.get('role', '')).strip()
+            company, role = data.get('company', ''), data.get('role', '')
+            if not isinstance(company, str) or not isinstance(role, str):
+                raise PackRegistryError('项目清单的公司和岗位必须为文本。')
+            company, role = company.strip(), role.strip()
             if publication and (not company or not role or data.get('semantic_identity_required') is not True):
                 raise PackRegistryError('正式候选清单缺少岗位身份或强语义索引绑定。')
             return PackDescriptor(project_id, company, role, digest, topics, int(data.get('schema_version', 0))), data
@@ -410,20 +437,34 @@ class ProjectPackRegistry:
         """
         return self.material_fingerprint_changed(project_id, prepared.material_fingerprint)
 
-    def material_fingerprint_changed(self, project_id: str, fingerprint: str) -> bool:
+    def material_fingerprint_changed(
+        self, project_id: str, fingerprint: str, *, check_cancelled: Callable[[], None] | None = None,
+    ) -> bool:
         """Compare the full content without retaining a loaded pack between index jobs."""
         if not fingerprint:
             return True
         version = self._local_version(project_id)
+        source = self
         if version:
-            from .material_versions import read_local_catalog, version_registry
+            from .material_versions import version_registry
 
-            current = read_local_catalog(self.paths).get('material_versions', {}).get(project_id, {})
-            return current.get('active') != version or (
-                version_registry(self.paths, project_id, version)._project_material_fingerprint(project_id)
-                != fingerprint
-            )
-        return self._project_material_fingerprint(project_id) != fingerprint
+            source = version_registry(self.paths, project_id, version)
+        if source._project_material_fingerprint(project_id, check_cancelled=check_cancelled) != fingerprint:
+            return True
+        return self._selection_changed(project_id)
+
+    def _selection_changed(self, project_id: str) -> bool:
+        if not self._local_catalog:
+            return False
+        version = self._local_version(project_id)
+        # The active pointer can move while hashing an immutable version or
+        # the bundled base. Staging alone leaves the active identity unchanged.
+        from .material_versions import read_local_catalog
+
+        current = read_local_catalog(self.paths)
+        active = current.get('material_versions', {}).get(project_id, {}).get('active', 'base')
+        return (active != (version or 'base')
+                or (project_id in self.formal_ids) != (project_id in current['formal_projects']))
 
     @staticmethod
     def _project_material_files(root: Path) -> list[tuple[Path, os.stat_result]]:
@@ -515,7 +556,7 @@ class ProjectPackRegistry:
                 if file_digests is not None:
                     file_digests[relative.decode('utf-8')] = file_hash.hexdigest()
             return digest.hexdigest()
-        except PackRegistryError:
+        except (PackRegistryError, InterruptedError):
             raise
         except OSError as exc:
             raise PackRegistryError('项目资料包在读取时不可用，拒绝激活。') from exc

@@ -413,7 +413,15 @@ class PyAudioWindowsSource:
                 self._sequence += 1
             # PortAudio owns completion of an admitted callback. Holding the
             # state lock during the sink would block stop before its timeout.
-            sink(frame)
+            try:
+                sink(frame)
+            except Exception as error:  # noqa: BLE001 - callback must report and abort
+                with self._state_lock:
+                    self._last_error = type(error).__name__
+                    if self._stream is stream and self._sink is sink:
+                        self._generation += 1
+                        self._sink = None
+                return (None, pyaudio_module.paAbort)
             return (None, pyaudio_module.paContinue)
 
         # The default auto-start can fail before PortAudio returns the handle.
@@ -558,9 +566,15 @@ def audio_backend_health() -> AudioHealth:
 
     try:
         source = PyAudioWindowsSource(AudioDeviceKind.MICROPHONE)
-        devices = source._list_devices()
-        source._audio.terminate()
-        source._audio = None
+        try:
+            devices = source._list_devices()
+        finally:
+            if source._audio is not None:
+                try:
+                    source._audio.terminate()
+                except Exception as error:
+                    raise AudioBackendError("WASAPI 设备枚举后资源释放未确认。") from error
+                source._audio = None
         return AudioHealth("ready" if devices else "degraded", source.backend_name, "设备枚举完成。", devices)
     except AudioBackendError as exc:
         return AudioHealth("unavailable", PyAudioWindowsSource.backend_name, str(exc), (), str(exc))

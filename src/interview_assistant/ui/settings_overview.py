@@ -6,7 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import QObject, Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QGridLayout,
     QGroupBox,
@@ -17,8 +17,27 @@ from PySide6.QtWidgets import (
 )
 
 from ..session.speaker_transcripts import TranscriptSpeaker
-from .dialog_geometry import ActionRows, ReadableColumn
+from .dialog_geometry import ActionRows, ReadableColumn, connect_qt
 from .theme import refresh_widget_property
+
+_AUDIO_ROWS = {"asr_candidate": "microphone", "asr_interviewer": "loopback"}
+
+
+def _selected_device_id(selected, names, recommendation):
+    for value in (selected, recommendation):
+        if isinstance(value, str) and value.strip() and value in names:
+            return value
+    return None
+
+
+def _audio_device(row, settings, inventory):
+    kind = _AUDIO_ROWS[row]
+    if kind == "microphone" and settings.effective_candidate_context_mode == "off":
+        return None
+    return _selected_device_id(
+        getattr(settings, kind + "_device_id"), dict(getattr(inventory, kind + "s", None) or ()),
+        getattr(inventory, "recommended_" + kind, None),
+    )
 
 
 @dataclass(frozen=True)
@@ -37,12 +56,13 @@ def check_inputs(row: str, settings) -> tuple:
         return settings.deepseek_model, settings.deepseek_answer_thinking_mode
     if row == "answer_image":
         effort = (settings.deepseek_answer_thinking_mode if settings.screenshot_follow_answer_options
-                  else settings.screenshot_reasoning_effort)
+                  else settings.screenshot_reasoning_effort or settings.deepseek_answer_thinking_mode)
         return settings.deepseek_model, effort
     if row.startswith("asr_"):
         project = settings.active_project_id
         endpoint = settings.microphone_device_id if row == "asr_candidate" else settings.loopback_device_id
-        return (settings.cloud_asr_endpoint, settings.asr_model, project, endpoint,
+        return (settings.asr_enabled, settings.cloud_asr_endpoint, settings.asr_model, project, endpoint,
+                settings.cloud_asr_silence_ms, settings.cloud_asr_vad_model,
                 settings.cloud_asr_project_languages.get(project, "zh_en"),
                 settings.cloud_asr_project_vocabulary.get(project), settings.cloud_asr_vocabulary)
     return ()
@@ -52,12 +72,41 @@ class PreflightChecks(QObject):
     """Process-local snapshot of authoritative results already produced elsewhere."""
 
     changed = Signal()
+    phone_caption_changed = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._checks: dict[str, _Check | None] = {}
+        self._audio_inventory = None
+        self._audio_revision = dict.fromkeys(_AUDIO_ROWS, 0)
         self.phone: tuple[str, bool, bool] = "", False, False
         self.compatible_answer: Callable | None = None
+
+    def update_audio_inventory(self, settings, inventory) -> None:
+        """Retire only changed routes, including a change away and back during a probe."""
+        previous, self._audio_inventory = self._audio_inventory, inventory
+        changed = [row for row in _AUDIO_ROWS
+                   if _audio_device(row, settings, previous) != _audio_device(row, settings, inventory)]
+        if changed:
+            self.invalidate(*changed)
+
+    def audio_request(self, row: str, settings) -> tuple | None:
+        if row not in _AUDIO_ROWS:
+            return None
+        device = _audio_device(row, settings, self._audio_inventory)
+        if device is None:
+            return None
+        return row, self._audio_revision[row], check_inputs(row, settings), device
+
+    def complete_audio(self, row, inputs, settings, device_id, passed, message) -> bool:
+        """A stale completion cannot overwrite a newer result, even on the same device."""
+        if inputs is None or inputs != self.audio_request(row, settings):
+            return False
+        if not isinstance(device_id, str) or device_id != inputs[-1]:
+            self.invalidate(row)
+            return False
+        self.record(row, inputs, passed, message)
+        return True
 
     def record(self, row: str, inputs: tuple, ready: bool, message: str) -> None:
         self._checks[row] = _Check(inputs, ready, message, datetime.now().strftime("%m-%d %H:%M"))
@@ -65,13 +114,16 @@ class PreflightChecks(QObject):
 
     def invalidate(self, *rows: str) -> None:
         for row in rows:
+            if row in self._audio_revision:
+                self._audio_revision[row] += 1
             if row in self._checks:
                 self._checks[row] = None
         self.changed.emit()
 
     def result(self, row: str, settings) -> tuple[bool, str]:
         check = self._checks.get(row)
-        if check is not None and check.inputs == check_inputs(row, settings):
+        expected = self.audio_request(row, settings) if row in _AUDIO_ROWS else check_inputs(row, settings)
+        if check is not None and expected is not None and check.inputs == expected:
             return check.ready, f"{check.message} · {check.checked_at}"
         return False, "配置已变更，请重新检查" if row in self._checks else "尚未检查"
 
@@ -82,7 +134,17 @@ class PreflightChecks(QObject):
         state = status, viewer_ready, controller_ready
         if state != self.phone:
             self.phone = state
+            self.phone_caption_changed.emit(self.phone_caption())
             self.changed.emit()
+
+    def phone_caption(self) -> str:
+        # The selected startup policy is a draft, independent of the live listener.
+        status = self.phone[0]
+        captions = {"listening": "已开启", "starting": "正在启动", "stopping": "正在关闭",
+                    "rotating": "正在更换令牌", "disabled": "已停用", "stopped": "已关闭",
+                    "error": "服务异常", "reachability_failed": "已开启 · 页面验证失败",
+                    "address_unavailable": "地址不可用"}
+        return "当前服务 · " + captions.get(status, "等待服务状态")
 
 
 def audio_selection_label(selected, devices, recommendation) -> tuple[bool, str]:
@@ -91,12 +153,13 @@ def audio_selection_label(selected, devices, recommendation) -> tuple[bool, str]
     if not devices:
         return False, "没有可用设备"
     names = dict(devices)
-    if selected in names:
-        return True, f"已选 {names[selected]}"
-    if recommendation not in names:
+    device = _selected_device_id(selected, names, recommendation)
+    if device is None:
         return False, "待选择可用设备"
-    name = names[recommendation]
-    return (False, f"原设备不可用，推荐 {name}") if selected else (True, f"自动选择 {name}")
+    if device == selected:
+        return True, f"已选 {names[selected]}"
+    name = names[device]
+    return True, f"原设备不可用，将自动使用 {name}" if selected else f"自动选择 {name}"
 
 
 class _OverviewChecks(QWidget):
@@ -176,7 +239,7 @@ class PreflightOverview(QGroupBox):
             ("project", "项目资料", open_project),
             ("microphone", "本人麦克风", lambda: navigate(1)),
             ("loopback", "面试官回环", lambda: navigate(1)),
-            ("asr", "阿里云语音", lambda: open_checks() if settings().cloud_asr_endpoint else navigate(5)),
+            ("asr", "阿里云语音", lambda: open_checks() if settings().asr_enabled and settings().cloud_asr_endpoint else navigate(5)),
             ("answer", "答题服务", open_checks),
             ("phone", "手机（可选）", lambda: navigate(4)),
         ):
@@ -194,6 +257,10 @@ class PreflightOverview(QGroupBox):
             self._rows[key] = button, status
         layout.addWidget(rows, alignment=Qt.AlignmentFlag.AlignTop)
         self._audio = None
+        self.audio_draft_notice = QLabel("有未保存的语音或项目设置。自测使用已保存的设置，可能计费。")
+        self.audio_draft_notice.setWordWrap(True)
+        self.audio_draft_notice.hide()
+        layout.addWidget(self.audio_draft_notice)
         actions = ActionRows()
         self._quick_audio = {}
         if test_audio is None:
@@ -207,7 +274,7 @@ class PreflightOverview(QGroupBox):
                                 ("测面试官语音", TranscriptSpeaker.INTERVIEWER)):
                 button = QPushButton(label)
                 button.setAutoDefault(False)
-                button.setToolTip("启动此路云试音，可能计费")
+                button.setToolTip("用已保存设备启动此路云试音，可能计费")
                 button.clicked.connect(lambda _checked=False, speaker=role.value: test_audio(speaker))
                 actions.addWidget(button)
                 self._quick_audio[role] = button
@@ -218,9 +285,10 @@ class PreflightOverview(QGroupBox):
         self._expand.toggled.connect(self.refresh)
         actions.addWidget(self._expand)
         layout.addLayout(actions)
-        checks.changed.connect(self.refresh)
+        connect_qt(checks, "changed()", self, "refresh()")
         self.refresh()
 
+    @Slot()
     def refresh(self) -> None:
         settings = self._settings()
         inventory = self._inventory()
@@ -236,6 +304,11 @@ class PreflightOverview(QGroupBox):
         else:
             note = "" if project_ready else "。点此项核对已保存的资料。"
             project_status = project_ready, f"{project} · {project_result}{note}"
+        course = getattr(self.window(), "course", None)
+        if (course and course.dialog.project.currentData()
+                and course.dialog.project.currentData() != settings.active_project_id):
+            project_status = False, ("课程项目尚未保存。保存后可检查所选课程资料。" if course.active
+                                     else "所选项目尚未保存。保存后可核对新项目资料。")
         microphone = loopback = False, "尚未取得设备列表"
         if inventory is not None:
             microphone = audio_selection_label(settings.microphone_device_id, inventory.microphones,
@@ -250,10 +323,12 @@ class PreflightOverview(QGroupBox):
         loopback = self._audio_hint(loopback, "选择播放会议声音的 Windows 输出（回环），再试音。",
                                     check="asr_interviewer")
 
+        configured = (settings.answer_provider_profile or settings.screenshot_answer_provider_profile
+                      or settings.backup_answer_provider_profile)
         answer = (self._checks.compatible_answer(settings) if self._checks.compatible_answer is not None
-                  and (settings.answer_provider_profile or settings.screenshot_answer_provider_profile)
+                  and configured
                   else self._checks.result("answer", settings))
-        if not settings.answer_provider_profile and not settings.screenshot_answer_provider_profile:
+        if not configured:
             image = self._checks.result("answer_image", settings)
             # Image testing is opt-in. Its last failure must stay visible when a
             # later automatic text-only check succeeds.
@@ -264,13 +339,15 @@ class PreflightOverview(QGroupBox):
         if not settings.deepseek_external_enabled:
             answer = True, "已关闭云端答题"
         elif not answer[0]:
-            action = ("保存答题服务密钥后，点对应的模型自测。"
-                      if settings.answer_provider_profile or settings.screenshot_answer_provider_profile
+            action = ("请在「已保存模型自测」核对各路结果。"
+                      if configured
                       else "保存密钥后进入云服务页，自动自测文字（可能计费）。")
             answer = False, f"{answer[1]}。{action}"
 
         asr = False, "尚未填写语音地址。到「云服务与模型」填写后点「保存」。"
-        if settings.cloud_asr_endpoint:
+        if not settings.asr_enabled:
+            asr = False, "云语音识别已关闭。请在「云服务与模型」启用并保存。"
+        elif settings.cloud_asr_endpoint:
             interviewer = self._checks.result("asr_interviewer", settings)
             candidate = self._checks.result("asr_candidate", settings)
             passed = interviewer[0] and (candidate_off or candidate[0])
@@ -285,24 +362,24 @@ class PreflightOverview(QGroupBox):
             phone = True, "设置为关闭手机服务"
         elif phone_status in {"listening", "reachability_failed"}:
             phone = (viewer_ready and controller_ready,
-                     f"A {'可访问' if viewer_ready else '不可用'} · B {'可访问' if controller_ready else '不可用'}")
+                     f"本机验证 · A {'可访问' if viewer_ready else '不可用'} · B {'可访问' if controller_ready else '不可用'}")
         elif phone_status:
             phone = False, {
                 "starting": "正在准备手机服务", "address_unavailable": "未取得本机网络地址",
-                "stopping": "正在停止手机服务", "stopped": "本场手机服务已关闭",
+                "stopping": "正在停止手机服务", "stopped": "手机服务已关闭",
                 "rotating": "正在更换手机链接",
             }.get(phone_status, "请查看本场手机连接状态")
         else:
             a = self._checks.result("phone_a", settings)
             b = self._checks.result("phone_b", settings)
-            phone = (a[0] and b[0], f"A {a[1]} · B {b[1]}。需要时，开场后点「手机连接」。")
+            phone = (a[0] and b[0], f"A {a[1]} · B {b[1]}。在「手机连接」里查看最近通信。")
 
         values = dict(project=project_status, microphone=microphone, loopback=loopback,
                       asr=asr, answer=answer, phone=phone)
         if self._audio is not None:
             self._audio.setEnabled(phase == "stopped")
         for role, button in self._quick_audio.items():
-            button.setEnabled(phase == "stopped" and bool(settings.cloud_asr_endpoint)
+            button.setEnabled(phase == "stopped" and settings.asr_enabled and bool(settings.cloud_asr_endpoint)
                               and (role is not TranscriptSpeaker.CANDIDATE or not candidate_off))
         count = sum(ready for ready, _ in values.values())
         expanded = self._expand.isChecked()
@@ -310,7 +387,7 @@ class PreflightOverview(QGroupBox):
             button, label = self._rows[row]
             label.setText(message)
             state = "success" if ready else None
-            if not ready and ("待试音" in message or "尚未验证" in message):
+            if not ready and any(token in message for token in ("待试音", "尚未验证", "未自测", "缺密钥", "密钥已换", "参数已改", "返回模型不同")):
                 state = "warning"
             if not ready and any(note in message for note in ("失败", "未通过", "不可用")):
                 state = "danger"

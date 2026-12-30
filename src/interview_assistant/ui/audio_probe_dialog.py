@@ -25,8 +25,8 @@ class AudioProbePanel(QWidget):
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.addWidget(settings_note(
-            "默认使用已保存的设置查看本机电平。"
-            f"点击某一路的云试音后，只将该路接下来的最多 {SAMPLE_SECONDS} 秒音频"
+            "试音使用已保存的设备。查看本机电平不会上传音频。"
+            f"选择云试音或从总览自测语音，仅将所选声道接下来的最多 {SAMPLE_SECONDS} 秒音频"
             "发给已配置的云语音服务，可能产生费用。请使用不含个人信息的短句。", self))
         if terms:
             body.addWidget(settings_note("试读参考 · " + "、".join(terms), self))
@@ -78,6 +78,8 @@ class AudioProbePanel(QWidget):
         self._update_buttons()
         if primary_code:
             self.status.setText(f"试音失败（{primary_code}）。清场未确认（{code}）。")
+        elif code == "START-ASR-DISABLED":
+            self.status.setText("云语音识别已关闭，本地试音仍可用。请在「云服务与模型」启用并保存。")
         elif code == "START-CONSENT-REQUIRED":
             self.status.setText("请关闭试音，在「设置 → 云服务与模型 → 使用授权」确认用途后再试。")
         elif code == "ASR-AUDIO-PROBE-EMPTY":

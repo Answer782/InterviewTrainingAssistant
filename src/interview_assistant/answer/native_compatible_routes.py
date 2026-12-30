@@ -151,14 +151,24 @@ class AnthropicMessagesRoute:
     @staticmethod
     def response(event: dict) -> dict:
         content = event.get("content")
-        text = "".join(
-            block["text"] for block in (content if isinstance(content, list) else ())
-            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+        # A text fragment cannot override a conflicting native envelope or
+        # a tool request. Never forward the server's diagnostic text.
+        valid = (
+            event.get("type", "message") == "message"
+            and event.get("role", "assistant") == "assistant"
+            and event.get("error") is None
+            and isinstance(content, list)
+            and all(isinstance(block, dict) and (
+                block.get("type") in ("thinking", "redacted_thinking")
+                or block.get("type") == "text" and isinstance(block.get("text"), str)
+            ) for block in content)
         )
+        text = "".join(block["text"] for block in content if block["type"] == "text") if valid else ""
+        reason = _finish_reason(event.get("stop_reason"))
         result = {"choices": [{
             "index": 0,
-            "message": {"role": "assistant", "content": text},
-            "finish_reason": _finish_reason(event.get("stop_reason")),
+            "message": {"role": event.get("role", "assistant"), "content": text},
+            "finish_reason": "incomplete" if not valid and reason == "stop" else reason,
         }]}
         model = event.get("model")
         if isinstance(model, str):
@@ -179,19 +189,39 @@ class AnthropicMessagesStream:
         self._usage: dict = {}
         self._finish_reason: str | None = None
         self._model: str | None = None
+        self._started = False
 
     def receive(self, event: dict) -> tuple[dict | None, bool]:
         kind = event.get("type")
+        # Return only a fixed error category. The provider rejects it before
+        # either the standby race or the first-visible-text callback.
+        if kind != "error" and event.get("error") is not None:
+            return {"error": {"type": "invalid_message"}}, False
+        if kind in ("content_block_start", "content_block_delta", "message_delta", "message_stop") and not self._started:
+            return {"error": {"type": "invalid_message"}}, False
+        if self._finish_reason is not None and kind in ("content_block_start", "content_block_delta"):
+            return {"error": {"type": "invalid_message"}}, False
         if kind == "message_start":
+            if self._started:
+                return {"error": {"type": "invalid_message"}}, False
+            self._started = True
             message = event.get("message")
-            if isinstance(message, dict):
-                if isinstance(usage := message.get("usage"), dict):
-                    self._usage.update(usage)
-                if isinstance(model := message.get("model"), str):
-                    self._model = model
+            if (not isinstance(message, dict) or message.get("type", "message") != "message"
+                    or message.get("role", "assistant") != "assistant"
+                    or message.get("error") is not None or message.get("content", []) != []):
+                return {"error": {"type": "invalid_message"}}, False
+            if isinstance(usage := message.get("usage"), dict):
+                self._usage.update(usage)
+            if isinstance(model := message.get("model"), str):
+                self._model = model
         elif kind == "message_delta":
             delta = event.get("delta")
-            if isinstance(delta, dict) and (reason := _finish_reason(delta.get("stop_reason"))) is not None:
+            if (not isinstance(delta, dict) or delta.get("error") is not None
+                    or delta.get("role", "assistant") != "assistant"):
+                return {"error": {"type": "invalid_message"}}, False
+            if (reason := _finish_reason(delta.get("stop_reason"))) is not None:
+                if self._finish_reason is not None:
+                    return {"error": {"type": "invalid_message"}}, False
                 self._finish_reason = reason
             if isinstance(usage := event.get("usage"), dict):
                 self._usage.update(usage)
@@ -208,9 +238,17 @@ class AnthropicMessagesStream:
             # Server error prose can echo input or provider diagnostics.
             return {"error": {"status": status, "type": "api_error"}}, False
         elif kind in ("content_block_start", "content_block_delta"):
-            block = event.get("content_block" if kind == "content_block_start" else "delta")
-            if isinstance(block, dict) and block.get("type") in ("text", "text_delta"):
-                text = block.get("text")
-                if isinstance(text, str) and text:
-                    return {"choices": [{"index": 0, "delta": {"content": text}}]}, False
+            start = kind == "content_block_start"
+            block = event.get("content_block" if start else "delta")
+            if not isinstance(block, dict) or block.get("error") is not None:
+                return {"error": {"type": "invalid_message"}}, False
+            hidden = (("thinking", "redacted_thinking") if start else
+                      ("thinking_delta", "signature_delta", "citations_delta"))
+            if block.get("type") in hidden:
+                return None, False
+            text = block.get("text")
+            if block.get("type") != ("text" if start else "text_delta") or not isinstance(text, str):
+                return {"error": {"type": "invalid_message"}}, False
+            if text:
+                return {"choices": [{"index": 0, "delta": {"content": text}}]}, False
         return None, False

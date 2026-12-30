@@ -1,7 +1,7 @@
 """Explicit Windows capture-endpoint adapter; no device access during import.
 
 Endpoint IDs identify Windows endpoints, not hardware across driver reinstalls.
-48 kHz capture remains subject to actual driver support.
+Native-rate drivers are converted to the same 48 kHz capture contract.
 """
 
 from __future__ import annotations
@@ -20,6 +20,8 @@ from .soundcard_recorder import (
     close_soundcard_recorder,
     open_soundcard_recorder,
     read_soundcard_frame,
+    skip_invalidated_endpoint,
+    soundcard_channels,
     soundcard_com_thread,
     soundcard_failure,
 )
@@ -115,7 +117,7 @@ class SoundCardEndpointMicrophoneSource:
     def _channels(microphone):
         if getattr(microphone, "isloopback", False):
             raise EndpointIdentityError("Capture endpoint required")
-        channels = min(2, int(microphone.channels))
+        channels = min(2, soundcard_channels(microphone))
         if channels < 1:
             raise EndpointIdentityError("No capture channels")
         return channels
@@ -132,11 +134,12 @@ class SoundCardEndpointMicrophoneSource:
         for mic in microphones:
             identity = self.ID_PREFIX + mic.id
             self._endpoint_id(identity)
-            result.append(AudioDevice(identity, mic.name, self.kind,
-                                      self.backend_name, 48_000,
-                                      self._channels(mic),
-                                      is_default=(mic.id == default_endpoint_id),
-                                      host_api="WASAPI"))
+            with skip_invalidated_endpoint():
+                result.append(AudioDevice(identity, mic.name, self.kind,
+                                          self.backend_name, 48_000,
+                                          self._channels(mic),
+                                          is_default=(mic.id == default_endpoint_id),
+                                          host_api="WASAPI"))
         return tuple(result)
 
     async def list_devices(self, *, bounded=False, wait_current=None):
@@ -171,7 +174,7 @@ class SoundCardEndpointMicrophoneSource:
             # The native queue can absorb scheduling delays without changing the 20 ms reads.
             # Shared WASAPI capacity for delayed reads. The 20 ms application
             # read size and the native device period stay independent.
-            manager = open_soundcard_recorder(mic, channels, blocksize=36_000)
+            manager = open_soundcard_recorder(mic, channels, blocksize=36_000, active=active)
             recorder = manager.__enter__()
             entered = True
             yield recorder
@@ -246,6 +249,7 @@ class SoundCardEndpointMicrophoneSource:
             stop.set()
             raise
 
+    @soundcard_com_thread()
     def _worker(self, sink, cancel, endpoint, device_id, generation, stop, opened, recognition_boundary, select_current):
         sequence = 0
         failures = 0
@@ -298,19 +302,24 @@ class SoundCardEndpointMicrophoneSource:
                                 values = values.reshape(-1, 1)
                             if values.shape != (960, channels):
                                 raise ValueError("Unexpected capture frame shape")
+                            frame = AudioFrame(
+                                self.stream_id, sequence, values.copy(), 48_000, channels, device_id,
+                                captured_at_ns, datetime.now(UTC), capture_generation=capture_generation,
+                                read_started_at_monotonic_ns=read_started_at_ns,
+                                capture_discontinuity=discontinuity, capture_qpc_bounds_ns=capture_qpc,
+                                native_capture_gap=native_gap, has_device_pcm=native,
+                            )
+                            if recognition_boundary() != boundary:
+                                failures = 0
+                                continue
+                            # STOP and the final admission decision share the lock.
+                            # An admitted callback stays on this owned worker.
                             with self._lock:
                                 if not active():
                                     break
-                                sink(AudioFrame(self.stream_id, sequence, values.copy(),
-                                                48_000, channels, device_id,
-                                                captured_at_ns, datetime.now(UTC),
-                                                capture_generation=capture_generation,
-                                                read_started_at_monotonic_ns=read_started_at_ns,
-                                                capture_discontinuity=discontinuity,
-                                                capture_qpc_bounds_ns=capture_qpc,
-                                                native_capture_gap=native_gap, has_device_pcm=native))
-                                sequence += 1
-                                failures = 0
+                            sink(frame)
+                            sequence += 1
+                            failures = 0
                 except EndpointCleanupError:
                     with self._lock:
                         self._state, self._error = "failed", "EndpointCleanupError"

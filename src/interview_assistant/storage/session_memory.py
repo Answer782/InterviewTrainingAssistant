@@ -7,6 +7,8 @@ normal completion needs no disk write or durable acknowledgement.
 
 from __future__ import annotations
 
+from .. import _course as course
+
 from bisect import bisect_left, bisect_right, insort
 from collections.abc import Iterable
 from contextlib import contextmanager
@@ -182,6 +184,7 @@ class InMemorySessionStore:
         self._acoustic_latest_by_source: dict[tuple, _AcousticPosition] = {}
         self._candidate_revisions: list[_AcousticPosition] = []
         self._candidate_revisions_by_source: dict[tuple, list[MemoryTranscript]] = {}
+        self._max_candidate_duration_ns = 0
         self._acoustic_uncovered: dict[TranscriptSpeaker, list[_AcousticPosition]] = {
             speaker: [] for speaker in TranscriptSpeaker}
         self._summary: _SummaryState | None = None
@@ -210,6 +213,7 @@ class InMemorySessionStore:
             self._acoustic_latest_by_source.clear()
             self._candidate_revisions.clear()
             self._candidate_revisions_by_source.clear()
+            self._max_candidate_duration_ns = 0
             for columns in (self._acoustic_latest, self._acoustic_uncovered):
                 for rows in columns.values():
                     rows.clear()
@@ -362,7 +366,7 @@ class InMemorySessionStore:
         differing raw data under the same revision is a producer conflict.
         """
         with self._lock:
-            if record.scope != self._scope:
+            if record.scope != self._scope or record.is_partial:
                 return False
             previous = self._transcripts.get(record.revision_key)
             if previous is not None:
@@ -384,6 +388,7 @@ class InMemorySessionStore:
                 record.segment_revision, item,
             )
             if record.speaker is TranscriptSpeaker.CANDIDATE:
+                self._max_candidate_duration_ns = max(self._max_candidate_duration_ns, record.end_ns - record.start_ns)
                 insort(self._candidate_revisions, position)
                 if latest is not None:
                     self._candidate_revisions_by_source.setdefault(record.source_key, [latest]).append(item)
@@ -465,7 +470,7 @@ class InMemorySessionStore:
             chosen = tuple(islice(rows, RECENT_SPOKEN_SOURCE_LIMIT))
         else:
             # Bound the original window before removing covered sources. An
-            # in-flight or partial summary can leave gaps at positions 4 and 5,
+            # in-flight or partial summary can leave gaps,
             # but a gap must never pull a much older source into this prompt.
             interviewers = tuple(
                 row for row in islice(self._interviewer_rows(excluded_interviewer_sources, interviewer_onset_ns),
@@ -474,13 +479,28 @@ class InMemorySessionStore:
             )
             # Reserve the requested interviewer slots even in a long stretch
             # of candidate speech. Keep candidates from the existing mixed tail.
+            if isinstance(excluded_interviewer_sources, course.SpeechExclusions):
+                rows = (row for row in rows if row.item.raw.source_key not in excluded_interviewer_sources)
+            oldest = interviewers[-1] if len(interviewers) == interviewer_limit else None
             candidate_tail = (row for row in islice(rows, RECENT_SPOKEN_SOURCE_LIMIT)
-                              if row.item.raw.speaker == TranscriptSpeaker.CANDIDATE)
+                              if row.item.raw.speaker == TranscriptSpeaker.CANDIDATE
+                              and (oldest is None or row >= oldest))
             chosen = tuple(merge(interviewers, islice(candidate_tail, RECENT_SPOKEN_SOURCE_LIMIT - len(interviewers)),
                                  reverse=True))
         return tuple(row.item.raw for row in reversed(chosen))
 
+    def exclude_course_summary(self, changed):
+        with self._lock:
+            if self._summary is not None and self._summary_covers_source(changed):
+                self._body_bytes -= _text_bytes(self._summary.text)
+                self._summary = None
+                self._summary_snapshot = None
+                self._restore_uncovered()
+
     def _summary_covers_source(self, source_keys) -> bool:
+        if isinstance(source_keys, course.SpeechExclusions):
+            # Extra sources never enter summaries; promotion revokes stale coverage.
+            source_keys = source_keys.current
         return any((item := self._latest_transcripts.get(key)) is not None and item.raw in self._summary_sources
                    for key in source_keys)
 
@@ -654,6 +674,19 @@ class InMemorySessionStore:
                                   if item.status is AnswerStatus.COMPLETE), limit))
             recent.reverse()
             return current, tuple(recent)
+
+    def candidate_transcripts_between(self, scope: TranscriptScope, first_ns: int,
+                                      last_ns: int) -> tuple[ConfirmedTranscript, ...]:
+        """Latest revisions overlapping this acoustic interval, including an interrupted reply."""
+        with self._lock:
+            if self._scope != scope:
+                return ()
+            rows = self._acoustic_latest[TranscriptSpeaker.CANDIDATE]
+            # A reply starting earlier can still overlap the first question.
+            # Keeping a high-water duration is safe even after shorter revisions.
+            start = bisect_left(rows, first_ns - self._max_candidate_duration_ns, key=lambda row: row.start_ns)
+            end = bisect_right(rows, last_ns, key=lambda row: row.start_ns)
+            return tuple(raw for i in range(start, end) if (raw := rows[i].item.raw).end_ns >= first_ns)
 
     def recent_transcripts(self, scope: TranscriptScope, limit: int) -> tuple[MemoryTranscript, ...] | None:
         """Read the tail of latest source revisions in first-seen source order."""

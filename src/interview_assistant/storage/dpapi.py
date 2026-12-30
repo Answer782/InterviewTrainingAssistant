@@ -140,8 +140,9 @@ class UserSecretFile:
             return None
         try:
             return unprotect_for_current_user(self.path.read_bytes())
-        except (OSError, SecretProtectionError) as exc:
-            raise SecretProtectionError(f"读取受保护资料失败：{exc}") from exc
+        except (OSError, ValueError, SecretProtectionError) as exc:
+            # An empty file is corrupt, never equivalent to an absent file.
+            raise SecretProtectionError("读取受保护资料失败。") from exc
 
     def delete(self) -> None:
         self.path.unlink(missing_ok=True)

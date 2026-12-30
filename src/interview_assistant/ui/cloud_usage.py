@@ -31,12 +31,13 @@ def probe_line(rows):
 def usage_text(event, *, detail=False):
     seconds = event["asr_reported_seconds"]
     asr = f"ASR {seconds:g} 秒（服务端已报告）" if seconds is not None else "ASR 时长待服务端报告"
-    summary = f"本场云答题请求 {event['deepseek_requests']} 次 · {asr}"
+    summary = f"本场模型请求 {event['deepseek_requests']} 次"
     rows = event.get("token_usage", {})
     if rows:
         combined = {key: sum(row.get(key, 0) for row in rows.values())
                     for key in ("requests", "price_units", "priced", "receipts", "cache_receipts")}
-        summary += " · " + _price(combined)
+        summary += f" · {_price(combined)}（覆盖 {combined['priced']} 次）"
+    summary += ("\n" if detail else " · ") + asr
     if event.get("requests_limit_reached") or event.get("asr_limit_reached"):
         summary += " · 已达用量提醒值"
     if event.get("research_confirmation") == "required":

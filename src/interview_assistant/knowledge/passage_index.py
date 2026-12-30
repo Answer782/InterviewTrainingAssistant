@@ -1,6 +1,8 @@
 """Local passage embeddings bound to one active project's evidence order."""
 
 import sys
+import zlib
+from math import prod
 from dataclasses import dataclass, replace
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -21,6 +23,31 @@ _IMPORT_VECTOR_LIMIT = 8192
 _NAMES = {"epoch", "evidence_ids", "body", "title", "alias_row", "alias"}
 _LEGACY_ALIAS_LAYOUT = 0
 _CARD_HEADING_ALIAS_LAYOUT = 1
+
+
+def _check_array_header(archive, member):
+    """Check decoded byte counts before NumPy allocates a cache member."""
+    with archive.open(member) as stream:
+        fmt = np.lib.format
+        version = fmt.read_magic(stream)
+        if version == (1, 0):
+            shape, _, dtype = fmt.read_array_header_1_0(stream, max_header_size=4096)
+        elif version == (2, 0):
+            shape, _, dtype = fmt.read_array_header_2_0(stream, max_header_size=4096)
+        else:
+            raise ValueError("Unexpected passage array version")
+        if (len(shape) > 2 or any(type(n) is not int or not 0 <= n <= MAX_INDEX_BYTES for n in shape)
+                or dtype.hasobject or dtype.itemsize <= 0
+                or stream.tell() + prod(shape) * dtype.itemsize != member.file_size):
+            raise ValueError("Invalid passage array header")
+
+
+def valid_unit_rows(table: np.ndarray) -> bool:
+    """Check the stored rows without changing calibrated scores."""
+    if table.dtype != np.float32 or not np.isfinite(table).all():
+        return False
+    squared = np.einsum("ij,ij->i", table, table, dtype=np.float64)
+    return bool(np.allclose(squared, 1.0, rtol=1e-6, atol=0))
 
 
 def gte_asset_directory(models: Path) -> Path | None:
@@ -98,10 +125,9 @@ def imported_index_path(prepared) -> Path | None:
     return version / IMPORTED_PASSAGE_INDEX
 
 
-def verify_cached_passages(prepared, models: Path, check_cancelled) -> bool:
-    """Check an existing index without opening a second native inference session."""
+def verify_cached_passages(prepared, models: Path, check_cancelled, *, defer_assets_to_receipt=False) -> bool:
+    """Check cached vectors. Only a worker issuing a final receipt can defer its asset digest."""
     from .context_retriever import ContextPackRetriever
-    from .semantic_index import sha256_file
 
     file = index_path(models, prepared.pack_epoch)
     if not file.is_file():
@@ -119,10 +145,18 @@ def verify_cached_passages(prepared, models: Path, check_cancelled) -> bool:
             return False
     except (OSError, ValueError, BadZipFile):
         return False
+    if not defer_assets_to_receipt and not gte_assets_match(assets, check_cancelled):
+        raise ValueError("GTE asset mismatch")
+    return True
+
+
+def gte_assets_match(assets: Path, check_cancelled) -> bool:
+    from .semantic_index import sha256_file
+
     for filename, digest in (("model_int8.onnx", GTE_MODEL_SHA256), ("tokenizer.json", GTE_TOKENIZER_SHA256)):
         check_cancelled()
-        if sha256_file(assets / filename) != digest:
-            raise ValueError("GTE asset mismatch")
+        if sha256_file(assets / filename, check_cancelled=check_cancelled) != digest:
+            return False
     return True
 
 
@@ -249,6 +283,14 @@ class PassageIndex:
 
     @classmethod
     def load(cls, file, *, epoch: str, evidence_ids: tuple[str, ...], dimensions: int = 768) -> "PassageIndex":
+        try:
+            return cls._decode(file, epoch, evidence_ids, dimensions)
+        except (BadZipFile, EOFError, KeyError, TypeError, AttributeError, OverflowError,
+                RecursionError, RuntimeError, zlib.error) as exc:
+            raise ValueError("Invalid passage index archive") from exc
+
+    @classmethod
+    def _decode(cls, file, epoch, evidence_ids, dimensions):
         with ZipFile(file) as archive:
             members = archive.infolist()
             legacy = {name + ".npy" for name in _NAMES}
@@ -256,9 +298,13 @@ class PassageIndex:
             if (len(members) != len(names) or names not in (legacy, legacy | {"alias_layout.npy"})
                     or sum(item.file_size for item in members) > MAX_INDEX_BYTES):
                 raise ValueError("Unexpected passage index layout")
+            for member in members:
+                _check_array_header(archive, member)
         file.seek(0)
         with np.load(file, allow_pickle=False) as content:
-            if str(content["epoch"].item()) != epoch or tuple(content["evidence_ids"]) != evidence_ids:
+            ids = content["evidence_ids"]
+            if (str(content["epoch"].item()) != epoch or ids.shape != (len(evidence_ids),)
+                    or tuple(ids) != evidence_ids):
                 raise ValueError("Passage index does not match the current pack")
             body, title, alias_row, alias = (
                 content["body"], content["title"], content["alias_row"], content["alias"],
@@ -268,7 +314,11 @@ class PassageIndex:
             raise ValueError("Unexpected passage alias layout")
         if (body.shape != (len(evidence_ids), dimensions) or title.shape != body.shape
                 or alias_row.ndim != 1 or alias_row.dtype != np.int32 or alias.shape != (alias_row.size, dimensions)
-                or np.any(alias_row < 0) or np.any(alias_row >= len(evidence_ids))
-                or any(table.dtype != np.float32 or not np.isfinite(table).all() for table in (body, title, alias))):
+                or np.any(alias_row < 0) or np.any(alias_row >= len(evidence_ids))):
             raise ValueError("Invalid passage embeddings")
+        # Both encoders store normalized float32 rows. Use the same squared
+        # norm tolerance as normalize_embedding_rows, including empty aliases.
+        for table in (body, title, alias):
+            if not valid_unit_rows(table):
+                raise ValueError("Passage embeddings must be unit vectors")
         return cls(body, title, alias_row, alias, layout)

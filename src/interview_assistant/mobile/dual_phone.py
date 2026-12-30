@@ -1537,6 +1537,11 @@ class AnswerNavigator:
         if not isinstance(command, RemoteCommand):
             with self._lock:
                 return self._result_locked(False, "invalid_command_object")
+        try:
+            authorize_remote_command(command.role, command.command)
+        except RemoteValidationError as error:
+            with self._lock:
+                return self._result_locked(False, error.reason)
         if command.command == COMMAND_PREVIOUS_ANSWER:
             return self.select_previous(
                 command.runtime_scope,

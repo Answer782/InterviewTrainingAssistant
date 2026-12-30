@@ -142,7 +142,12 @@ def _resolve_project_pack_root(base: Path, *, portable: bool = False) -> Path:
     try:
         size = pointer.lstat().st_size
     except FileNotFoundError:
-        return base / "projects"
+        legacy = base / "projects"
+        # Preserve the historical path when it is absent, but never silently
+        # follow a junction/symlink when an old root is present.
+        if (legacy.exists() or legacy.is_symlink()) and _is_reparse_path(legacy):
+            raise ProjectPackPointerError(pointer, "旧项目资料包根包含符号链接或重解析点。")
+        return legacy
     except OSError as exc:
         raise ProjectPackPointerError(pointer, "项目资料包指针无法读取。") from exc
     try:
@@ -162,11 +167,15 @@ def _read_project_pack_pointer(base: Path, pointer: Path, size: int) -> Path:
         if len(payload) > _MAX_PROJECT_PACK_POINTER_BYTES:
             raise ValueError("项目资料包指针超过大小上限。")
         value = json.loads(payload.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise ValueError("项目资料包指针无法读取。") from exc
-    if not isinstance(value, dict) or value.get("schema_version") != 1:
+    if (not isinstance(value, dict) or type(value.get("schema_version")) is not int
+            or value["schema_version"] != 1):
         raise ValueError("项目资料包指针 schema 无效。")
-    version = str(value.get("version") or "").strip()
+    version_value = value.get("version")
+    if type(version_value) is not str:
+        raise ValueError("项目资料包指针版本无效。")
+    version = version_value.strip()
     relative_raw = str(value.get("projects_root") or "").strip().replace("\\", "/")
     if not _SAFE_PROJECT_PACK_VERSION.fullmatch(version):
         raise ValueError("项目资料包指针版本无效。")
@@ -383,6 +392,8 @@ class RuntimePaths:
         return self.telemetry_dir / "startup_history.json"
 
     def project_root(self, project_id: str) -> Path:
+        if type(project_id) is not str:
+            raise ValueError("项目 ID 必须是文本。")
         safe_id = "".join(character for character in project_id if character.isalnum() or character in "-_")
         if (not safe_id or project_id != safe_id or len(safe_id) > 128
                 or is_windows_device_name(safe_id)
@@ -391,7 +402,10 @@ class RuntimePaths:
         return self.projects / safe_id
 
     def project_config_file(self, project_id: str, filename: str) -> Path:
-        return self.project_root(project_id) / "config" / filename
+        relative = portable_relative_path(filename.replace("\\", "/") if isinstance(filename, str) else filename)
+        if len(relative.parts) != 1:
+            raise ValueError("项目配置文件名必须是单个相对文件名。")
+        return self.project_root(project_id) / "config" / relative.name
 
     def project_answer_library_file(self, project_id: str) -> Path:
         """Return the local answer-library path owned by one interview project."""

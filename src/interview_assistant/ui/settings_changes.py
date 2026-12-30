@@ -4,37 +4,38 @@ from PySide6.QtGui import QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QComboBox, QDoubleSpinBox, QSpinBox
 
 from ..answer_preferences import CUSTOM_CODE_LANGUAGE_PREFIX
-from .settings_drafts import change_timing
+from .settings_drafts import SCREENSHOT_PREFERENCE, change_timing
 
 _LABELS = {
     "project": "项目", "microphone": "本人麦克风", "loopback": "面试官回环",
     "candidate_context_mode": "本人发言", "recovery_mode": "故障恢复", "phone_start_mode": "手机服务",
-    "cloud_asr_endpoint": "云 ASR 地址", "cloud_asr_project_languages": "项目识别语言",
+    "asr_enabled": "启用云语音识别", "cloud_asr_endpoint": "云 ASR 地址", "cloud_asr_project_languages": "项目识别语言",
     "answer_detail_level": "回答详略", "answer_tone": "表达方式", "answer_structure": "答题结构",
     "answer_material_strategy": "主要选材方法", "semantic_retrieval_model": "语义模型",
-    "qwen_use_gpu": "Qwen 优先使用 GPU", "qwen_query_character_limit": "Qwen 选材字数上限",
+    "qwen_use_gpu": "Qwen 优先使用 GPU", "qwen_query_character_limit": "Qwen 选材读取题末字数",
     "qwen_keep_project_indexes": "长期保留资料索引",
-    "qwen_recommendation_seconds": "Qwen 建议平均耗时", "qwen_wait_seconds": "等待 Qwen 上限",
-    "gte_query_character_limit": "GTE 选材字数上限", "gte_recommendation_seconds": "GTE 建议平均耗时",
+    "qwen_recommendation_seconds": "Qwen 选材目标耗时", "qwen_wait_seconds": "等待 Qwen 上限",
+    "gte_query_character_limit": "GTE 选材读取题末字数", "gte_recommendation_seconds": "GTE 选材目标耗时",
     "answer_language_preference": "回答语言", "answer_oral_duration": "普通题口述时长",
     "strict_unverified_personal_facts": "标记待核实的个人事实",
-    "deepseek_external_enabled": "DeepSeek 答题", "web_research_enabled": "公开资料研究",
+    "deepseek_external_enabled": "云端答题", "web_research_enabled": "公开资料研究",
     "deepseek_answer_thinking_mode": "普通题思考档位",
-    "screenshot_follow_answer_options": "截图题推理强度与普通题一致",
+    "screenshot_follow_answer_options": "沿用所选截图模型的思考和速度",
     "screenshot_reasoning_effort": "截图题推理强度", "screenshot_service_tier": "截图题速度档位",
     "deepseek_context_history_turns": "普通题参考已完成题答",
     "deepseek_spoken_summary_enabled": "发言上下文", "auto_start_training": "启动时自动开场",
-    "interviewer_final_delay_ms": "自动提交等待", "guardian_max_reopens": "界面自动重开次数",
+    "interviewer_final_delay_ms": "自动提交等待", "audio_recovery_buffer_seconds": "音频断续恢复缓冲时长",
+    "guardian_max_reopens": "界面自动重开次数",
     "screen_capture_display_id": "截图来源", "capacity_profile": "截图和转写容量",
     "diagnostic_report_retention": "自动诊断报告",
     "reading_font_size": "答案字号", "reading_line_height": "答案行距", "reading_theme": "正文主题",
     "reading_layout": "阅读布局", "desktop_color_scheme": "界面配色", "desktop_ui_font_size": "界面字号",
     "desktop_chinese_font": "中文字体", "desktop_english_font": "英文字体",
-    "close_window_exits": "关闭窗口时完全退出", "save_session_transcript": "保存本场面试转写",
-    "transcript_lines": "原文最少显示", "transcript_hold_when_scrolled": "回看转写",
-    "show_candidate_transcript": "显示本人转写", "reading_wrap_code": "桌面长代码折行",
+    "close_window_exits": "主窗口 × 的操作", "save_session_transcript": "本机转写保存",
+    "transcript_lines": "转写区优先保留", "transcript_hold_when_scrolled": "回看转写",
+    "show_candidate_transcript": "桌面显示本人转写", "reading_wrap_code": "桌面长代码折行",
     "phone_reader_font_size": "手机 A 字号", "phone_reader_line_height": "手机 A 行距",
-    "phone_reader_theme": "手机 A 主题", "phone_reader_show_transcripts": "手机 A 最近确认转写",
+    "phone_reader_theme": "手机 A 主题", "phone_reader_show_transcripts": "手机 A 显示最近 12 条转写",
     "phone_reader_update_mode": "手机 A 新答案", "phone_reader_wrap_code": "手机 A 长代码折行",
     "cloud_usage_deepseek_request_limit": "答题用量提醒阈值",
     "cloud_usage_asr_seconds_limit": "语音时长提醒阈值",
@@ -42,11 +43,13 @@ _LABELS = {
 
 _CAPTIONS = {
     "保存后": "保存后立即生效", "下一道新题": "下一道新题生效", "下次开场": "下次开场生效",
-    "下次启动": "下次打开软件生效", "下一轮计时": "下一轮计时生效", "另行保存": "另行保存",
+    SCREENSHOT_PREFERENCE: SCREENSHOT_PREFERENCE,
+    "下次启动": "下次打开软件生效", "下一轮计时": "下一轮计时生效", "下次断续": "下次断续生效",
+    "另行保存": "另行保存",
 }
 _CREDENTIALS = {
-    "deepseekApiKey": "DeepSeek 密钥", "cloudAsrApiKey": "阿里云 ASR 密钥",
-    "answerServiceKey": "普通题服务密钥", "screenshotServiceKey": "截图题服务密钥",
+    "cloudAsrApiKey": "阿里云 ASR 密钥",
+    "answerServiceKey": "答题服务密钥", "screenshotServiceKey": "截图题服务密钥",
 }
 
 
@@ -56,7 +59,7 @@ def _value(control, value):
         if index >= 0:
             return control.itemText(index)
     if isinstance(control, QDoubleSpinBox):
-        return f"{value:.1f} 秒"
+        return f"{value:.{control.decimals()}f} 秒"
     if isinstance(control, QSpinBox):
         return f"{value}{control.suffix()}"
     if isinstance(value, bool):
@@ -104,39 +107,44 @@ def _project_changes(dialog, drafts):
 
 
 def _profile_changes(dialog):
-    from .answer_service_settings import _ProfileEditor
+    from itertools import zip_longest
 
-    for editor in dialog.findChildren(_ProfileEditor):
-        if editor.layout() is None:
-            continue
-        normal = editor.slot == "answer"
-        title = "普通题" if normal else "截图题"
-        saved = (dialog.settings_baseline.answer_provider_profile if normal
-                 else dialog.settings_baseline.screenshot_answer_provider_profile)
-        try:
-            current = editor.profile()
-        except ValueError:
-            current = editor.draft_profile()
-        if bool(saved) != bool(current):
-            default, custom = ("内置服务", "其他 API") if normal else ("共用普通题", "独立 API")
-            yield f"{title}服务", custom if saved else default, custom if current else default
-        for field, label, combo in (
-            ("endpoint", "接口基址", None), ("model", "模型名称", None),
-            ("reasoning_effort", "常用思考档位", editor.effort),
-            ("reasoning_efforts", "支持的思考档位", None),
-            ("service_tier", "速度档位", editor.service_tier),
-            ("context_window_tokens", "模型上下文窗口", None),
-            ("material_max_characters", "本地资料字符上限", None),
+    from ..answer.service_profile import active_answer_profiles
+    from .answer_service_settings import _ServiceRoutes
+
+    routes = dialog.findChild(_ServiceRoutes)
+    if routes is None:
+        return
+    base = dialog.settings_baseline
+    saved = active_answer_profiles(base)
+    primary, image, backup, seconds, more = routes.draft_values()
+    if seconds != base.answer_failover_seconds:
+        yield "普通题首字超时", f"{base.answer_failover_seconds:.1f} 秒", f"{seconds:.1f} 秒"
+    others = saved[1 + bool(base.backup_answer_provider_profile):]
+    pairs = [
+        ("首选", saved[0], primary),
+        ("待命", base.backup_answer_provider_profile, backup),
+        ("截图", base.screenshot_answer_provider_profile, image),
+        *((f"其他模型 {i}", a, b) for i, (a, b) in enumerate(zip_longest(others, more, fillvalue={}), 1)),
+    ]
+    for title, old_profile, new_profile in pairs:
+        for field, label in (
+            ("endpoint", "接口基址"), ("model", "模型名称"),
+            ("reasoning_effort", "思考档位"), ("reasoning_efforts", "支持的思考档位"),
+            ("service_tier", "速度档位"), ("context_window_tokens", "模型上下文窗口"),
+            ("material_max_characters", "本地资料字符上限"),
         ):
-            old, new = saved.get(field, ""), current.get(field, "").strip()
+            old, new = (str(profile.get(field, "")).strip() for profile in (old_profile, new_profile))
             if old == new:
                 continue
             if field == "endpoint":
                 old, new = _address(old, new)
-            elif combo is not None:
-                old, new = _value(combo, old), _value(combo, new)
+            elif field == "model":
+                default = "跟随设置中的首选" if title == "截图" else "未启用"
+                old, new = old or default, new or default
             else:
-                old, new = old or "未设置", new or "未设置"
+                names = {"none": "关闭思考", "priority": "Fast", "": "未设置"}
+                old, new = names.get(old, old), names.get(new, new)
             yield f"{title} · {label}", old, new
 
 
@@ -162,23 +170,47 @@ def _hotwords(value):
     return f"自定义 {len(value)} 个" if value else "停用"
 
 
+def _hotword_change(prefix, old, new):
+    replaced = old and new and len(old) == len(new)
+    return prefix + "项目热词", _hotwords(old), _hotwords(new) + ("（已替换）" if replaced else "")
+
+
+def _other_project_asr_changes(dialog):
+    saved = dialog.settings_baseline
+    for project, draft in dialog.other_project_asr_drafts.items():
+        title = dialog.project.itemText(dialog.project.findData(project)) or "未列出的项目"
+        prefix = title + " · "
+        words = saved.cloud_asr_project_vocabulary.get(project)
+        if words != draft.vocabulary:
+            yield _hotword_change(prefix, words, draft.vocabulary)
+        if draft.entry:
+            yield prefix + "项目热词输入框", "空", "有待添加的热词"
+        language = saved.cloud_asr_project_languages.get(project, "zh_en")
+        if language != draft.language:
+            combo = dialog.asr_project_language
+            yield prefix + _LABELS["cloud_asr_project_languages"], _value(combo, language), _value(combo, draft.language)
+
+
 def settings_changes(dialog, active_draft):
     """Return grouped labels and safe comparison strings for this preview only."""
     groups = {when: [] for when in _CAPTIONS}
     fields = set()
+    follow = dialog.screenshot_follow_answer_options.isChecked()
+    prefix = dialog.project.currentText() + " · " if getattr(dialog, "other_project_asr_drafts", None) else ""
     for field, old, new, widgets in dialog.drafts.changed_values():
         fields.add(field)
-        items = groups[change_timing(field)]
+        items = groups[change_timing(field, follow_screenshot=follow)]
         control = widgets[0] if widgets else None
         if field == "credential_draft":
             label = _CREDENTIALS.get(control.objectName(), "服务密钥")
             items.append((label, "未输入新密钥", "已输入新密钥"))
+        elif field == "other_project_asr_drafts":
+            items.extend(_other_project_asr_changes(dialog))
         elif field == "cloud_asr_project_vocabulary":
             if control is dialog.hotwords.entry:
-                items.append(("项目热词输入框", "空", "有待添加的热词"))
+                items.append((prefix + "项目热词输入框", "空", "有待添加的热词"))
             else:
-                replaced = old and new and len(old) == len(new)
-                items.append(("项目热词", _hotwords(old), _hotwords(new) + ("（已替换）" if replaced else "")))
+                items.append(_hotword_change(prefix, old, new))
         elif field in _LABELS:
             if field == "cloud_asr_endpoint":
                 old, new = _address(old, new)
@@ -192,12 +224,15 @@ def settings_changes(dialog, active_draft):
                     if saved.answer_provider_profile or saved.screenshot_answer_provider_profile:
                         control = dialog.screenshot_custom_effort
                 old, new = _value(control, old), _value(control, new)
-            items.append((_LABELS[field], old, new))
+            label = _LABELS[field]
+            items.append((prefix + label if field == "cloud_asr_project_languages" else label, old, new))
     if "window_shortcuts" in fields:
         groups[change_timing("window_shortcuts")].extend(_shortcut_changes(dialog))
     if fields & {"answer_project_overrides", "answer_project_code_languages", "other_project_answer_drafts"}:
-        drafts = {**dialog.other_project_answer_drafts, dialog.project.currentData(): active_draft}
-        groups[change_timing("answer_project_overrides")].extend(_project_changes(dialog, drafts))
+        current = dialog.project.currentData()
+        others = {p: draft for p, draft in dialog.other_project_answer_drafts.items() if p != current}
+        groups[change_timing("other_project_answer_drafts")].extend(_project_changes(dialog, others))
+        groups[change_timing("answer_project_overrides")].extend(_project_changes(dialog, {current: active_draft}))
     if "provider_draft" in fields:
         groups["另行保存"].extend(_profile_changes(dialog))
     return [(_CAPTIONS[when], entries) for when, entries in groups.items() if entries]

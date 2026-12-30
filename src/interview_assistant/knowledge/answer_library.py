@@ -603,8 +603,8 @@ def answer_question_patterns(item: dict[str, object]) -> tuple[str, ...]:
     return tuple(text for value in raw if (text := str(value).strip()))
 
 
-def _fixed_manifest_route_score(target: str, entry: _Entry) -> float:
-    """Apply an active pack's explicit fuzzy fixed-card route rule.
+def _fixed_manifest_route_score(target: str, entry: _Entry, *, exact_alias: bool = False) -> float:
+    """Apply a pack's fixed-card constraints before scoring a match.
 
     Interview packs describe their own company and project vocabulary in the
     card data. Cards without ``fixed_route`` remain exact-alias-only.
@@ -612,7 +612,7 @@ def _fixed_manifest_route_score(target: str, entry: _Entry) -> float:
 
     rule = entry.fixed_route
     if not isinstance(rule, dict):
-        return 0.0
+        return 1.0 if exact_alias and rule is None else 0.0
     if "full_question_forms" in rule:
         shape_target = normalize_question(_strip_match_duration_suffix(target)) if entry.duration_tolerant else target
         if entry.fixed_route_full_question_forms is None or not _matches_fixed_full_question(
@@ -630,10 +630,15 @@ def _fixed_manifest_route_score(target: str, entry: _Entry) -> float:
             if (normalized := normalize_question(str(value)))
         )
 
+    if any(term in target for term in values("exclude_any")):
+        return 0.0
+    # An authored alias supplies its own positive evidence. The complete
+    # question shape and explicit exclusions above still bind that alias.
+    if exact_alias:
+        return 1.0
     required_any = values("required_any")
     required_all = values("required_all")
     intent_any = values("intent_any")
-    exclude_any = values("exclude_any")
     raw_groups = rule.get("required_groups", ())
     if not isinstance(raw_groups, (list, tuple)):
         return 0.0
@@ -651,8 +656,6 @@ def _fixed_manifest_route_score(target: str, entry: _Entry) -> float:
         required_groups.append(group)
     if not required_any and not required_all and not required_groups:
         # An empty/malformed declared rule cannot become a match-all route.
-        return 0.0
-    if exclude_any and any(term in target for term in exclude_any):
         return 0.0
     if required_any and not any(term in target for term in required_any):
         return 0.0
@@ -1361,6 +1364,8 @@ class AnswerLibrary:
             )
             response_policy = str(item.get("response_policy", "LOCAL_THEN_DEEPSEEK")).strip().upper()
             if response_policy not in {"LOCAL_FINAL", "LOCAL_THEN_DEEPSEEK"}:
+                if strict:
+                    return self._reject_entries(signature, "answer_library_response_policy_invalid")
                 response_policy = "LOCAL_THEN_DEEPSEEK"
             rule = item.get("fixed_route")
             compiled = None
@@ -1552,21 +1557,23 @@ class AnswerLibrary:
                 topic_project_id,
             ):
                 continue
-            forms = _matching_forms(
-                target,
-                duration_tolerant=entry.duration_tolerant,
-                category=entry.category,
-            )
-            if any(negative and negative in form for form in forms for negative in entry.hard_negatives):
-                continue
+            # Keep broad paraphrases for exclusion only. They cannot supply
+            # positive evidence for a fixed alias.
+            if entry.hard_negatives:
+                excluded_forms = _matching_forms(
+                    target, duration_tolerant=entry.duration_tolerant, category=entry.category,
+                )
+                if any(negative and negative in form for form in excluded_forms for negative in entry.hard_negatives):
+                    continue
             if any(term in target for term in _applicable_terms(entry.forbidden_terms, target)):
                 continue
+            forms = _matching_forms(target, duration_tolerant=entry.duration_tolerant)
             exact_form = next((form for form in forms if form in entry.patterns), None)
             if exact_form is not None:
                 match_kind: MatchKind = (
                     "EXACT_ALIAS" if exact_form == target else "DURATION_NORMALIZED_EXACT"
                 )
-                score = 1.0
+                score = _fixed_manifest_route_score(target, entry, exact_alias=True)
             else:
                 score = _fixed_candidate_rule_score(target, entry)
                 match_kind = "HIGH_CONFIDENCE_FUZZY"

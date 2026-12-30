@@ -16,7 +16,7 @@ from threading import RLock
 from time import monotonic
 
 from ..native_http_budget import LedgerInvalid, atomic_json
-from ..security import DeepSeekKeyStoreError
+from ..security import DeepSeekKeyStore, DeepSeekKeyStoreError
 from ..storage.dpapi import SecretProtectionError, UserSecretFile
 from .deepseek_api import (
     DeepSeekApiClient,
@@ -27,8 +27,19 @@ from .deepseek_api import (
     safe_deepseek_failure_code,
     wire_choices,
 )
-from .service_presets import KIMI_TIER_MODELS, find_answer_preset
-from .service_profile import compatible_payload, normalize_answer_endpoint, normalize_answer_profile
+from .service_presets import (
+    DEEPSEEK_ENDPOINT,
+    DEEPSEEK_ENDPOINTS,
+    KIMI_TIER_MODELS,
+    OPENAI_ENDPOINT,
+    find_answer_preset,
+)
+from .service_profile import (
+    compatible_payload,
+    is_official_flash,
+    normalize_answer_endpoint,
+    normalize_answer_profile,
+)
 
 
 def _compatible_key(value: str) -> str:
@@ -43,29 +54,53 @@ class CompatibleAnswerKeyStore:
 
     _write_lock = RLock()
 
-    def __init__(self, paths, endpoint: str, *, slot: str = "answer", secret_file_factory=UserSecretFile):
+    def __init__(self, paths, endpoint: str, *, slot: str = "answer", credential_source: str = "",
+                 secret_file_factory=UserSecretFile):
         if slot not in ("answer", "screenshot"):
             raise ValueError("ANSWER-SERVICE-ROLE")
         endpoint = normalize_answer_endpoint(endpoint)
+        if credential_source != "" and (credential_source != "official" or endpoint != DEEPSEEK_ENDPOINT):
+            raise ValueError("ANSWER-SERVICE-PROFILE")
+        self._native_source = credential_source == "official"
         digest = sha256(endpoint.encode("utf-8")).hexdigest()
         self.path = paths.config / f"{slot}-{digest}.dpapi"
         self._file = secret_file_factory(self.path)
         other = "screenshot" if slot == "answer" else "answer"
         fallback = paths.config / f"{other}-{digest}.dpapi"
         self._sources = ((self.path, self._file), (fallback, secret_file_factory(fallback)))
+        # Only the two exact official bases can share the pre-existing native credential.
+        self._official = (DeepSeekKeyStore(paths, secret_file_factory=secret_file_factory)
+                          if endpoint in DEEPSEEK_ENDPOINTS else None)
+
+    def _uses_official(self) -> bool:
+        if self._native_source:
+            return True
+        # Keep a previously independent per-role file. Otherwise prefer the native key
+        # to an unrelated, independently configured screenshot key on that endpoint.
+        return (self._official is not None and not self.path.exists()
+                and (self._official.path.exists() or self._official.legacy_path.exists()
+                     or not self._sources[1][0].exists()))
 
     def independent(self) -> bool:
         """An existing pair with different values continues to use separate credentials."""
         try:
-            if not all(path.exists() for path, _ in self._sources):
-                return False
-            own, other = (secret.load() for _, secret in self._sources)
-            return own is not None and other is not None and own != other
+            own, other = (secret.load() if path.exists() else None for path, secret in self._sources)
+            if own is not None and other is not None:
+                return own != other
+            if self._official and (own is not None or other is not None):
+                shared = self._official.read()
+                return bool(shared) and shared.encode("utf-8") != (own if own is not None else other)
+            return False
         except (OSError, SecretProtectionError, ValueError):
             raise DeepSeekKeyStoreError("已保存的答题服务密钥无法读取。") from None
 
     def read(self) -> str:
         try:
+            if self._uses_official():
+                key = self._official.read()
+                if not key and self._official.last_error:
+                    raise DeepSeekKeyStoreError("已保存的答题服务密钥无法读取。")
+                return key
             for _, secret in self._sources:
                 raw = secret.load()
                 if raw is not None:
@@ -76,7 +111,9 @@ class CompatibleAnswerKeyStore:
 
     def credential_version(self) -> tuple[str, int, int] | None:
         """Identify the protected file used by this role, without loading its contents."""
-        for path, _ in self._sources:
+        paths = ((self._official.path, self._official.legacy_path) if self._uses_official()
+                 else (path for path, _ in self._sources))
+        for path in paths:
             try:
                 info = path.stat()
             except FileNotFoundError:
@@ -92,6 +129,9 @@ class CompatibleAnswerKeyStore:
             # Resolve the current owner at save time. Editors may predate the first
             # save in the opposite tab. Never overwrite a distinct legacy key.
             with self._write_lock:
+                if self._uses_official():
+                    self._official.write(key)
+                    return
                 target = self._file
                 other_path, other_file = self._sources[1]
                 if other_path.exists():
@@ -127,6 +167,14 @@ class CompatibleAnswerProbe:
     elapsed_ms: int | None = None
     requested_model: str = ""
 
+    @property
+    def echo_differs(self) -> bool:
+        if self.error_code == "probe_model_mismatch":
+            return True
+        requested = self.requested_model or self.configured_model
+        return bool(self.succeeded and self.reported_model
+                    and not model_echo_matches(requested, self.reported_model))
+
 
 class AnswerServiceChecks:
     """Retain safe local outcomes for a particular request and protected key revision."""
@@ -161,9 +209,10 @@ class AnswerServiceChecks:
         if not isinstance(records, dict) or len(records) > self._LIMIT:
             return {}
         return {
-            key: (tuple(value[0]), value[1], value[2])
+            key: (tuple(value[0]), value[1], value[2], *(value[3:] or ["", False]))
             for key, value in records.items()
-            if len(key) <= 100 and isinstance(value, list) and len(value) == 3
+            if len(key) <= 100 and isinstance(value, list) and len(value) in {3, 5}
+            and (len(value) == 3 or (isinstance(value[3], str) and len(value[3]) == 32 and type(value[4]) is bool))
             and isinstance(value[0], list) and len(value[0]) == 3
             and isinstance(value[0][0], str) and len(value[0][0]) <= 100
             and all(type(part) is int for part in value[0][1:])
@@ -171,24 +220,38 @@ class AnswerServiceChecks:
             and type(value[2]) is bool
         }
 
-    def has_checks(self, *, slot, image):
-        return any(key.startswith(self._prefix(slot, image)) for key in self._saved)
+    @staticmethod
+    def _route(profile):
+        # Do not persist endpoint names or compare unrelated models on the same account.
+        identity = [profile.get(field, "") for field in ("endpoint", "model")]
+        return sha256(json.dumps(identity).encode()).hexdigest()[:32]
+
+    def unchecked_reason(self, profile, version, *, slot, image):
+        saved = self._saved.get(self._id(profile, slot, image))
+        if saved is not None and saved[0] != version:
+            return "密钥已换"
+        prefix, route = self._prefix(slot, image), self._route(profile)
+        for key, record in reversed(self._saved.items()):
+            if key.startswith(prefix) and record[3] == route:
+                return "参数已改" if record[0] == version else "密钥已换"
+        return "未测"
 
     def lookup(self, profile, version, *, slot, image):
         key = self._id(profile, slot, image)
         saved = self._saved.get(key)
         if saved is None or saved[0] != version:
             return None
-        _, checked, succeeded = saved
+        _, checked, succeeded, _, mismatch = saved
         report = self._reports.get(key)
         if report is None:
-            report = CompatibleAnswerProbe(profile["model"], "image" if image else "text", succeeded=succeeded)
+            report = CompatibleAnswerProbe(profile["model"], "image" if image else "text", succeeded=succeeded,
+                                           error_code="probe_model_mismatch" if mismatch else "")
         return checked, report
 
     def record(self, profile, version, checked, report, *, slot, image):
         key = self._id(profile, slot, image)
         self._saved.pop(key, None)
-        self._saved[key] = version, checked, report.succeeded
+        self._saved[key] = version, checked, report.succeeded, self._route(profile), report.echo_differs
         self._reports[key] = report
         if len(self._saved) > self._LIMIT:
             oldest = next(iter(self._saved))
@@ -203,6 +266,10 @@ class AnswerServiceChecks:
 
 
 def make_compatible_client(profile, key_getter, *, client_factory=DeepSeekApiClient, **options):
+    if is_official_flash(profile):
+        if key_getter is None:
+            raise ValueError("ANSWER-SERVICE-CREDENTIAL-REQUIRED")
+        return client_factory(key_getter=key_getter, **options)
     return client_factory(
         compatible_endpoint=profile["endpoint"], key_getter=key_getter, **options,
     )
@@ -281,6 +348,14 @@ async def probe_answer_stream(client, payload, expected, *, timeout, check_activ
     return valid, metadata, first_content_ms, round((monotonic() - started) * 1000)
 
 
+def probe_payload(profile, messages):
+    """Project the actual test settings before generating a per-request challenge."""
+    return compatible_payload(profile, {
+        "messages": messages, "stream": True,
+        "max_tokens": 1024 if profile["reasoning_effort"] or find_answer_preset(profile) else 32,
+    })
+
+
 async def probe_compatible_answer(
     profile: dict[str, str], key: str, *, image: bool = False,
     stop_requested=None, on_cleanup_failure=None, client_factory=DeepSeekApiClient,
@@ -308,10 +383,7 @@ async def probe_compatible_answer(
         expected, content = synthetic_image_check()
     else:
         expected, content = "ok", "Reply with the single word OK."
-    payload = compatible_payload(profile, {
-        "messages": [{"role": "user", "content": content}], "stream": True,
-        "max_tokens": 1024 if profile["reasoning_effort"] or find_answer_preset(profile) else 32,
-    })
+    payload = probe_payload(profile, [{"role": "user", "content": content}])
     client = make_compatible_client(profile, lambda: key, timeout_seconds=20, client_factory=client_factory)
     failure = ""
     try:
@@ -358,7 +430,9 @@ async def probe_compatible_answer(
             speed_verified = response.get("speed") == "fast"
         elif service_tier := payload.get("service_tier"):
             speed_requested = {"ultrafast": "Ultrafast", "priority": "Fast"}.get(service_tier, service_tier)
-            speed_verified = response.get("service_tier") == service_tier
+            speed_verified = (response.get("service_tier") == service_tier or
+                              (profile["endpoint"] == OPENAI_ENDPOINT and service_tier == "priority"
+                               and response.get("service_tier") == "fast"))
     return replace(
         report, succeeded=valid, reported_model=reported_model, requested_model=payload["model"],
         first_content_ms=first_content_ms, elapsed_ms=elapsed_ms,

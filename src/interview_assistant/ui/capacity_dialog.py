@@ -6,7 +6,7 @@ from concurrent.futures import Future
 from threading import Event
 from time import perf_counter
 
-from PySide6.QtCore import Qt, QThreadPool, QTimer, Signal, Slot
+from PySide6.QtCore import Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QCheckBox, QDialogButtonBox, QLabel, QPushButton, QVBoxLayout
 
 from ..application.local_capacity import (
@@ -16,7 +16,7 @@ from ..application.local_capacity import (
     benchmark_capacity,
     profile_for,
 )
-from .dialog_geometry import FittedTextView, WorkAreaDialog, scroll_dialog_body
+from .dialog_geometry import FittedTextView, WorkAreaDialog, connect_qt, scroll_dialog_body
 from .personal_materials_dialog import _LocalOperation
 
 
@@ -59,7 +59,7 @@ class CapacityDialog(WorkAreaDialog):
         body.addWidget(self.detailed)
         self.result = FittedTextView(self)
         self.result.setPlainText(
-            "先测一张当前来源的截图大小，再用本机模拟多图和长转写。"
+            "会多次截取所选来源，仅在本机检测多图和长转写负载，不上传图片。"
             "云服务上传限制另计。应用推荐值只保存容量档位。")
         body.addWidget(self.result)
         self.details_button = QPushButton("查看测量详情")
@@ -72,11 +72,12 @@ class CapacityDialog(WorkAreaDialog):
         self.details_button.toggled.connect(self._show_details)
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, parent=self)
         buttons.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
-        self.run_button = buttons.addButton("检测本机", QDialogButtonBox.ButtonRole.ActionRole)
+        self.run_button = QPushButton("检测本机", self)
+        buttons.addButton(self.run_button, QDialogButtonBox.ButtonRole.ActionRole)
         self.apply_button = QPushButton("应用推荐值", self)
         self.apply_button.setEnabled(False)
         buttons.addButton(self.apply_button, QDialogButtonBox.ButtonRole.ActionRole)
-        buttons.rejected.connect(self.reject)
+        connect_qt(buttons, "rejected()", self, "reject()")
         self.run_button.clicked.connect(self._start)
         self.apply_button.clicked.connect(self._apply_recommendation)
         layout.addWidget(buttons)
@@ -108,15 +109,15 @@ class CapacityDialog(WorkAreaDialog):
         self.apply_button.setEnabled(False)
         self.details_button.setChecked(False)
         self.details_button.hide()
-        self.result.setPlainText("正在测量一张截图并运行本地模拟…")
-        self.fit_content_height()
+        self.result.setPlainText("正在多次截图并检测本机负载，不上传图片…")
+        self.queue_content_fit()
         self._completion = Future()
         self._last_tick, self._worst_gap = perf_counter(), 0.0
         self._pulse.start()
-        QThreadPool.globalInstance().start(_LocalOperation(
+        _LocalOperation(
             lambda: benchmark_capacity(self._capture, stop_requested=self._stopped, **options),
             self._finished, completion=self._completion,
-        ))
+        ).start()
 
     @Slot()
     def _sample_interface(self) -> None:
@@ -139,7 +140,7 @@ class CapacityDialog(WorkAreaDialog):
         if message or report is None:
             self.run_button.setEnabled(True)
             self.result.setPlainText("无法完成本机容量检测。请稍后重试。")
-            self.fit_content_height()
+            self.queue_content_fit()
             return
         self._report = report
         self.run_button.setEnabled(report.error != "capture_release")
@@ -181,7 +182,7 @@ class CapacityDialog(WorkAreaDialog):
                 f"读取上下文 {trial.context_seconds * 1000:.0f} 毫秒 · 清空 {trial.clear_seconds * 1000:.0f} 毫秒")
         self.details.setPlainText("\n".join(details))
         self.details_button.setVisible(bool(report.trials or report.highest_passed))
-        self.fit_content_height()
+        self.queue_content_fit()
 
     @Slot()
     def _apply_recommendation(self) -> None:

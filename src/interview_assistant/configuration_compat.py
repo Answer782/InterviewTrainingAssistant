@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from .answer_preferences import DEFAULT_ANSWER_LANGUAGE_PREFERENCE
-
 from .desktop_palettes import DESKTOP_TYPOGRAPHY_FIELDS
 
 PHONE_READER_FIELDS = ("phone_reader_font_size", "phone_reader_line_height",
@@ -29,6 +28,7 @@ _GROUPED_RETIRED = {
 _GROUPED_AUTHORITY = {
     "exclude_from_capture": "root",
     "save_raw_audio": "audio",
+    "audio_recovery_buffer_seconds": "audio",
     "candidate_microphone_enabled": "audio",
     "candidate_context_mode": "audio",
     "asr_enabled": "asr",
@@ -44,6 +44,9 @@ _GROUPED_AUTHORITY = {
     "deepseek_external_enabled": "answer",
     "web_research_enabled": "answer",
     "answer_provider_profile": "answer",
+    "backup_answer_provider_profile": "answer",
+    "additional_answer_provider_profiles": "answer",
+    "answer_failover_seconds": "answer",
     "screenshot_answer_provider_profile": "answer",
     "screenshot_follow_answer_options": "answer",
     "screenshot_reasoning_effort": "answer",

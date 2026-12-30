@@ -19,6 +19,14 @@ MAX_DISPATCH_LOGICAL_SOURCE_SEGMENTS = MAX_NORMAL_LOGICAL_SOURCE_SEGMENTS + 1
 MAX_SCREENSHOT_BATCH_BYTES = 32 * 1024 * 1024
 
 
+def _utf8_size(value: str) -> int:
+    """Return UTF-8 size while converting lone surrogates to a domain error."""
+    try:
+        return len(value.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise ValueError("TEXT-UTF8-INVALID") from exc
+
+
 class SpeakerLabel(str, Enum):
     CANDIDATE = "CANDIDATE"
     INTERVIEWER = "INTERVIEWER"
@@ -352,16 +360,18 @@ class ScreenshotSpeechContext:
     source_id: str
     speaker: str
     raw_text: str = field(repr=False)
+    is_partial: bool = False
 
     def __post_init__(self) -> None:
-        if (self.speaker not in ("INTERVIEWER", "CANDIDATE")
+        if (type(self.is_partial) is not bool or (self.is_partial and self.speaker != "CANDIDATE")
+                or self.speaker not in ("INTERVIEWER", "CANDIDATE")
                 or type(self.revision) is not int or self.revision < 0
                 or not isinstance(self.raw_text, str) or not self.raw_text.strip()
-                or len(self.raw_text.encode("utf-8")) > 32 * 1024):
+                or _utf8_size(self.raw_text) > 32 * 1024):
             raise ValueError("SCREENSHOT-SPEECH-INVALID")
         for value in (self.project_id, self.pack_epoch, self.session_id,
                       self.question_id, self.source_id):
-            if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 256:
+            if not isinstance(value, str) or not value or _utf8_size(value) > 256:
                 raise ValueError("SCREENSHOT-SPEECH-IDENTITY")
 
 
@@ -552,20 +562,20 @@ class AnswerRequest:
         if type(self.answer_preferences) is not AnswerExpressionPreferences:
             raise ValueError("ANSWER-EXPRESSION-PREFERENCE-INVALID")
         if (type(self.spoken_context_summary) is not str
-                or len(self.spoken_context_summary.encode("utf-8")) > 8192):
+                or _utf8_size(self.spoken_context_summary) > 8192):
             raise ValueError("SPOKEN-CONTEXT-SUMMARY-BUDGET")
         if (type(self.image_attachments) is not tuple or len(self.image_attachments) > 8
                 or any(type(item) is not ImageAttachment for item in self.image_attachments)
                 or sum(len(item.png_bytes) for item in self.image_attachments) > MAX_SCREENSHOT_BATCH_BYTES):
             raise ValueError("SCREENSHOT-ATTACHMENT-BUDGET")
-        if (type(self.screenshot_context) is not tuple or len(self.screenshot_context) > 24
+        if (type(self.screenshot_context) is not tuple or len(self.screenshot_context) > 128
                 or any(type(item) is not ScreenshotSpeechContext for item in self.screenshot_context)
-                or sum(len(item.raw_text.encode("utf-8")) for item in self.screenshot_context) > 32 * 1024):
+                or sum(_utf8_size(item.raw_text) for item in self.screenshot_context) > 32 * 1024):
             raise ValueError("SCREENSHOT-SPEECH-BUDGET")
         expected = (self.project_id, self.pack_epoch, str(self.session_id))
-        if (type(self.recent_spoken_context) is not tuple or len(self.recent_spoken_context) > 24
+        if (type(self.recent_spoken_context) is not tuple or len(self.recent_spoken_context) > 128
                 or any(type(item) is not ScreenshotSpeechContext for item in self.recent_spoken_context)
-                or sum(len(item.raw_text.encode("utf-8")) for item in self.recent_spoken_context) > 32 * 1024):
+                or sum(_utf8_size(item.raw_text) for item in self.recent_spoken_context) > 32 * 1024):
             raise ValueError("RECENT-SPOKEN-CONTEXT-BUDGET")
         if any((item.project_id, item.pack_epoch, item.session_id) != expected
                for item in self.recent_spoken_context):
@@ -575,12 +585,12 @@ class AnswerRequest:
             raise ValueError("SCREENSHOT-SPEECH-SCOPE")
         interviewer = self.interviewer_spoken_context
         if interviewer is not None and (
-            type(interviewer) is not tuple or len(interviewer) > 24
+            type(interviewer) is not tuple or len(interviewer) > 128
             or any(type(item) is not SpokenTranscriptContext or item.speaker != "INTERVIEWER"
                    or (item.project_id, item.pack_epoch, item.session_id) != expected
                    or (item.question_id, item.revision) != (self.question_id, self.question_revision)
                    for item in interviewer)
-            or sum(len(item.raw_text.encode("utf-8")) for item in interviewer) > 32 * 1024
+            or sum(_utf8_size(item.raw_text) for item in interviewer) > 32 * 1024
         ):
             raise ValueError("INTERVIEWER-SPOKEN-CONTEXT-INVALID")
         if self.screenshot_context and not self.image_attachments:
@@ -590,7 +600,7 @@ class AnswerRequest:
                     or type(self.question_revision) is not int or self.question_revision < 0):
                 raise ValueError("SCREENSHOT-REQUEST-IDENTITY")
             for value in (self.project_id, self.pack_epoch, self.question_id):
-                if not isinstance(value, str) or not value or len(value.encode("utf-8")) > 256:
+                if not isinstance(value, str) or not value or _utf8_size(value) > 256:
                     raise ValueError("SCREENSHOT-REQUEST-IDENTITY")
 
 

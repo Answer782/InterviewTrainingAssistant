@@ -59,7 +59,7 @@ def _select(devices: tuple[AudioDevice, ...], saved_id: str | None,
     def rank(item: AudioDevice):
         array = (kind is AudioDeviceKind.MICROPHONE
                  and any(term in item.name.casefold() for term in ('麦克风阵列', 'microphone array')))
-        return (not array, not item.is_default, item.device_id)
+        return (not item.is_default, not array, item.device_id)
 
     return min(devices, key=rank).device_id
 

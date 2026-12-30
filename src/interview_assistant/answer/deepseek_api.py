@@ -317,7 +317,7 @@ class DeepSeekTransportCleanupError(DeepSeekApiUnavailable):
             stage = cleanup_errors[0][0] if cleanup_errors else "transport"
             code = f"{stage}_close_failed"
             retryable = False
-            message = "DeepSeek transport 资源关闭失败，已停止本次请求。"
+            message = "答题连接资源关闭失败，已停止本次请求。"
         super().__init__(message, retryable=retryable, code=code)
 
     @classmethod
@@ -368,7 +368,7 @@ class _ResponseCloseWitness(httpx.AsyncByteStream):
     def __init__(
         self, stream: httpx.AsyncByteStream, *, defer_physical_close: bool = False,
     ) -> None:
-        self._stream = stream
+        self._stream: httpx.AsyncByteStream | None = stream
         self.defer_physical_close = defer_physical_close
         self.close_requested = False
         self.close_started = False
@@ -377,6 +377,8 @@ class _ResponseCloseWitness(httpx.AsyncByteStream):
         self.native_close_veto = False
 
     def __aiter__(self) -> AsyncIterator[bytes]:
+        if self._stream is None:
+            raise httpx.StreamClosed()
         return self._stream.__aiter__()
 
     async def aclose(self) -> None:
@@ -397,6 +399,7 @@ class _ResponseCloseWitness(httpx.AsyncByteStream):
             # HTTPX's eagerly-set is_closed flag.
             raise RuntimeError("response_close_unconfirmed") from self.close_error
         self.close_started = True
+        assert self._stream is not None
         try:
             await self._stream.aclose()
         except BaseException as exc:
@@ -510,7 +513,7 @@ class _ManagedResponse:
                 physical = _CleanupOutcome(error=RuntimeError("response_close_unconfirmed"))
             elif asyncio.get_running_loop().time() >= deadline:
                 physical = _CleanupOutcome(
-                    error=DeepSeekCleanupTimeoutError("DeepSeek 资源关闭超出有界等待时间。"),
+                    error=DeepSeekCleanupTimeoutError("答题服务资源关闭超出有界等待时间。"),
                     timed_out=True,
                 )
             else:
@@ -531,6 +534,11 @@ class _ManagedResponse:
         if outcome.error is None:
             if self.original_stream_close_completed:
                 self.response_closed = True
+                # The HTTPX bound stream and request trace both lead back to
+                # the response. Keep the close receipt, not the upload bytes.
+                assert self._close_witness is not None
+                self._close_witness._stream = None
+                self.response = None
             else:
                 outcome = _CleanupOutcome(
                     error=RuntimeError("response_close_unconfirmed"),
@@ -574,13 +582,13 @@ class DeepSeekApiClient:
         if compatible_endpoint is not None and key_getter is None:
             raise ValueError("ANSWER-SERVICE-CREDENTIAL-REQUIRED")
         if timeout_seconds <= 0:
-            raise ValueError("DeepSeek API 超时必须大于 0。")
+            raise ValueError("答题服务超时必须大于 0。")
         if (
             isinstance(cleanup_timeout_seconds, bool)
             or not math.isfinite(float(cleanup_timeout_seconds))
             or cleanup_timeout_seconds <= 0
         ):
-            raise ValueError("DeepSeek 资源清理超时必须是有限正数。")
+            raise ValueError("答题服务资源清理超时必须是有限正数。")
         self.base_url = (normalized if compatible_endpoint is None
                          else normalize_answer_endpoint(compatible_endpoint))
         self._compatible = compatible_endpoint is not None
@@ -1054,7 +1062,7 @@ class DeepSeekApiClient:
                         async for chunk in chunks:
                             if len(body) + len(chunk) > MAX_SSE_RESPONSE_BYTES:
                                 raise DeepSeekApiUnavailable(
-                                    'DeepSeek JSON 响应超出安全上限。',
+                                    '答题服务 JSON 响应超出安全上限。',
                                     code='json_response_too_large',
                                 )
                             body.extend(chunk)
@@ -1084,7 +1092,7 @@ class DeepSeekApiClient:
                         observe_response_usage(response, result)
                     except (ValueError, RecursionError) as exc:
                         raise DeepSeekApiUnavailable(
-                            "DeepSeek API 返回了无法解析的 JSON。",
+                            "答题服务返回了无法解析的 JSON。",
                             code="invalid_json",
                         ) from exc
                     if _has_json_body_content(result):
@@ -1154,6 +1162,8 @@ class DeepSeekApiClient:
         on_response_closed: Callable[[], object] | None = None,
         on_lease_released: Callable[[], object] | None = None,
         answer_refusal_current: Callable[[], bool] | None = None,
+        read_cancelled: Callable[[], bool] | None = None,
+        on_pre_body_failure: Callable[[], None] | None = None,
     ) -> AsyncIterator[dict[str, object]]:
         # Run the request's classifier on each parsed event before the
         # existing first-content and idle deadlines observe that event.
@@ -1268,6 +1278,15 @@ class DeepSeekApiClient:
         observe_refusal = self._observe_answer_refusal if purpose == "answer" else None
         refusal_recorded = False
 
+        def before_failure_cleanup(error: BaseException) -> None:
+            nonlocal on_pre_body_failure
+            if (on_pre_body_failure is not None and not first_content and not cleanup.errors
+                    and isinstance(error, Exception) and not isinstance(error, (
+                        DeepSeekDispatchSuperseded, DeepSeekTransportCleanupError, DeepSeekCleanupTimeoutError,
+                    ))):
+                notify, on_pre_body_failure = on_pre_body_failure, None
+                _notify(notify)
+
         def remember_refusal(code: str, retryable: bool) -> None:
             nonlocal refusal_recorded
             if (observe_refusal is not None and not retryable and not refusal_recorded
@@ -1327,6 +1346,11 @@ class DeepSeekApiClient:
                 _notify(on_response_headers)
                 response = response_handle.response
                 cleanup.usage_response = response
+                # Check retirement only after the stream owns the response.
+                # A failed physical close must still reach its lease receipt.
+                if read_cancelled is not None:
+                    budget.read_cancelled = read_cancelled
+                    budget.remaining()
                 status = response.status_code
                 if status < 200 or status >= 300:
                     retryable = _retryable_http_status(status)
@@ -1410,6 +1434,10 @@ class DeepSeekApiClient:
                                 yield event
                             if done:
                                 _notify(on_done)
+                except Exception as exc:
+                    # A malformed frame may still owe a bounded byte drain.
+                    before_failure_cleanup(exc)
+                    raise
                 finally:
                     outcome = await _close_async_resource(
                         lines,
@@ -1432,7 +1460,7 @@ class DeepSeekApiClient:
                 # controller can replace the partial answer.
                 if not done:
                     raise DeepSeekApiUnavailable(
-                        "DeepSeek API 流式连接中断。",
+                        "答题服务流式连接中断。",
                         retryable=True,
                         code="stream_eof",
                     )
@@ -1443,6 +1471,7 @@ class DeepSeekApiClient:
                 # lease evidence in the finally block remain authoritative.
                 primary_error = None
             except BaseException as exc:
+                before_failure_cleanup(exc)
                 primary_error = _classify_native_error(exc, stream=True, emitted=emitted)
         finally:
             if lines is None:
@@ -1505,7 +1534,12 @@ class DeepSeekApiClient:
             if primary_error is None and usage_cancel is not None:
                 primary_error = usage_cancel
         if primary_error is not None:
-            raise primary_error
+            try:
+                raise primary_error
+            finally:
+                # The retired lane may consume a cancellation without a
+                # caller. Avoid a self-reference through this stream frame.
+                del primary_error
 
     async def aclose(self) -> None:
         """Close every owned pool without abandoning an in-flight lease."""
@@ -1934,13 +1968,13 @@ class DeepSeekApiClient:
                 # recovery/intervention state and start the one allowed retry
                 # path instead of deadlocking this admission future.
                 raise DeepSeekApiUnavailable(
-                    "DeepSeek transport 当前不可用，等待受控恢复。",
+                    "答题连接当前不可用，等待受控恢复。",
                     retryable=True,
                     code=self._transport_unavailable_code or "transport_unavailable",
                 )
             if self._owner_is_active_locked(lease_owner):
                 raise DeepSeekApiUnavailable(
-                    "DeepSeek 请求所有者 identity 已被占用。",
+                    "答题请求所有者 identity 已被占用。",
                     retryable=False,
                     code="lease_owner_conflict",
                 )
@@ -1975,7 +2009,7 @@ class DeepSeekApiClient:
                 )
                 self._record_admission_locked(receipt)
                 raise DeepSeekApiUnavailable(
-                    "DeepSeek 连接池等待队列已达安全上限；原请求已保留，等待恢复。",
+                    "答题服务连接池等待队列已达安全上限；原请求已保留，等待恢复。",
                     retryable=True,
                     code="admission_queue_full",
                 )
@@ -2059,7 +2093,7 @@ class DeepSeekApiClient:
         closing = self._closing_task
         if closing is not None and not closing.done():
             raise DeepSeekApiUnavailable(
-                "DeepSeek 正在关闭连接。", retryable=False, code="client_closing"
+                "答题服务正在关闭连接。", retryable=False, code="client_closing"
             )
         if closing is not None and closing.done():
             try:
@@ -2072,7 +2106,7 @@ class DeepSeekApiClient:
                 # left that can grant it, and a permanently queued caller would
                 # violate the retained-question/explicit-intervention contract.
                 raise DeepSeekApiUnavailable(
-                    "DeepSeek 关闭未确认，当前实例不能再接收请求。",
+                    "答题服务关闭未确认，当前实例不能再接收请求。",
                     retryable=False,
                     code="shutdown_close_unconfirmed",
                 )
@@ -2171,13 +2205,13 @@ class DeepSeekApiClient:
         # successor pool and recreate the original pool_timeout failure.
         if self._uncertain_release_owners:
             raise DeepSeekApiUnavailable(
-                "DeepSeek 上一个请求的资源关闭尚未确认。",
+                "答题服务上一个请求的资源关闭尚未确认。",
                 retryable=True,
                 code="lease_release_unconfirmed",
             )
         if self._transport_state not in {"ACTIVE", "RECYCLING"}:
             raise DeepSeekApiUnavailable(
-                "DeepSeek transport 正在回收旧连接。",
+                "答题服务正在回收旧连接。",
                 retryable=True,
                 code="transport_recycling",
             )
@@ -2193,7 +2227,7 @@ class DeepSeekApiClient:
                 or client in self._pool_generations
             ):
                 raise DeepSeekApiUnavailable(
-                    "DeepSeek transport 正在回收旧连接。",
+                    "答题服务正在回收旧连接。",
                     retryable=True,
                     code="transport_recycling",
                 )
@@ -2201,7 +2235,7 @@ class DeepSeekApiClient:
             return self._lease_client_locked(client, owner_id)
         if self._active_streams >= MAX_CONNECTIONS:
             raise DeepSeekApiUnavailable(
-                "DeepSeek 全局活动请求已达上限。",
+                "答题服务全局活动请求已达上限。",
                 retryable=True,
                 code="lease_limit",
             )
@@ -2217,7 +2251,7 @@ class DeepSeekApiClient:
             client = self._client
             if client is None or _client_is_closed(client):
                 raise DeepSeekApiUnavailable(
-                    "DeepSeek 本地连接池正在准备。", retryable=True, code="transport_recycling",
+                    "答题服务本地连接池正在准备。", retryable=True, code="transport_recycling",
                 )
         return self._lease_client_locked(client, owner_id)
 
@@ -2228,21 +2262,21 @@ class DeepSeekApiClient:
         count = self._leases.get(client, 0)
         if count >= MAX_CONNECTIONS or self._active_streams >= MAX_CONNECTIONS:
             raise DeepSeekApiUnavailable(
-                "DeepSeek 全局活动请求已达上限。",
+                "答题服务全局活动请求已达上限。",
                 retryable=True,
                 code="lease_limit",
             )
         owners = self._lease_owner_ids.setdefault(client, {})
         if owners.get(owner_id, 0):
             raise DeepSeekApiUnavailable(
-                "DeepSeek 请求所有者 identity 已被占用。",
+                "答题请求所有者 identity 已被占用。",
                 retryable=False,
                 code="lease_owner_conflict",
             )
         order = self._lease_order.setdefault(client, [])
         if owner_id in order:
             raise DeepSeekApiUnavailable(
-                "DeepSeek 连接租约 owner registry 不一致。",
+                "答题服务连接租约 owner registry 不一致。",
                 retryable=False,
                 code="lease_registry_inconsistent",
             )
@@ -2360,7 +2394,7 @@ class DeepSeekApiClient:
             if not waiter.future.done():
                 waiter.future.set_exception(
                     DeepSeekApiUnavailable(
-                        "DeepSeek 请求未能进入连接池。",
+                        "答题请求未能进入连接池。",
                         retryable=retryable,
                         code=code,
                     )
@@ -2412,7 +2446,7 @@ class DeepSeekApiClient:
                 # can make a later request appear to have capacity while an
                 # old response is still alive.
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek 连接租约释放不匹配。',
+                    '答题服务连接租约释放不匹配。',
                     retryable=False,
                     code='lease_double_release',
                 )
@@ -2428,19 +2462,19 @@ class DeepSeekApiClient:
                 lease_owner = order[0]
             else:
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek 连接租约 owner registry 不一致。',
+                    '答题服务连接租约 owner registry 不一致。',
                     retryable=False,
                     code='lease_registry_inconsistent',
                 )
             if owners.get(lease_owner, 0) <= 0 or order.count(lease_owner) != 1:
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek 连接租约 owner 不匹配。',
+                    '答题服务连接租约 owner 不匹配。',
                     retryable=False,
                     code='lease_owner_mismatch',
                 )
             if self._active_streams <= 0:
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek 全局租约计数不一致。',
+                    '答题服务全局租约计数不一致。',
                     retryable=False,
                     code='lease_registry_inconsistent',
                 )
@@ -2449,7 +2483,7 @@ class DeepSeekApiClient:
             # half-released client.
             if sum(int(value) for value in owners.values()) != count:
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek 连接租约计数与 owner registry 不一致。',
+                    '答题服务连接租约计数与 owner registry 不一致。',
                     retryable=False,
                     code='lease_registry_inconsistent',
                 )
@@ -2657,7 +2691,7 @@ class DeepSeekApiClient:
                 return existing
             if self._unconfirmed_close_job_count() >= 2:
                 raise DeepSeekApiUnavailable(
-                    "DeepSeek 旧连接关闭未确认。", retryable=False,
+                    "答题服务旧连接关闭未确认。", retryable=False,
                     code="retired_pool_limit",
                 )
             # The existing idle registry owns an unconfirmed retired client,
@@ -2682,10 +2716,10 @@ class DeepSeekApiClient:
             self._closing_task.result()
             self._closing_task = None
         if self._closing_task is not None and not self._closing_task.done():
-            raise DeepSeekApiUnavailable('DeepSeek 正在关闭连接。', code='client_closing')
+            raise DeepSeekApiUnavailable('答题服务正在关闭连接。', code='client_closing')
         if self._transport_state == "UNAVAILABLE":
             raise DeepSeekApiUnavailable(
-                'DeepSeek transport 当前不可用，恢复未确认。',
+                '答题连接当前不可用，恢复未确认。',
                 retryable=False,
                 code=self._transport_unavailable_code or 'transport_unavailable',
             )
@@ -2693,7 +2727,7 @@ class DeepSeekApiClient:
         if self._transport_state == "RECYCLING":
             if client is self._recycling_client or client is None:
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek transport 正在回收旧连接。',
+                    '答题服务正在回收旧连接。',
                     retryable=True,
                     code=('retired_pool_limit' if client is self._recycling_client
                           else 'transport_recycling'),
@@ -2702,7 +2736,7 @@ class DeepSeekApiClient:
             # seam for offline tests. Production never reaches this branch.
             if client in self._pool_generations:
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek transport 正在回收旧连接。',
+                    '答题服务正在回收旧连接。',
                     retryable=True,
                     # The caller has already supplied/borrowed a successor
                     # while the current recycle job is still draining the
@@ -2716,15 +2750,15 @@ class DeepSeekApiClient:
                 )
         if self._recycling_client is not None and client is self._recycling_client:
             raise DeepSeekApiUnavailable(
-                'DeepSeek 旧连接正在回收。', retryable=True, code='retired_pool_limit'
+                '答题服务旧连接正在回收。', retryable=True, code='retired_pool_limit'
             )
         if client is not None and not _client_is_closed(client):
             return client
         if self._unconfirmed_close_job_count() >= 2:
-            raise DeepSeekApiUnavailable('DeepSeek 正在回收旧连接，请稍后重试。', retryable=True, code='retired_pool_limit')
+            raise DeepSeekApiUnavailable('答题服务正在回收旧连接，请稍后重试。', retryable=True, code='retired_pool_limit')
         if self._pool_build_task is not None:
             raise DeepSeekApiUnavailable(
-                "DeepSeek 本地连接池正在准备。", retryable=True, code="transport_recycling",
+                "答题服务本地连接池正在准备。", retryable=True, code="transport_recycling",
             )
         client = self._new_httpx_client()
         self._install_http_client_locked(client)
@@ -2793,11 +2827,11 @@ class DeepSeekApiClient:
             key = self._key_getter().strip()
         except DeepSeekKeyStoreError:
             raise DeepSeekApiUnavailable(
-                "已保存的 DeepSeek 密钥无法读取。", code="key_read_failed",
+                "已保存的答题服务密钥无法读取。", code="key_read_failed",
             ) from None
         if not key:
             raise DeepSeekApiUnavailable(
-                f"未配置 {DEEPSEEK_API_KEY_ENV}，无法调用 DeepSeek API。", code="key_missing"
+                "未配置当前答题服务的密钥。", code="key_missing"
             )
         return key
 
@@ -2899,7 +2933,7 @@ async def _as_async_events(
         for item in value:
             yield item
         return
-    raise DeepSeekApiUnavailable("测试传输未返回可迭代的 DeepSeek 事件流。")
+    raise DeepSeekApiUnavailable("测试传输未返回可迭代的答题服务事件流。")
 
 
 def _require_identity_encoding(response: httpx.Response) -> None:
@@ -2912,7 +2946,7 @@ def _require_identity_encoding(response: httpx.Response) -> None:
     encoding = response.headers.get('content-encoding')
     if encoding is not None and encoding.strip(' \t').lower() != 'identity':
         raise DeepSeekApiUnavailable(
-            'DeepSeek API 未遵守 identity 响应编码要求，已拒绝读取正文。',
+            '答题服务未遵守 identity 响应编码要求，已拒绝读取正文。',
             retryable=False, code='unsupported_content_encoding',
         )
 
@@ -2923,14 +2957,14 @@ def _retryable_http_status(status: int) -> bool:
 
 def _http_error_message(status: int) -> str:
     if status in {401, 403}:
-        return "DeepSeek API Key 无效或未授权；服务已拒绝本次请求。"
+        return "答题服务拒绝请求，请检查密钥是否有效并已获授权。"
     if status == 402:
-        return "DeepSeek API 账户余额或计费状态不可用；服务已拒绝本次请求。"
+        return "答题服务账户余额或计费状态不可用，已拒绝本次请求。"
     if status == 429:
-        return "DeepSeek API 当前限流；本次请求未成功完成。"
+        return "答题服务当前限流，本次请求未完成。"
     if status >= 500:
-        return "DeepSeek API 服务暂时不可用；本次请求未成功完成。"
-    return f"DeepSeek API 请求被拒绝（HTTP {status}）。"
+        return "答题服务暂时不可用，本次请求未完成。"
+    return f"答题服务请求被拒绝（HTTP {status}）。"
 
 
 def _safe_owner_part(value: str) -> str:
@@ -3038,33 +3072,33 @@ def _classify_native_error(
         return error
     if isinstance(error, httpx.PoolTimeout):
         return DeepSeekApiUnavailable(
-            "DeepSeek 连接池等待超时，正在回收旧连接。",
+            "答题服务连接池等待超时，正在回收旧连接。",
             retryable=True,
             code="pool_timeout",
         )
     if isinstance(error, TimeoutError):
         return DeepSeekApiUnavailable(
-            'DeepSeek 请求总时限已到。', retryable=True, code='request_timeout'
+            '答题请求总时限已到。', retryable=True, code='request_timeout'
         )
     if isinstance(error, httpx.ConnectTimeout):
         return DeepSeekApiUnavailable(
-            "DeepSeek API 连接超时。", retryable=True, code="connect_timeout"
+            "答题服务连接超时。", retryable=True, code="connect_timeout"
         )
     if isinstance(error, httpx.ReadTimeout):
         return DeepSeekApiUnavailable(
-            "DeepSeek API 首字或流式读取超时。" if stream else "DeepSeek API 响应超时。",
+            "答题服务首字或流式读取超时。" if stream else "答题服务响应超时。",
             retryable=True,
             code="read_timeout",
         )
     if isinstance(error, httpx.HTTPError):
         if stream and emitted:
             return DeepSeekApiUnavailable(
-                "DeepSeek API 流式连接中断。",
+                "答题服务流式连接中断。",
                 retryable=True,
                 code="stream_network_error",
             )
         return DeepSeekApiUnavailable(
-            "DeepSeek API 流式请求失败。" if stream else "DeepSeek API 网络请求失败。",
+            "答题服务流式请求失败。" if stream else "答题服务网络请求失败。",
             retryable=True,
             code="network_error",
         )
@@ -3074,10 +3108,10 @@ def _classify_native_error(
     # distinguish it from PoolTimeout and HTTP classification.
     if stream:
         return DeepSeekApiUnavailable(
-            "DeepSeek API 流式请求失败。", retryable=True, code="stream_error"
+            "答题服务流式请求失败。", retryable=True, code="stream_error"
         )
     return DeepSeekApiUnavailable(
-        "DeepSeek API 网络请求失败。", retryable=True, code="network_error"
+        "答题服务网络请求失败。", retryable=True, code="network_error"
     )
 
 
@@ -3128,7 +3162,6 @@ async def _await_cleanup(
         loop.time() + configured_timeout if deadline is None else float(deadline)
     )
     caller_cancelled: BaseException | None = None
-    current = asyncio.current_task()
     while not task.done():
         remaining = cleanup_deadline - loop.time()
         if remaining <= 0:
@@ -3136,7 +3169,7 @@ async def _await_cleanup(
                 task.cancel()
             return _CleanupOutcome(
                 error=DeepSeekCleanupTimeoutError(
-                    "DeepSeek 资源关闭超出有界等待时间。"
+                    "答题服务资源关闭超出有界等待时间。"
                 ),
                 caller_cancelled=caller_cancelled,
                 timed_out=True,
@@ -3144,30 +3177,12 @@ async def _await_cleanup(
                 task=task,
             )
         try:
-            await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+            # asyncio.wait never cancels this child. Only the owner's own
+            # cancellation can interrupt the wait, even when the child also
+            # finishes in the same loop turn. Read child failures below.
+            await asyncio.wait((task,), timeout=remaining)
         except asyncio.CancelledError as exc:
-            # A cancellation of the waiting owner must not cancel the native
-            # close task. Clear the current task's cancellation state so the
-            # bounded wait can finish, then return the cancellation separately
-            # for the caller to re-raise after cleanup.
-            if task.done():
-                continue
             caller_cancelled = caller_cancelled or exc
-            if current is not None and current.cancelling():
-                while current.cancelling():
-                    current.uncancel()
-        except TimeoutError:
-            if not task.done():
-                task.cancel()
-            return _CleanupOutcome(
-                error=DeepSeekCleanupTimeoutError(
-                    "DeepSeek 资源关闭超出有界等待时间。"
-                ),
-                caller_cancelled=caller_cancelled,
-                timed_out=True,
-                task_pending=not task.done(),
-                task=task,
-            )
         except BaseException as exc:
             # If the child finished at the same time, task.result() below is
             # authoritative. Otherwise preserve an unexpected waiter error.
@@ -3176,6 +3191,11 @@ async def _await_cleanup(
             return _CleanupOutcome(error=exc, caller_cancelled=caller_cancelled, task=task)
     try:
         task.result()
+    except TimeoutError:
+        return _CleanupOutcome(
+            error=DeepSeekCleanupTimeoutError("答题服务资源关闭超出有界等待时间。"),
+            caller_cancelled=caller_cancelled, timed_out=True, task=task,
+        )
     except BaseException as exc:
         return _CleanupOutcome(error=exc, caller_cancelled=caller_cancelled, task=task)
     return _CleanupOutcome(caller_cancelled=caller_cancelled, task=task)
@@ -3226,12 +3246,12 @@ async def _close_async_resource(
             outcome = _CleanupOutcome()
         except TimeoutError:
             outcome = _CleanupOutcome(
-                error=DeepSeekCleanupTimeoutError("DeepSeek 资源关闭超出有界等待时间。"),
+                error=DeepSeekCleanupTimeoutError("答题服务资源关闭超出有界等待时间。"),
                 timed_out=True,
             )
         except asyncio.CancelledError as exc:
             outcome = _CleanupOutcome(
-                error=DeepSeekCleanupTimeoutError("DeepSeek 资源关闭被中断。"),
+                error=DeepSeekCleanupTimeoutError("答题服务资源关闭被中断。"),
                 caller_cancelled=exc,
             )
         except BaseException as exc:
@@ -3278,6 +3298,7 @@ class _ResponseBudget:
         self.progress_deadline = now + timeout
         self.has_content = False
         self.terminal_drain = False
+        self.read_cancelled: Callable[[], bool] | None = None
 
     def content_received(self) -> None:
         self.has_content = True
@@ -3290,6 +3311,10 @@ class _ResponseBudget:
         self.terminal_drain = True
 
     def remaining(self) -> tuple[float, str]:
+        # A transport can return headers or a heartbeat after consuming task
+        # cancellation. Do not let a retired lane start its next network wait.
+        if self.read_cancelled is not None and self.read_cancelled():
+            raise asyncio.CancelledError
         deadline, code = min(
             (self.deadline, 'request_timeout'),
             (self.progress_deadline, 'read_timeout' if self.has_content else 'first_content_timeout'),
@@ -3301,7 +3326,7 @@ class _ResponseBudget:
 
 
 def _deadline_error(code: str) -> DeepSeekApiUnavailable:
-    return DeepSeekApiUnavailable('DeepSeek 请求读取期限已到。', retryable=True, code=code)
+    return DeepSeekApiUnavailable('答题请求读取期限已到。', retryable=True, code=code)
 
 
 def _task_affine_transport(client: httpx.AsyncClient) -> bool:
@@ -3387,6 +3412,9 @@ async def _enter_response(
             )
             error.response_closed = False
         if error is exc:
+            # The HTTP error owns its request. Drop our extra reference before
+            # re-raising, so its own traceback cannot keep the upload alive.
+            del error
             raise
         raise error from exc
     try:
@@ -3415,11 +3443,11 @@ def _parse_sse_event(data: str) -> dict[str, object]:
         value = json.loads(data)
     except (ValueError, RecursionError) as exc:
         raise DeepSeekApiUnavailable(
-            'DeepSeek API 流式事件不是有效 JSON。', retryable=True, code='invalid_sse_json',
+            '答题服务流式事件不是有效 JSON。', retryable=True, code='invalid_sse_json',
         ) from exc
     if not isinstance(value, dict):
         raise DeepSeekApiUnavailable(
-            'DeepSeek API 流式事件不是 JSON 对象。', retryable=True, code='invalid_sse_json',
+            '答题服务流式事件不是 JSON 对象。', retryable=True, code='invalid_sse_json',
         )
     return value
 
@@ -3429,29 +3457,38 @@ def wire_choices(event) -> tuple[tuple[str | None, str], ...]:
     if choices is None:
         return ()  # Usage-only events can omit the choice list.
     if not isinstance(choices, list) or len(choices) > 1:
-        raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+        raise DeepSeekApiUnavailable("回答事件结构无效。", code="invalid_sse_choices")
     decoded = []
     for choice in choices:
         if not isinstance(choice, dict):
-            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+            raise DeepSeekApiUnavailable("回答事件结构无效。", code="invalid_sse_choices")
         # The request has one answer. Older streams may omit its index.
         index = choice.get("index", 0)
         if type(index) is not int or index != 0:
-            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+            raise DeepSeekApiUnavailable("回答事件结构无效。", code="invalid_sse_choices")
         reason = choice.get("finish_reason")
         if reason is not None and not isinstance(reason, str):
             raise DeepSeekApiUnavailable(
-                "DeepSeek 回答终态格式无效。", code="invalid_sse_finish_reason",
+                "回答终态格式无效。", code="invalid_sse_finish_reason",
             )
         delta = choice.get("delta")
         if delta is None:
             delta = {}
         if not isinstance(delta, dict):
-            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+            raise DeepSeekApiUnavailable("回答事件结构无效。", code="invalid_sse_choices")
         content = delta.get("content")
         # An unreadable tail cannot count as an empty, complete answer fragment.
         if content is not None and not isinstance(content, str):
-            raise DeepSeekApiUnavailable("DeepSeek 回答事件结构无效。", code="invalid_sse_choices")
+            raise DeepSeekApiUnavailable("回答事件结构无效。", code="invalid_sse_choices")
+        if delta.get("role") not in (None, "assistant"):
+            raise DeepSeekApiUnavailable("回答事件结构无效。", code="invalid_sse_choices")
+        if delta.get("refusal"):
+            raise DeepSeekApiUnavailable("答题服务停止返回正文。", code="finish_content_filter")
+        # Server-side search can report tool-only progress before the answer.
+        # It cannot certify usable text or a successful stop on that frame.
+        if (content or reason == "stop") and (delta.get("tool_calls") or delta.get("function_call")):
+            code = "finish_tool_calls" if delta.get("tool_calls") else "finish_function_call"
+            raise DeepSeekApiUnavailable("答题服务返回了非答题终态。", code=code)
         decoded.append((reason, content or ""))
     return tuple(decoded)
 
@@ -3500,52 +3537,52 @@ def classify_sse_error(event: dict[str, object]) -> tuple[str, bool]:
 
 
 _DEEPSEEK_FAILURE_MESSAGES = {
-    "answer_truncated": "DeepSeek 达到输出上限，已保留收到的正文片段。",
-    "http_401": "DeepSeek 拒绝认证，请核对已保存的密钥。",
-    "http_402": "DeepSeek 账户余额或计费状态不可用，请检查账户。",
-    "http_403": "DeepSeek 拒绝访问，请核对密钥权限和账户状态。",
-    "http_429": "DeepSeek 服务限流，请稍后重试。",
-    "http_5xx": "DeepSeek 服务暂时不可用，请稍后重试。",
-    "http_400": "DeepSeek 拒绝请求，请核对当前模型与请求参数。",
-    "http_404": "DeepSeek 未找到请求的模型或接口，请检查当前模型设置。",
-    "http_408": "DeepSeek 等待请求处理超时，请稍后重试。",
-    "http_413": "发送给 DeepSeek 的请求体超过服务限制，请缩减本题发送的内容后重试。",
-    "http_415": "DeepSeek 本次请求的媒体类型不受支持，请核对服务接口与请求格式。",
-    "http_431": "发送给 DeepSeek 的请求头超过服务限制，请检查代理或网关的请求头设置。",
+    "answer_truncated": "当前模型达到输出上限，已保留收到的正文片段。",
+    "http_401": "答题服务拒绝认证，请核对已保存的密钥。",
+    "http_402": "答题服务账户余额或计费状态不可用，请检查账户。",
+    "http_403": "答题服务拒绝访问，请核对密钥权限和账户状态。",
+    "http_429": "答题服务限流，请稍后重试。",
+    "http_5xx": "答题服务暂时不可用，请稍后重试。",
+    "http_400": "答题服务拒绝请求，请核对当前模型与请求参数。",
+    "http_404": "答题服务未找到请求的模型或接口，请检查当前模型设置。",
+    "http_408": "答题服务等待请求处理超时，请稍后重试。",
+    "http_413": "请求体超过服务限制，请缩减本题发送的内容后重试。",
+    "http_415": "本次请求的媒体类型不受支持，请核对服务接口与请求格式。",
+    "http_431": "请求头超过服务限制，请检查代理或网关的请求头设置。",
     "context_limit": "本题的输入或输出超出模型容量，请缩短问题或资料。",
-    "key_missing": "请先保存 DeepSeek 密钥。",
-    "key_read_failed": "已保存的 DeepSeek 密钥无法读取，请在设置中重新保存。",
-    "first_content_timeout": "等待 DeepSeek 首段正文超时，请检查网络后重试。",
-    "request_timeout": "DeepSeek 请求超时，请检查网络后重试。",
-    "read_timeout": "读取 DeepSeek 响应超时，请检查网络后重试。",
-    "connect_timeout": "连接 DeepSeek 超时，请检查网络后重试。",
-    "pool_timeout": "DeepSeek 连接暂不可用，请稍后重试。",
-    "network_error": "连接 DeepSeek 失败，请检查网络后重试。",
-    "stream_network_error": "DeepSeek 回答连接中断，请检查网络后重试。",
-    "stream_eof": "DeepSeek 连接在确认完整答案前中断，请重试。",
-    "stream_error": "DeepSeek 回答流出现异常，请重试。",
-    "invalid_json": "DeepSeek 响应不是有效 JSON，请重试。",
-    "invalid_sse_json": "DeepSeek 回答事件的 JSON 格式无效，请重试。",
-    "invalid_sse_encoding": "DeepSeek 回答事件的编码无效，请重试。",
-    "invalid_sse_choices": "DeepSeek 回答事件结构无效，请重试。",
-    "invalid_sse_finish_reason": "DeepSeek 回答终态的格式无效，请重试。",
-    "sse_line_too_large": "DeepSeek 回答的事件行超出大小上限，请缩小本题作答范围后重试。",
-    "sse_event_too_large": "DeepSeek 回答的单个事件超出大小上限，请缩小本题作答范围后重试。",
-    "sse_response_too_large": "DeepSeek 回答总数据超出大小上限，请缩小本题作答范围后重试。",
-    "unsupported_content_encoding": "DeepSeek 响应编码不受支持，请检查服务状态。",
-    "missing_finish_reason": "DeepSeek 未确认答案完整，请重试。",
+    "key_missing": "请先保存当前答题服务的密钥。",
+    "key_read_failed": "已保存的答题服务密钥无法读取，请在设置中重新保存。",
+    "first_content_timeout": "等待首段正文超时，请检查网络后重试。",
+    "request_timeout": "答题请求超时，请检查网络后重试。",
+    "read_timeout": "读取答题服务响应超时，请检查网络后重试。",
+    "connect_timeout": "连接答题服务超时，请检查网络后重试。",
+    "pool_timeout": "答题服务连接暂不可用，请稍后重试。",
+    "network_error": "连接答题服务失败，请检查网络后重试。",
+    "stream_network_error": "回答连接中断，请检查网络后重试。",
+    "stream_eof": "答题服务连接在确认完整答案前中断，请重试。",
+    "stream_error": "回答流出现异常，请重试。",
+    "invalid_json": "答题服务响应不是有效 JSON，请重试。",
+    "invalid_sse_json": "回答事件的 JSON 格式无效，请重试。",
+    "invalid_sse_encoding": "回答事件的编码无效，请重试。",
+    "invalid_sse_choices": "回答事件结构无效，请重试。",
+    "invalid_sse_finish_reason": "回答终态的格式无效，请重试。",
+    "sse_line_too_large": "回答的事件行超出大小上限，请缩小本题作答范围后重试。",
+    "sse_event_too_large": "回答的单个事件超出大小上限，请缩小本题作答范围后重试。",
+    "sse_response_too_large": "回答总数据超出大小上限，请缩小本题作答范围后重试。",
+    "unsupported_content_encoding": "答题服务响应编码不受支持，请检查服务状态。",
+    "missing_finish_reason": "答题服务未确认答案完整，请重试。",
     "normal_completion_missing": "本次回答未确认完整正文，请重试。",
     "dispatch_superseded": "答题上下文再次变更，本次请求未发送，请重试。",
-    "answer_event_after_terminal": "DeepSeek 返回了重复终态或迟到正文，请重试。",
-    "empty_response": "DeepSeek 未返回可用正文，请重试。",
-    "finish_content_filter": "DeepSeek 停止返回正文，请调整本题内容后重试。",
-    "finish_tool_calls": "DeepSeek 返回了非答题终态，请核对当前模型。",
-    "finish_function_call": "DeepSeek 返回了非答题终态，请核对当前模型。",
-    "finish_unexpected": "DeepSeek 返回了未知的答题终态，请核对当前模型。",
-    "remote_error": "DeepSeek 报告远端故障，请检查服务状态。",
-    "remote_error_code": "DeepSeek 拒绝本次请求，请核对密钥、模型与服务状态。",
-    "resource_close_unconfirmed": "DeepSeek 原连接或响应清理未确认，请检查网络后重试自测。",
-    "provider_failed": "DeepSeek 操作失败，请核对密钥、模型与服务状态。",
+    "answer_event_after_terminal": "答题服务返回了重复终态或迟到正文，请重试。",
+    "empty_response": "答题服务未返回可用正文，请重试。",
+    "finish_content_filter": "答题服务停止返回正文，请调整本题内容后重试。",
+    "finish_tool_calls": "答题服务返回了非答题终态，请核对当前模型。",
+    "finish_function_call": "答题服务返回了非答题终态，请核对当前模型。",
+    "finish_unexpected": "答题服务返回了未知的答题终态，请核对当前模型。",
+    "remote_error": "答题服务发生故障，请检查服务状态。",
+    "remote_error_code": "答题服务拒绝本次请求，请核对密钥、模型与服务状态。",
+    "resource_close_unconfirmed": "原连接或响应清理未确认，请检查网络后重试。",
+    "provider_failed": "答题服务调用失败，请核对密钥、模型与服务状态。",
 }
 
 
@@ -3753,7 +3790,12 @@ async def _iter_deadline_bytes(
             primary_error = outcome.caller_cancelled
         primary_error = _merge_cleanup_error(primary_error, cleanup_errors)
     if primary_error is not None:
-        raise primary_error
+        try:
+            raise primary_error
+        finally:
+            # Preserve the exception and its traceback for the owner without
+            # leaving a cycle through this iterator's response and request.
+            del primary_error
 
 
 async def _iter_bounded_sse_lines(
@@ -3775,6 +3817,7 @@ async def _iter_bounded_sse_lines(
     total = 0
     event_bytes = 0
     event_ended = False
+    lines_since_yield = 0
     skip_lf = False
     first_line = True
     budget = budget or _ResponseBudget(deadline)
@@ -3784,7 +3827,7 @@ async def _iter_bounded_sse_lines(
             return raw.decode('utf-8', errors='strict')
         except UnicodeDecodeError as exc:
             raise DeepSeekApiUnavailable(
-                'DeepSeek 流式事件编码无效。', retryable=True,
+                '答题服务流式事件编码无效。', retryable=True,
                 code='invalid_sse_encoding',
             ) from exc
 
@@ -3802,7 +3845,7 @@ async def _iter_bounded_sse_lines(
             total += len(chunk)
             if total > response_limit_bytes:
                 raise DeepSeekApiUnavailable(
-                    'DeepSeek 回答数据超出安全上限。', code='sse_response_too_large',
+                    '回答数据超出安全上限。', code='sse_response_too_large',
                     response_byte_limit=ResponseByteLimit(total, response_limit_bytes),
                 )
             for byte in chunk:
@@ -3814,7 +3857,7 @@ async def _iter_bounded_sse_lines(
                 event_bytes += 1
                 if event_bytes > MAX_SSE_EVENT_BYTES:
                     raise DeepSeekApiUnavailable(
-                        'DeepSeek 流式事件超出安全上限。', retryable=True,
+                        '答题服务流式事件超出安全上限。', retryable=True,
                         code='sse_event_too_large',
                     )
                 if skip_lf:
@@ -3822,6 +3865,12 @@ async def _iter_bounded_sse_lines(
                     if byte == 10:
                         continue
                 if byte in (10, 13):
+                    # A buffered burst of empty lines or reasoning events can
+                    # otherwise monopolize the loop until the entire SSE cap.
+                    lines_since_yield += 1
+                    if lines_since_yield >= 512:
+                        lines_since_yield = 0
+                        await asyncio.sleep(0)
                     budget.remaining()
                     line = decode(buffer)
                     buffer.clear()
@@ -3840,7 +3889,7 @@ async def _iter_bounded_sse_lines(
                 else:
                     if len(buffer) >= MAX_SSE_LINE_BYTES:
                         raise DeepSeekApiUnavailable(
-                            'DeepSeek 流式事件行超出安全上限。', retryable=True,
+                            '答题服务流式事件行超出安全上限。', retryable=True,
                             code='sse_line_too_large',
                         )
                     buffer.append(byte)
@@ -3851,5 +3900,5 @@ async def _iter_bounded_sse_lines(
 
 def _require_object(value: object) -> dict[str, object]:
     if not isinstance(value, dict):
-        raise DeepSeekApiUnavailable("DeepSeek API 返回结构不是 JSON 对象。")
+        raise DeepSeekApiUnavailable("答题服务返回结构不是 JSON 对象。")
     return value

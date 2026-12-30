@@ -2,6 +2,7 @@
 
 import logging
 import re
+from copy import copy
 from dataclasses import dataclass, replace
 from functools import cached_property
 from pathlib import Path
@@ -19,7 +20,6 @@ from .context_retriever import (
     _run_retrieval,
     _weighted_terms,
 )
-from .passage_lexical import PassageLexicalField
 from .context_semantic_candidates import ContextSemanticCandidateAdapter
 from .passage_index import (
     PassageIndex,
@@ -29,10 +29,15 @@ from .passage_index import (
     index_path,
     passage_title,
 )
+from .passage_lexical import PassageLexicalField
 from .passage_nomination import _REQUEST, PRESERVED_NOMINATION_PREFIX, nominate, nomination_views
 from .question_intents import (
-    _NEGATION, _PAST_QUESTION_REPORT, _QUOTED_WORDS,
-    is_personal_intro_title, late_unpunctuated_retrieval_view, requests_personal_intro_material,
+    _NEGATION,
+    _PAST_QUESTION_REPORT,
+    _QUOTED_WORDS,
+    is_personal_intro_title,
+    late_unpunctuated_retrieval_view,
+    requests_personal_intro_material,
 )
 
 PASSAGE_MODE = "PASSAGE"
@@ -48,6 +53,24 @@ _PIVOT_PREFIX_FILLER = re.compile(
     r"^(?:(?:[嗯呃额哦啊]+|好[的了]?|行|对|那么|那好|就是说|怎么说呢|well|uh+|um+|ok(?:ay)?|right)"
     r"[，、。,.!！\s]+)+", re.I,
 )
+
+
+def passage_retriever_unavailable_reason(prepared, model_root: Path | None) -> str:
+    """Explain why local GTE retrieval cannot be prepared.
+
+    ``prepared_passage_retriever`` intentionally returns ``None`` to keep its
+    historical call contract.  The warm-up UI still needs to distinguish a
+    missing GTE asset from a missing/corrupt pack index, otherwise a healthy
+    Qwen endpoint is reported as if Qwen itself were unavailable.
+    """
+    if model_root is None:
+        return "本地 GTE 模型目录不可用。"
+    if gte_asset_directory(model_root) is None:
+        return "缺少 GTE 模型文件 model_int8.onnx 或 tokenizer.json。"
+    candidates = (index_path(model_root, prepared.pack_epoch), imported_index_path(prepared))
+    if not any(path is not None and path.is_file() for path in candidates):
+        return "当前资料包没有匹配的本地语义索引。"
+    return "本地语义索引损坏或与当前资料包版本不匹配。"
 # A speaker can explicitly mark the end of their preamble. Earlier questions,
 # conditions and references still belong to the complete interview prompt.
 _QUESTION_PIVOT = re.compile(
@@ -184,6 +207,7 @@ class PassageRetriever(ContextPackRetriever):
     """Rank real local text and author-provided alternatives in the same corpus."""
 
     _tail_views: tuple[np.ndarray, np.ndarray] | None = None
+    _first_views: dict[tuple[str, ...], np.ndarray] | None = None
 
     def __init__(self, prepared, assets: Path, index_file: Path):
         super().__init__(prepared.context, semantic_candidates=ContextSemanticCandidateAdapter.from_prepared(prepared))
@@ -240,10 +264,21 @@ class PassageRetriever(ContextPackRetriever):
 
     @cached_property
     def _lexical_fields(self):
-        return (
-            PassageLexicalField((item.text for item in self._chunks), length_weight=0.65),
-            PassageLexicalField((passage_title(item) for item in self._chunks), length_weight=0.25),
+        def texts(field):
+            for item in self._chunks:
+                _check_retrieval_cancelled()
+                yield field(item)
+
+        fields = (
+            PassageLexicalField(texts(lambda item: item.text), length_weight=0.65),
+            PassageLexicalField(texts(passage_title), length_weight=0.25),
         )
+        _check_retrieval_cancelled()
+        return fields
+
+    async def prepare_lexical_fields(self) -> None:
+        """Pay the pack-wide BM25 build once in a cancellable local standby worker."""
+        await _run_retrieval(getattr, self, "_lexical_fields")
 
     async def with_supplemental_sources(self, question, parts, evidence, limit):
         """Supplement an admitted question before ordinary and wide selection diverge."""
@@ -375,7 +410,12 @@ class PassageRetriever(ContextPackRetriever):
         if len(focus) >= _LATE_QUESTION_MIN_CHARS and (late := _trailing_request(focus)) and late not in views:
             context = _contextual_late_request(focus, late)
             views = tuple(dict.fromkeys((*views, late, context)))
-        ranked = self._score_forms(views).relevance().max(axis=0)
+        # A different batch shape or order can change quantized embeddings.
+        # Reuse only the entire ordered view tuple, never an individual row.
+        _check_retrieval_cancelled()
+        ranked = self._first_views.get(views) if self._first_views is not None else None
+        if ranked is None:
+            ranked = self._score_forms(views).relevance().max(axis=0)
         for index in np.argsort(-ranked, kind="stable"):
             yield self._chunks[index]
 
@@ -413,6 +453,12 @@ class PassageRetriever(ContextPackRetriever):
 
         baseline_views = self._local_forms(focus, late_question)
         scores = self._score_forms(baseline_views)
+        ranked = None
+        if self._first_views is not None and not self._first_views:
+            # Retain only one value per passage while optional Qwen finishes.
+            # No embedding matrix or multi-clause score table crosses the wait.
+            ranked = scores.relevance()
+            self._first_views[baseline_views] = ranked.max(axis=0)
         support = float(scores.semantic.max())
         if support < _MINIMUM_SUPPORT:
             return RetrievalBundle(_query_label(normalized), (), False)
@@ -422,7 +468,7 @@ class PassageRetriever(ContextPackRetriever):
         if (support < _SEMANTIC_ONLY_SUPPORT and not anchors
                 and not np.any((scores.semantic >= _MINIMUM_SUPPORT) & (scores.lexical > 0.0))):
             return self._agreed_passage(normalized, scores)
-        hits = self._primary_hits(scores.relevance(), scores.semantic, limit)
+        hits = self._primary_hits(ranked if ranked is not None else scores.relevance(), scores.semantic, limit)
         bundle = RetrievalBundle(_query_label(normalized), hits,
                                  support >= 0.64 or bool(anchors), min(support, 1.0), anchors, PASSAGE_MODE)
         # Both rankings should use the same scoped question. Reintroducing a
@@ -547,6 +593,17 @@ class PassageRetriever(ContextPackRetriever):
             if len(winners) == maximum:
                 break
         return tuple(winners.values())
+
+
+def broad_selection_retriever(retriever):
+    """Share the immutable pack, never the first question batch across selections."""
+    if type(retriever) is not PassageRetriever:
+        return retriever
+    # Only the initial and half-pack lookups use this short-lived view.
+    # Supplemental fields and other queries still belong to the pack owner.
+    scoped = copy(retriever)
+    scoped._first_views = {}
+    return scoped
 
 
 def prepared_passage_retriever(prepared, model_root: Path | None) -> PassageRetriever | None:

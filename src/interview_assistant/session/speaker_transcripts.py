@@ -17,9 +17,9 @@ from ..pipeline.question_assembler import join_question_fragments
 MAX_CONFIRMED_RECORDS = 16_384
 MAX_CONFIRMED_BYTES = 32 * 1024 * 1024
 MAX_JOIN_WAIT_NS = 500_000_000
-RECENT_SPOKEN_SOURCE_LIMIT = 24
-RECENT_INTERVIEWER_SOURCE_LIMIT = 5
-SUMMARY_INTERVIEWER_SOURCE_LIMIT = 3
+RECENT_SPOKEN_SOURCE_LIMIT = 128
+RECENT_INTERVIEWER_SOURCE_LIMIT = 10
+SUMMARY_INTERVIEWER_SOURCE_LIMIT = RECENT_INTERVIEWER_SOURCE_LIMIT
 TRANSCRIPT_DISPLAY_SOURCE_LIMIT = 300
 
 
@@ -29,18 +29,20 @@ class TranscriptSpeaker(StrEnum):
 
 
 def confirmed_display_rows(fragments: Iterable[tuple[str, str, int]]) -> list[tuple[str, str]]:
-    """Group candidate display fragments by the worker's submitted-question boundary."""
+    """Only a worker-assigned negative turn can unite teacher fragments."""
     rows: list[tuple[str, list[str]]] = []
-    candidate_groups: dict[int, list[str]] = {}
+    groups: dict[tuple[str, int], list[str]] = {}
     for speaker, text, turn in fragments:
-        if speaker != TranscriptSpeaker.CANDIDATE:
+        if speaker != TranscriptSpeaker.CANDIDATE and not (
+                speaker == TranscriptSpeaker.INTERVIEWER and type(turn) is int and turn < 0):
             rows.append((speaker, [text]))
         elif text.strip():
-            if turn not in candidate_groups:
-                candidate_groups[turn] = []
-                rows.append((speaker, candidate_groups[turn]))
-            candidate_groups[turn].append(" ".join(text.splitlines()))
-    return [(speaker, join_question_fragments(parts) if speaker == TranscriptSpeaker.CANDIDATE else parts[0])
+            key = (speaker, turn)
+            if key not in groups:
+                groups[key] = []
+                rows.append((speaker, groups[key]))
+            groups[key].append(" ".join(text.splitlines()))
+    return [(speaker, join_question_fragments(parts) if len(parts) > 1 else parts[0])
             for speaker, parts in rows]
 
 
@@ -75,8 +77,12 @@ class ConfirmedTranscript:
     start_ns: int
     end_ns: int
     received_ns: int
+    # Only the outgoing prompt may contain an unconfirmed microphone snapshot.
+    is_partial: bool = False
 
     def __post_init__(self) -> None:
+        if type(self.is_partial) is not bool or (self.is_partial and self.speaker != TranscriptSpeaker.CANDIDATE):
+            raise ValueError("invalid_partial_transcript")
         if type(self.scope) is not TranscriptScope or type(self.speaker) is not TranscriptSpeaker:
             raise ValueError("transcript_source_invalid")
         if any(type(value) is not str or not value or len(value) > 256
@@ -168,7 +174,7 @@ class ConfirmedTranscriptLedger:
         latest projection. Source admission must independently fence a retired
         capture generation before invoking this method.
         """
-        if type(record) is not ConfirmedTranscript or record.scope != self.scope:
+        if type(record) is not ConfirmedTranscript or record.scope != self.scope or record.is_partial:
             raise ValueError("transcript_scope_mismatch")
         existing = self._records.get(record.revision_key)
         if existing is not None:

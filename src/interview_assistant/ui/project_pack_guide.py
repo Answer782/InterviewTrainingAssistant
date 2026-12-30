@@ -29,7 +29,7 @@ from shiboken6 import isValid
 
 from ..paths import PORTABLE_MARKER_NAME
 from .capture_protection import choose_sensitive_path, read_sensitive_selection
-from .dialog_geometry import ActionRows, FittedTextView, WorkAreaDialog, scroll_dialog_body
+from .dialog_geometry import ActionRows, FittedTextView, WorkAreaDialog, connect_qt, scroll_dialog_body
 from .theme import refresh_widget_property
 
 _PROMPT_MARKER = "\n<!-- project-pack-ai-prompt -->\n"
@@ -219,11 +219,11 @@ class _ConfirmPromptExport(WorkAreaDialog):
         body.addWidget(notice)
         footer = ActionRows(align_right=True)
         cancel = QPushButton("取消")
-        cancel.clicked.connect(self.reject)
+        connect_qt(cancel, "clicked()", self, "reject()")
         cancel.setDefault(True)
         confirm = QPushButton("确认并导出")
         confirm.setAutoDefault(False)
-        confirm.clicked.connect(self.accept)
+        connect_qt(confirm, "clicked()", self, "accept()")
         footer.addWidget(cancel)
         footer.addWidget(confirm)
         layout.addLayout(footer)
@@ -272,7 +272,7 @@ class ProjectPackGuide(WorkAreaDialog):
         example = self.example_button = QPushButton("导出虚构示例 ZIP")
         example.clicked.connect(self._export_example)
         close = self.close_button = QPushButton("关闭")
-        close.clicked.connect(self.reject)
+        connect_qt(close, "clicked()", self, "reject()")
         footer.addWidget(example)
         footer.addWidget(export)
         footer.addWidget(close)

@@ -258,7 +258,9 @@ def _soundcard_capture_process(
                     )
                     break
 
-                samples, _, _, _, native = read_soundcard_frame(recorder, numframes=960)
+                samples, discontinuity, capture_qpc, native_gap, native = read_soundcard_frame(
+                    recorder, numframes=960
+                )
                 values = np.asarray(samples, dtype=np.float32)
                 # A STOP may have arrived while the native record call was
                 # blocked.  Poll before publishing the returned buffer so it is
@@ -283,6 +285,9 @@ def _soundcard_capture_process(
                         "sequence": sequence,
                         "samples": values.copy(),
                         "has_device_pcm": native,
+                        "capture_discontinuity": discontinuity,
+                        "capture_qpc_bounds_ns": capture_qpc,
+                        "native_capture_gap": native_gap,
                         "sample_rate": 48_000,
                         "channels": channels,
                         "device_id": f"soundcard-loopback:{endpoint_id}",

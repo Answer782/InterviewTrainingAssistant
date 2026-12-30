@@ -31,6 +31,7 @@ from .query_alias_rules import (
 )
 from .topic_dossier import MAX_TOPIC_DOSSIER_CHARACTERS
 from .topic_ownership import (
+    _PROJECT_MARKER_RE,
     ResumeTopicOwnership,
     TopicOwner,
     combine_topic_owners,
@@ -406,7 +407,9 @@ class ContextPackRetriever:
         if pack.resume_projects:
             legacy = not pack.topic_dossiers
             if legacy:
-                self._legacy_topic_spans = _legacy_topic_spans(pack.text, self._topic_ownership)
+                self._legacy_topic_spans = _legacy_topic_spans(
+                    pack.text, self._topic_ownership, priority_headings=priority_headings,
+                )
             heading_scopes = tuple(
                 combine_topic_owners(self._topic_ownership.owner(title, heading=True) for title in section.headings)
                 for section in sections
@@ -1603,15 +1606,26 @@ def _render_context_anchor(
     return f"{value}\n{closing}"
 
 
-def _legacy_topic_spans(text: str, ownership: ResumeTopicOwnership) -> dict[str, list[tuple[int, int]]]:
+def _topic_heading(level: int, title: str) -> bool:
+    # Ordinary document titles can name several projects. Only an explicit
+    # project marker makes a level-one title an ownership declaration.
+    return level != 1 or _PROJECT_MARKER_RE.search(title.casefold()) is not None
+
+
+def _legacy_topic_spans(
+    text: str, ownership: ResumeTopicOwnership, *, priority_headings: Mapping[int, str] | None = None,
+) -> dict[str, list[tuple[int, int]]]:
     """Locate complete topic material once without retaining copies of the original text."""
     ancestry: list[tuple[int, TopicOwner]] = []
     spans: dict[str, list[tuple[int, int]]] = {}
     topic: str | None = None
     start = 0
     has_body = False
-    headings = tuple((offset, offset + len(line), *heading)
-                     for offset, line, heading in _markdown_lines(text) if heading is not None)
+    headings = tuple(
+        (offset, offset + len(line), *heading)
+        for offset, line, heading in _markdown_lines(text, honor_code_fences=True, priority_headings=priority_headings)
+        if heading is not None
+    )
 
     def flush(stop: int) -> None:
         if topic is None or not has_body:
@@ -1627,8 +1641,7 @@ def _legacy_topic_spans(text: str, ownership: ResumeTopicOwnership) -> dict[str,
         end = headings[index + 1][0] if index + 1 < len(headings) else len(text)
         while ancestry and ancestry[-1][0] >= level:
             ancestry.pop()
-        # The document title is a boundary, not a topic declaration.
-        owner = None if level == 1 else ownership.owner(title, heading=True)
+        owner = ownership.owner(title, heading=True) if _topic_heading(level, title) else None
         inherited = combine_topic_owners(scope for _level, scope in ancestry)
         heading_scope = combine_topic_owners((inherited, owner))
         body = text[body_start:end] if isinstance(heading_scope, str) else ""
@@ -1670,21 +1683,43 @@ def _heading_matches(actual: str, expected: str) -> bool:
     return expected in actual or actual in expected
 
 
-def _markdown_lines(text: str, *, honor_code_fences=False) -> Iterable[tuple[int, str, tuple[int, str] | None]]:
+def _markdown_lines(
+    text: str, *, honor_code_fences=False, priority_headings: Mapping[int, str] | None = None,
+) -> Iterable[tuple[int, str, tuple[int, str] | None]]:
+    for offset, line, heading, fenced in _markdown_layout(text, priority_headings=priority_headings):
+        yield offset, line, None if honor_code_fences and fenced else heading
+
+
+def _markdown_layout(
+    text: str, *, priority_headings: Mapping[int, str] | None = None,
+) -> Iterable[tuple[int, str, tuple[int, str] | None, bool]]:
+    """Keep historical layout headings even when they are comments inside a code block."""
     offset = 0
     fence = ""
     for raw_line in text.splitlines(keepends=True):
         line = raw_line.rstrip("\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029")
-        if honor_code_fences and (marker := re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)):
+        # An unclosed example cannot continue into a separate loader-owned source.
+        if priority_headings is not None and offset in priority_headings:
+            fence = ""
+        if marker := re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line):
             run, suffix = marker.groups()
             if fence and run.startswith(fence) and not suffix.strip():
                 fence = ""
             elif not fence and (run[0] == "~" or "`" not in suffix):
                 fence = run
-        match = _MARKDOWN_HEADING_RE.match(line) if not fence else None
+        match = _MARKDOWN_HEADING_RE.match(line)
         heading = (len(match[1]), match[2].strip() or "未命名章节") if match else None
-        yield offset, line, heading
+        yield offset, line, heading, bool(fence)
         offset += len(raw_line)
+
+
+def _push_heading(parents: list[tuple[int, str]], level: int, title: str) -> None:
+    if level == 2 and title.startswith("PRIORITY_SOURCE "):
+        parents[:] = [(0, title)]
+    else:
+        while parents and parents[-1][0] >= level:
+            parents.pop()
+        parents.append((level, title))
 
 
 @dataclass(frozen=True, slots=True)
@@ -1719,6 +1754,7 @@ def _markdown_sections(
     current: list[str] = []
     sections: list[_MarkdownSection] = []
     parents: list[tuple[int, str]] = []
+    scope_parents: list[tuple[int, str]] = []
     source_id: str | None = None
     source_heading = ""
     scope_headings: tuple[str, ...] = ()
@@ -1744,27 +1780,21 @@ def _markdown_sections(
             None,
         )
 
-    for offset, line, heading in _markdown_lines(str(text or ""), honor_code_fences=honor_code_fences):
+    for offset, line, heading, fenced in _markdown_layout(str(text or ""), priority_headings=priority_headings):
         boundary = priority_headings.get(offset) if priority_headings is not None else None
-        if heading:
+        if heading and not (honor_code_fences and fenced):
             flush()
             level, heading_text = heading
             if boundary is not None:
                 source_id = boundary
                 source_heading = heading_text if boundary else ""
-            if level == 2 and heading_text.startswith("PRIORITY_SOURCE "):
-                # Preserve historical chunk boundaries for stored ordinals.
-                # Only loader-provided offsets can change the source owner.
-                parents = [(0, heading_text)]
-            else:
-                while parents and parents[-1][0] >= level:
-                    parents.pop()
-                parents.append((level, heading_text))
-            # Every evidence location retains the project > topic > local
-            # section path. A child heading used to erase its parent, making
-            # provenance and topic scoping ambiguous in long source packs.
+            # GTE and Qwen caches are bound to these exact locations and
+            # chunk ordinals. Only the ownership stack ignores fenced comments.
+            _push_heading(parents, level, heading_text)
             title = " > ".join(value for _level, value in parents)
-            scope_headings = tuple(value for level, value in parents if level != 1)
+            if not fenced:
+                _push_heading(scope_parents, level, heading_text)
+                scope_headings = tuple(value for depth, value in scope_parents if _topic_heading(depth, value))
             source_question = False
             current = []
         else:
@@ -1784,7 +1814,15 @@ def _markdown_sections(
                     heading_text = line.strip()
                     current = []
                 title = f"{root} > {heading_text}"
-                scope_headings = (root, heading_text)
+                if not fenced:
+                    scope_root = next((value for _level, value in scope_parents
+                                       if value.startswith("PRIORITY_SOURCE ")), None)
+                    if scope_root is not None:
+                        # Independent Q/A rows drop the previous subsection,
+                        # but still belong to an explicitly marked document.
+                        document = tuple(value for depth, value in scope_parents
+                                         if depth == 1 and _topic_heading(depth, value))
+                        scope_headings = (scope_root, *document, heading_text)
                 source_question = question is not None
                 continue
             current.append(line)

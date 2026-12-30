@@ -125,6 +125,8 @@ _PENDING_CLEANUP_LABELS = {
     "teardown": "工作进程退出收尾",
 }
 _QUESTION_STAGES = {
+    "voice_course_append": "本人尚未答完或边界未确认，保留原文合入当前题",
+    "voice_course_new": "模型判定本人已答完，另起一题",
     "voice_before_first_body": "首字前收到补充发言，合并后重新计时",
     "voice_explicit_append": "相邻语音明确补充当前题，沿用题号",
     "voice_explicit_new_question": "语音明确转入独立问题，另起一题",
@@ -322,15 +324,20 @@ def stop_summary(result: dict, *, pending: bool = False) -> str:
 
 def diagnostic_overview(report: dict, guardian_report: dict | None = None) -> str:
     """Render only the reported first cause, cleanup proof and measured counters."""
+    # Preview is also used on partially written and legacy files.  Treat a
+    # malformed outer value as an empty report instead of letting a diagnostic
+    # window fail while trying to explain the original failure.
+    report = _mapping_or_empty(report)
+    guardian_report = _mapping_or_empty(guardian_report) or None
     lines = []
-    incident = report.get("incident") or {}
-    fault = report.get("last_worker_fault") or {}
-    issue = report.get("latest_issue") or {}
+    incident = _mapping_or_empty(report.get("incident"))
+    fault = _mapping_or_empty(report.get("last_worker_fault"))
+    issue = _mapping_or_empty(report.get("latest_issue"))
     context = report.get("last_worker_fault_context") if fault else {
         "audio_speaker": issue.get("speaker"), "worker_stage": issue.get("stage"),
         "recorded_at": issue.get("recorded_at"),
     }
-    context = context or {}
+    context = _mapping_or_empty(context)
     code = safe_label(fault.get("code")) or safe_label(incident.get("code")) or safe_label(issue.get("code"))
     if code:
         lines.append("故障定位")
@@ -340,7 +347,7 @@ def diagnostic_overview(report: dict, guardian_report: dict | None = None) -> st
         if timestamp := _recorded_time(context.get("recorded_at") or report.get("exported_at")):
             facts.append(timestamp)
         lines.append(" · ".join(facts))
-    result = incident.get("cleanup_result") or report.get("latest_stop") or {}
+    result = _mapping_or_empty(incident.get("cleanup_result") or report.get("latest_stop"))
     if result or incident.get("cleanup_pending") is True:
         lines.append("最近清场 · " + stop_summary(result, pending=incident.get("cleanup_pending") is True))
     pending_stages = result.get("cleanup_pending_at_force")
@@ -349,13 +356,16 @@ def diagnostic_overview(report: dict, guardian_report: dict | None = None) -> st
                   if isinstance(stage, str) and stage in _PENDING_CLEANUP_LABELS]
         if labels:
             lines.append("发出强制停止时仍在等待 " + "、".join(labels))
-    events = report.get("events", ())
+    events = tuple(item for item in (report.get("events", ()) or ())
+                   if isinstance(item, dict))
     if capture := next((item for item in reversed(events) if item.get("screenshot_backend")), None):
-        lines.append("最近截图后端 · " + SCREENSHOT_BACKEND_LABELS[capture["screenshot_backend"]])
+        backend = safe_label(capture.get("screenshot_backend"))
+        lines.append("最近截图后端 · " + SCREENSHOT_BACKEND_LABELS.get(backend, "未知截图后端"))
     if failed_capture := next((item for item in reversed(events)
                                if item.get("screenshot_backend") and item.get("code")), None):
-        backend = SCREENSHOT_BACKEND_LABELS[failed_capture["screenshot_backend"]]
-        lines.append(f"最近截图失败 · {backend} · {failed_capture['code']}")
+        backend = safe_label(failed_capture.get("screenshot_backend"))
+        code_label = safe_label(failed_capture.get("code")) or "UNKNOWN"
+        lines.append(f"最近截图失败 · {SCREENSHOT_BACKEND_LABELS.get(backend, '未知截图后端')} · {code_label}")
     for event in reversed(events):
         if failure := _answer_failure_detail(event):
             prefix = "最近回答数据限制" if event.get("code") == "sse_response_too_large" else "最近回答超时"
@@ -363,28 +373,42 @@ def diagnostic_overview(report: dict, guardian_report: dict | None = None) -> st
             break
     if attempts := report.get("automatic_worker_reopens"):
         lines.append(f"本场后台自动重开 {attempts} 次。")
-    if status := report.get("session_status"):
-        lines.append(f"本场运行 {status['elapsed_ms'] // 1000} 秒")
-        for speaker, lane in status["audio"].items():
-            capture = _CAPTURE_STATUS_LABELS.get(lane.get("state"), "状态未确认")
-            row = f"{_AUDIO_ROLES[speaker]} · {capture} · 恢复 {lane['reconnects']} 次"
+    if status := _mapping_or_empty(report.get("session_status")):
+        elapsed_ms = status.get("elapsed_ms")
+        if type(elapsed_ms) is int and elapsed_ms >= 0:
+            lines.append(f"本场运行 {elapsed_ms // 1000} 秒")
+        audio = status.get("audio")
+        if not isinstance(audio, dict):
+            audio = {}
+        for speaker, raw_lane in audio.items():
+            lane = _mapping_or_empty(raw_lane)
+            capture = _CAPTURE_STATUS_LABELS.get(safe_label(lane.get("state")), "状态未确认")
+            role = _AUDIO_ROLES.get(safe_label(speaker), "未知音频角色")
+            reconnects = lane.get("reconnects")
+            reconnect_text = str(reconnects) if type(reconnects) is int and reconnects >= 0 else "未确认"
+            row = f"{role} · {capture} · 恢复 {reconnect_text} 次"
             if (last_sound_at := lane.get("last_sound_elapsed_ms")) is not None:
                 row += f" · 开场后第 {last_sound_at // 1000} 秒观察到声音发出"
-            if (gap := lane.get("last_gap")) is not None:
-                row += f" · 最近缺口在开场后第 {gap['elapsed_ms'] // 1000} 秒（{gap['code']}）"
+            if gap := _mapping_or_empty(lane.get("last_gap")):
+                gap_elapsed = gap.get("elapsed_ms")
+                gap_code = safe_label(gap.get("code")) or "UNKNOWN"
+                if type(gap_elapsed) is int and gap_elapsed >= 0:
+                    row += f" · 最近缺口在开场后第 {gap_elapsed // 1000} 秒（{gap_code}）"
             lines.append(row)
-    if guard := report.get("gui_guardian"):
-        lines.append(f"桌面守护已启用 · 进展期限 {guard['steady_deadline_seconds']} 秒，"
-                     f"首次进展期限 {guard['first_progress_deadline_seconds']} 秒")
+    if guard := _mapping_or_empty(report.get("gui_guardian")):
+        steady = guard.get("steady_deadline_seconds")
+        first = guard.get("first_progress_deadline_seconds")
+        if isinstance(steady, (int, float)) and isinstance(first, (int, float)):
+            lines.append(f"桌面守护已启用 · 进展期限 {steady} 秒，首次进展期限 {first} 秒")
     if guardian_report is not None:
-        observation = guardian_report["incident"]
+        observation = _mapping_or_empty(guardian_report.get("incident"))
         cause = observation.get("detection")
         if isinstance(cause, str) and cause in _GUI_FAULT_LABELS:
             timestamp = _recorded_time(guardian_report.get("exported_at"))
             lines.append("最近一次桌面故障 · " + _GUI_FAULT_LABELS[cause] + (f" · {timestamp}" if timestamp else ""))
             if type(sequence := observation.get("last_progress_sequence")) is int:
                 lines.append(f"最后有效进展序号 {sequence}。")
-            if type(age := observation.get("milliseconds_since_progress")) is int and age >= 0:
+            if type(age := observation.get("milliseconds_since_progress")) is int and 0 <= age < 2**63:
                 lines.append(f"故障确认时距最后进展 {age / 1000:g} 秒。")
             if reopened_at := _recorded_time(observation.get("reopen_ready_at")):
                 lines.append(f"桌面重开已确认 · {reopened_at}")
@@ -402,6 +426,11 @@ def _recorded_time(value: object) -> str:
         except ValueError:
             pass
     return ""
+
+
+def _mapping_or_empty(value: object) -> dict:
+    """Treat old, future, and partially written report fields as empty maps."""
+    return value if isinstance(value, dict) else {}
 
 
 def diagnostic_location(speaker: object, stage: object) -> str:
@@ -428,7 +457,7 @@ def _answer_failure_detail(event: dict) -> str:
     label = _ANSWER_TIMEOUT_LABELS.get(event.get("code"), "")
     if not label:
         return ""
-    timing = event.get("latency_ms", {})
+    timing = _mapping_or_empty(event.get("latency_ms"))
     if event["code"] == "read_timeout":
         label += "（已显示首段正文）" if "first_body_to_result_ms" in timing else "（尚未显示首段正文）"
     if type(elapsed := timing.get("dispatch_to_result_ms")) is int:
@@ -546,7 +575,7 @@ def safe_audio_queue(value: object) -> dict[str, int]:
 def safe_capture_gap(value: object) -> dict:
     if not isinstance(value, dict):
         return {}
-    flags = ("native_discontinuity", "native_timestamp_verified", "quality_warning")
+    flags = ("native_discontinuity", "native_timestamp_verified", "quality_warning", "after_synthetic_idle")
     counts = ("dropped_blocks", "capture_generation", "dequeue_delay_ms", "read_duration_ms", "native_packet_age_us",
               "padded_frames")
     deltas = ("native_position_delta_samples", "native_clock_delta_us")
@@ -555,6 +584,17 @@ def safe_capture_gap(value: object) -> dict:
     result.update({key: delta for key in deltas if type(delta := value.get(key)) is int and -2**31 <= delta < 2**31})
     if type(flags_value := value.get("wasapi_flags")) is int and 0 <= flags_value <= 0xFFFFFFFF:
         result["wasapi_flags"] = flags_value
+    recovery = value.get("recovery_buffer")
+    if isinstance(recovery, dict):
+        details = {
+            key: count for key in ("buffered_frames", "required_ms", "reconnect_ms", "buffered_span_ms",
+                                      "buffer_limit_ms", "dropped_frames", "dropped_ms", "attempts", "retry_wait_ms", "buffered_bytes")
+            if type(count := recovery.get(key)) is int and 0 <= count <= 2**31 - 1
+        }
+        if type(quality := recovery.get("quality_warning")) is bool:
+            details["quality_warning"] = quality
+        if details:
+            result["recovery_buffer"] = details
     return result
 
 
@@ -565,6 +605,8 @@ def reproduction_step(safe: dict) -> str:
             label = "手机 B · " + label
         if label and safe.get("status") in ACTION_STATUSES:
             label += " · " + ACTION_STATUSES[safe["status"]]
+    elif safe["kind"] == "audio_probe_cloud":
+        label = diagnostic_location(safe.get("speaker"), "audio_probe_cloud")
     elif safe["kind"] == "question" and safe.get("stage") in _QUESTION_STAGES:
         label = "已归属本题语音"
     elif safe["kind"] == "phase" and safe.get("audio_step") in _STARTUP_AUDIO_STEPS:
@@ -596,11 +638,26 @@ def reproduction_step(safe: dict) -> str:
             label = "收音设备失去连接"
         elif safe.get("code") == "ASR-LANE-RECOVERY-FAILED":
             label = "声道恢复失败"
-        label += " · " + _AUDIO_ROLES[safe["speaker"]] + " · " + _AUDIO_STATUSES[safe["status"]]
+        gap = safe.get("audio_capture_gap") or {}
+        status = _AUDIO_STATUSES[safe["status"]]
+        if safe["status"] == "padded" and gap.get("after_synthetic_idle"):
+            label = "设备空闲后重新起音"
+            status = "未重连"
+        if safe["status"] == "padded" and gap.get("padded_frames"):
+            status = f"短缺口已补 {gap['padded_frames']} 帧静音"
+        label += " · " + _AUDIO_ROLES[safe["speaker"]] + " · " + status
         if safe.get("temporary_output") is True:
             label += " · 已临时切换系统默认输出"
         if type(duration := safe.get("recovery_ms")) is int:
             label += f" · 恢复耗时 {duration} ms"
+        if buffer := (safe.get("audio_capture_gap") or {}).get("recovery_buffer"):
+            label += f" · 待补识别 {buffer.get('buffered_span_ms', 0)} ms"
+            if lost := buffer.get("dropped_ms"):
+                label += f" · 超出缓存 {lost} ms"
+            if wait := buffer.get("retry_wait_ms"):
+                label += f" · 计划重试等待 {wait} ms"
+            if buffer.get("attempts", 0) > 1:
+                label += f" · 尝试 {buffer['attempts']} 次"
     elif safe["kind"] != "diagnostic_action":
         keys += ("status",)
     if safe["kind"] == "stop_result" and type(pid := safe.get("worker_pid")) is int:

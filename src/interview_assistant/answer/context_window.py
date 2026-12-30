@@ -63,17 +63,31 @@ def deepseek_flash_input_bound(messages: Sequence[dict[str, object]]) -> int:
     """Budget text at one token per UTF-8 byte and images above the documented cap."""
     total = 2
     for message in messages:
+        if not isinstance(message, dict):
+            raise ValueError("DEEPSEEK-MESSAGE-SHAPE")
         total += 16
-        content = message["content"]
+        content = message.get("content")
+        if content is None:
+            raise ValueError("DEEPSEEK-MESSAGE-CONTENT")
         if isinstance(content, str):
             total += len(content.encode("utf-8"))
             continue
+        if not isinstance(content, Sequence):
+            raise ValueError("DEEPSEEK-MESSAGE-CONTENT")
         for item in content:
+            if not isinstance(item, dict):
+                raise ValueError("DEEPSEEK-CONTENT-ITEM")
             total += 16
-            if item["type"] == "image_url":
+            item_type = item.get("type")
+            if item_type == "image_url":
                 total += SCREENSHOT_INPUT_TOKENS_PER_IMAGE
+            elif item_type == "text":
+                text = item.get("text")
+                if not isinstance(text, str):
+                    raise ValueError("DEEPSEEK-CONTENT-TEXT")
+                total += len(text.encode("utf-8"))
             else:
-                total += len(item["text"].encode("utf-8"))
+                raise ValueError("DEEPSEEK-CONTENT-ITEM-TYPE")
     return total
 
 

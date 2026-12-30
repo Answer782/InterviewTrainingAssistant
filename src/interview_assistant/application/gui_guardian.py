@@ -101,7 +101,7 @@ def write_user_exit_report(logs: Path, result: int, stop: StopReceipt | None) ->
     encoded_startup_status = desktop_startup_cleanup_status(original_code)
     if cleanup_flags or answer_request_code is not None or encoded_startup_status is not None:
         if local_failed:
-            summary += " 本地备份或恢复的清理结果未确认。"
+            summary += " 后台任务未确认全部结束，可能涉及备份、恢复、检测或索引准备。"
         original_failures = worker_cleanup_failures(original_code)
         startup_failure = worker_startup_failure(original_code)
         startup_failure_code = worker_audio_start_failure(original_code)
