@@ -211,6 +211,8 @@ class PhonePreflight:
         # The desktop admits one check. Reserve the second slot for Full Exit.
         self._requests = queue.Queue(maxsize=2)
         self._stopping = threading.Event()
+        self._request_lock = threading.Lock()
+        self._sentinel_enqueued = False
         self._cleanup_confirmed = False
         self._thread = threading.Thread(target=self._run, name="phone-preflight", daemon=True)
         self._thread.start()
@@ -218,27 +220,87 @@ class PhonePreflight:
     def submit(self, request: str, rows: tuple[str, ...]) -> None:
         if self._stopping.is_set() or not self._thread.is_alive():
             raise RuntimeError("phone preflight is not accepting checks")
-        self._requests.put_nowait((request, rows))
+        try:
+            self._requests.put_nowait((request, rows))
+        except queue.Full as error:
+            # A full queue is a caller-visible backpressure result.  It must
+            # not turn into an unhandled queue.Full traceback on the UI thread.
+            raise RuntimeError("phone preflight queue is full") from error
 
     def request_close(self) -> None:
-        if not self._stopping.is_set():
+        # This method can be called by both the normal close path and the
+        # emergency tray-exit path.  Make it idempotent and avoid spinning on
+        # a full queue after the worker has already terminated.
+        with self._request_lock:
+            if self._stopping.is_set():
+                return
             self._stopping.set()
+            if not self._thread.is_alive():
+                return
             # Closing must remain reliable even when two checks are queued
             # while the worker is still inside a slow check.  Once stopping is
-            # set, queued checks are deliberately discarded.  Remove them
-            # until the sentinel has a slot instead of allowing queue.Full to
-            # escape and leaving the worker blocked forever in get().
+            # set, queued checks are deliberately discarded.  Drain the queue
+            # in one pass while preserving an already queued sentinel.  This
+            # matters when a second close request races with the first one or
+            # when a test/owner has already placed the sentinel while waiting.
+            saw_sentinel = False
             while True:
                 try:
-                    self._requests.put_nowait(None)
+                    item = self._requests.get_nowait()
+                except queue.Empty:
                     break
-                except queue.Full:
+                if item is None:
+                    saw_sentinel = True
+            if saw_sentinel:
+                # The drain removed the already queued sentinel along with
+                # stale work.  Put exactly one sentinel back so the worker is
+                # still released even when this close call raced its owner.
+                while True:
                     try:
-                        self._requests.get_nowait()
-                    except queue.Empty:
-                        # The worker consumed an item between the failed put
-                        # and this get.  Retry the sentinel immediately.
+                        self._requests.put_nowait(None)
+                    except queue.Full:
+                        try:
+                            item = self._requests.get_nowait()
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            # We removed another owner's sentinel while
+                            # making room.  Reinsert it before returning.
+                            continue
                         continue
+                    else:
+                        break
+                self._sentinel_enqueued = True
+                return
+            # The worker may be in get() or may consume a stale item between
+            # the drain and this put.  The queue is now empty in the normal
+            # path, so this insertion cannot expose queue.Full to the UI.
+            try:
+                self._requests.put_nowait(None)
+            except queue.Full:
+                # A foreign producer filled the queue after the drain.  Keep
+                # retrying only after dropping its stale work item, and never
+                # remove a sentinel that another owner has already queued.
+                while True:
+                    try:
+                        item = self._requests.get_nowait()
+                    except queue.Empty:
+                        try:
+                            self._requests.put_nowait(None)
+                        except queue.Full:
+                            continue
+                        self._sentinel_enqueued = True
+                        return
+                    if item is None:
+                        self._sentinel_enqueued = True
+                        return
+                    try:
+                        self._requests.put_nowait(None)
+                    except queue.Full:
+                        continue
+                    self._sentinel_enqueued = True
+                    return
+            self._sentinel_enqueued = True
 
     def stop_status(self) -> str:
         if self._thread.is_alive():
@@ -247,19 +309,40 @@ class PhonePreflight:
 
     def _run(self) -> None:
         check = PhoneRouteCheck()
-        with asyncio.Runner() as runner:
-            while (item := self._requests.get()) is not None:
-                if self._stopping.is_set():
-                    continue
-                request, rows = item
-                results = {}
-                for row in rows:
-                    if self._stopping.is_set():
-                        break
+        confirmed = False
+        try:
+            with asyncio.Runner() as runner:
+                try:
+                    while (item := self._requests.get()) is not None:
+                        if self._stopping.is_set():
+                            continue
+                        request, rows = item
+                        results = {}
+                        for row in rows:
+                            if self._stopping.is_set():
+                                break
+                            try:
+                                results[row] = runner.run(check.check(row[-1]))
+                            except asyncio.CancelledError:
+                                results[row] = "本机检查已取消。"
+                            except Exception:
+                                results[row] = "本机检查失败。请重试。"
+                        try:
+                            self._results.put((request, results))
+                        except BaseException:  # noqa: BLE001 - close the worker even if the UI sink is gone
+                            # The result sink may be torn down during full
+                            # exit.  Losing a late preflight result is safer
+                            # than abandoning the server close and leaving the
+                            # worker marked pending forever.
+                            continue
+                finally:
                     try:
-                        results[row] = runner.run(check.check(row[-1]))
-                    except Exception:
-                        results[row] = "本机检查失败。请重试。"
-                self._results.put((request, results))
-            confirmed = runner.run(check.close())
-        self._cleanup_confirmed = confirmed
+                        confirmed = bool(runner.run(check.close()))
+                    except BaseException:
+                        # Cleanup must always settle to an explicit
+                        # unconfirmed state even if a result sink, queue, or
+                        # third-party close implementation raises outside the
+                        # normal Exception hierarchy.
+                        confirmed = False
+        finally:
+            self._cleanup_confirmed = confirmed

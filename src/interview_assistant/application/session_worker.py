@@ -38,6 +38,7 @@ from ..pipeline.question_assembler import (
     RawAsrSegment,
     join_question_fragments,
 )
+from ..pipeline.turns import EndpointPolicy, SupplementPolicy
 from ..session.conversation import ConversationCoordinator
 from ..session.speaker_transcripts import (
     MAX_JOIN_WAIT_NS,
@@ -106,7 +107,9 @@ class SessionWorker:
                  clock: Callable[[], int] = monotonic_ns, retry_answers: bool = True,
                  candidate_context_enabled: bool = True, candidate_muted: bool = False,
                  candidate_mute_requested: Callable[[], bool] | None = None,
-                 read_final_delay_ms: Callable[[], int] = lambda: 500,
+                 read_final_delay_ms: Callable[[], int] | None = None,
+                 endpoint_policy: EndpointPolicy | None = None,
+                 supplement_policy: SupplementPolicy | None = None,
                  read_answer_preferences: Callable[[], AnswerExpressionPreferences] | None = None,
                  capacity: CapacityProfile = CAPACITY_PROFILES["standard"],
                  summarize_earlier_speech: bool = True,
@@ -117,7 +120,11 @@ class SessionWorker:
         self._candidate_muted = candidate_muted
         self._candidate_mute_requested = candidate_mute_requested
         self._read_answer_preferences = read_answer_preferences
-        self._read_final_delay_ms = read_final_delay_ms
+        self.endpoint_policy = endpoint_policy or EndpointPolicy()
+        self.supplement_policy = supplement_policy or SupplementPolicy()
+        self._read_final_delay_ms = (read_final_delay_ms
+                                     if read_final_delay_ms is not None
+                                     else lambda: self.endpoint_policy.auto_submit_wait_ms)
         self._summarize_earlier_speech = summarize_earlier_speech
         self.capacity = capacity
         self.memory = InMemorySessionStore(max_transcript_bytes=capacity.transcript_bytes,
@@ -137,7 +144,8 @@ class SessionWorker:
         # request factory was called.
         self._oral_course = bool(getattr(requests, "_oral_course", False))
         self._oral_boundary = course.OralBoundary() if self._oral_course else None
-        self._course_turn = VoiceBoundary(self._retire_after_cleanup_failure)
+        self._course_turn = VoiceBoundary(self._retire_after_cleanup_failure,
+                                          supplement_policy=self.supplement_policy)
         self._course_review: _CourseReview | None = None
         # A zero-duration teacher turn can share its onset with a reply that
         # already justified a split. Do not spend that reply on the next turn.
@@ -145,7 +153,8 @@ class SessionWorker:
         if self._oral_boundary is not None:
             self.conversation._oral_boundary = self._oral_boundary
         self.assembler = QuestionAssembler(AssemblyScope(
-            self.scope.project_id, self.scope.pack_epoch, self.scope.session_id))
+            self.scope.project_id, self.scope.pack_epoch, self.scope.session_id),
+            supplement_policy=self.supplement_policy)
         self.answers = SessionAnswers(provider, self.memory, self.conversation, self.scope,
                                       on_delta=self._delta, on_result=self._result,
                                       on_retry=self._retry, on_dispatch=self._answer_dispatched,
@@ -832,7 +841,10 @@ class SessionWorker:
             self.discard_interviewer_input()
 
     def _voice_deadline(self, record: ConfirmedTranscript) -> int:
-        return record.received_ns + self._read_final_delay_ms() * 1_000_000
+        delay = self._read_final_delay_ms()
+        if type(delay) is not int or delay < 0:
+            delay = self.endpoint_policy.auto_submit_wait_ms
+        return record.received_ns + delay * 1_000_000
 
     def _voice_trigger(self, records):
         if self._oral_course and len(records) > 1:
@@ -1202,7 +1214,8 @@ class SessionWorker:
             else:
                 # The permanent assembler already saw the sources. Allocate the
                 # new identity in a clean preview without rewinding its dedupe floor.
-                preview = QuestionAssembler(self.assembler.scope)
+                preview = QuestionAssembler(self.assembler.scope,
+                                            supplement_policy=self.supplement_policy)
                 for item in ordered:
                     preview.ingest(self._segment(item), merge_active=False)
                 logical = preview.preview_submission(merge_active=False)
@@ -1244,11 +1257,20 @@ class SessionWorker:
         if not self._accepts_work():
             return False
         try:
+            effective_merge = merge
             for record in sorted(records, key=lambda item: (item.start_ns, item.end_ns)):
                 segment = self._segment(record)
+                # A reconnect/audio-gap is a hard acoustic boundary.  The
+                # shared supplement policy may otherwise turn an explicit
+                # ``merge=False`` into ``True`` for a short inter-utterance
+                # interval, folding the first post-recovery question into the
+                # last pre-gap question.  Keep the first recovered source
+                # independent, then clear the fence after this submission.
+                requested_merge = False if self._interviewer_source_gap else effective_merge
+                effective_merge = self.assembler.resolve_merge_active(segment, requested_merge)
                 self.assembler.ingest(segment, received_at_ms=record.received_ns // 1_000_000,
-                                      merge_active=merge)
-            logical = self.assembler.preview_submission(merge_active=merge)
+                                      merge_active=effective_merge)
+            logical = self.assembler.preview_submission(merge_active=effective_merge)
             if logical is None or not self._accepts_work():
                 return False
             invalidated_answer_id = self._store_question(logical)

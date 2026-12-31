@@ -855,6 +855,7 @@ class AnswerLibrary:
         semantic_index_path: Path | None = None,
         semantic_model_path: Path | None = None,
         manifest_snapshot: dict[str, object] | None = None,
+        pack_epoch: str = "",
     ) -> None:
         self.path = path
         self._cached_signature: tuple[int, ...] | None = None
@@ -865,6 +866,8 @@ class AnswerLibrary:
         self.semantic_index_path = semantic_index_path
         self.semantic_model_path = semantic_model_path
         self._semantic: SemanticOnnxIndex | None = None
+        self._pack_epoch = str(pack_epoch or "").strip().lower()
+        self._material_fingerprint = ""
         self._fixed_catalog_signature: tuple[int, ...] | None = None
         self._fixed_catalog_cache: FixedAnswerCatalog | None = None
         self._manifest_cache_signature: tuple[int, ...] | None = None
@@ -872,6 +875,35 @@ class AnswerLibrary:
         self._manifest_from_registry = manifest_snapshot is not None
         self._snapshot_frozen = False
         self._frozen_asset_hashes: dict[str, str] = {}
+
+    @property
+    def pack_epoch(self) -> str:
+        """Generation of the pack currently bound to this library."""
+        return self._pack_epoch
+
+    @property
+    def material_fingerprint(self) -> str:
+        """Full pack fingerprint captured by the registry activation fence."""
+        return self._material_fingerprint
+
+    def bind_pack_generation(self, pack_epoch: str, *, material_fingerprint: str = "") -> bool:
+        """Bind the library and optional semantic layer to one pack epoch.
+
+        Registry preparation calls this after computing the candidate epoch
+        and before activation.  A reused library therefore cannot retain a
+        failed semantic load from an older material generation.
+        """
+        generation = str(pack_epoch or "").strip().lower()
+        changed = generation != self._pack_epoch
+        if self._snapshot_frozen and changed:
+            raise RuntimeError("cannot change the generation of a frozen answer library")
+        self._pack_epoch = generation
+        if material_fingerprint:
+            self._material_fingerprint = str(material_fingerprint).strip().lower()
+        semantic = self._semantic
+        if semantic is not None:
+            semantic.bind_generation(generation)
+        return changed
 
     def freeze_snapshot(self) -> None:
         """Pin validated pack-owned inputs for one activated session.
@@ -986,6 +1018,7 @@ class AnswerLibrary:
         self._semantic = SemanticOnnxIndex(
             self.semantic_index_path,
             self.semantic_model_path,
+            pack_epoch=self._pack_epoch,
         )
         return self._semantic
 
@@ -1147,6 +1180,17 @@ class AnswerLibrary:
             raise RuntimeError("资料包隔离校验失败：语义索引元数据格式无效。")
         if str(metadata.get("project_id", "")).strip() != project_id:
             raise ForeignSemanticIndex(metadata.get("project_id"), self.semantic_index_path.name)
+        declared_epoch = str(manifest.get("pack_epoch", "")).strip().lower()
+        index_epoch = str(metadata.get("pack_epoch", "")).strip().lower()
+        # ``pack_epoch`` was added after some indexed packs had already been
+        # generated.  The field is deliberately optional for those legacy
+        # indexes because putting the derived epoch into the NPZ metadata can
+        # create a self-referential hash cycle.  When both sides declare an
+        # epoch, however, validate it strictly so a copied index cannot pass
+        # as the current pack.
+        if declared_epoch and index_epoch:
+            if not re.fullmatch(r"[0-9a-f]{64}", index_epoch) or declared_epoch != index_epoch:
+                raise RuntimeError("资料包隔离校验失败：语义索引 pack_epoch 与当前资料包不一致。")
         answer_hash = str(info.get("answer_library_sha256", "")).strip().lower()
         if semantic_answer_library_sha256(metadata) != answer_hash:
             raise RuntimeError("资料包隔离校验失败：语义索引未绑定当前答案库。")
@@ -1229,6 +1273,8 @@ class AnswerLibrary:
             "semantic_model_present": bool(model_hash),
             "semantic_index_sha256": str(isolation["semantic_index_sha256"]),
             "semantic_model_sha256": model_hash,
+            "pack_epoch": self._pack_epoch,
+            "material_fingerprint": self._material_fingerprint,
             "semantic_index_record_count": int(
                 (manifest.get("semantic_index") or {}).get("record_count", 0)
                 if isinstance(manifest.get("semantic_index"), dict)

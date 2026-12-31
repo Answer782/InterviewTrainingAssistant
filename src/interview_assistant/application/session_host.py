@@ -26,6 +26,11 @@ from ..answer.deepseek_provider import (
     DeepSeekAnswerProvider,
     DeepSeekProviderUnavailable,
 )
+from ..answer.project_routing import (
+    ProjectRouteSnapshot,
+    project_route_snapshot,
+    settings_for_project_route,
+)
 from ..answer.markdown import render_answer_blocks
 from ..answer.service_profile import bound_screenshot_profile, is_official_flash
 from ..answer.tagged_stream import has_readable_text
@@ -36,6 +41,7 @@ from ..domain import AnswerSection, ImageAttachment
 from ..knowledge.passage_retriever import prepared_passage_retriever
 from ..knowledge.project_registry import ForeignSemanticIndex, ProjectPackRegistry
 from ..paths import RuntimePaths
+from ..pipeline import EndpointPolicy, SupplementPolicy
 from ..screen_capture.backends import GdiPrimaryScreenBackend
 from ..screen_capture.contracts import ScreenCaptureError, ScreenPreview
 from ..screen_capture.windows import WINDOW_CAPTURE_ERRORS, capture_window
@@ -61,6 +67,7 @@ from ..web.session_phone_server import (
 )
 from .local_capacity import CAPACITY_PROFILES, profile_for
 from .process_lifecycle import (
+    CleanupReceipt,
     WorkerCleanupError,
     WorkerCleanupFailure,
     WorkerStopStage,
@@ -111,6 +118,8 @@ _PHONE_PROBE_ADDRESS_SECONDS = 2.25
 _PHONE_PROBE_TOTAL_SECONDS = 6.0
 _PHONE_ROTATION_PREPARE_SECONDS = 15.0
 _STANDBY_RECHECK_SECONDS = 2.5
+_COMMAND_QUEUE_LIMIT = 8
+_COMMAND_QUEUE_TERMINAL = frozenset(("STOP", "EXIT"))
 _AUDIO_STARTUP_DETAILS = {
     AudioStartupStage.DEVICES_SELECTED: "已选定音频设备，正在准备云识别",
     AudioStartupStage.CAPTURE_BUFFERING: "采音设备已打开，云识别连接中",
@@ -128,6 +137,105 @@ class _PendingScreenshot:
     attachment: ImageAttachment = field(repr=False)
     preview: ScreenPreview | None = field(repr=False)
     source_kind: str = "primary"
+
+
+@dataclass(frozen=True)
+class _SessionCommandQueueEntry:
+    """One admitted desktop command and its stable FIFO sequence."""
+
+    payload: dict
+    sequence: int
+    priority: int
+    admission_status: str = "accepted"
+
+
+class _SessionCommandQueue:
+    """Bounded, priority-aware command admission for the worker IPC loop.
+
+    STOP and EXIT are terminal controls and always outrank ordinary controls.
+    A command kind already active or pending is coalesced, which prevents rapid
+    repeated clicks from applying the same operation twice.  The queue itself
+    is synchronous because all calls happen on the worker event-loop thread.
+    """
+
+    def __init__(self, limit=_COMMAND_QUEUE_LIMIT):
+        if type(limit) is not int or limit < 1:
+            raise ValueError("command queue limit must be a positive integer")
+        self.limit = limit
+        self._entries = []
+        self._sequence = 0
+
+    @staticmethod
+    def _command_key(payload):
+        command = payload.get("command") if isinstance(payload, dict) else None
+        if not isinstance(command, str):
+            return "<invalid>"
+        normalized = command.strip().upper()
+        return "<terminal>" if normalized in _COMMAND_QUEUE_TERMINAL else normalized
+
+    @classmethod
+    def _priority(cls, payload):
+        return 0 if cls._command_key(payload) == "<terminal>" else 10
+
+    @property
+    def depth(self):
+        return len(self._entries)
+
+    @property
+    def full(self):
+        return len(self._entries) >= self.limit
+
+    def _has_key(self, key, active_payload):
+        if active_payload is not None and self._command_key(active_payload) == key:
+            return True
+        return any(self._command_key(entry.payload) == key for entry in self._entries)
+
+    def admit(self, payload, *, active_payload=None):
+        """Return admission diagnostics and retain accepted payloads.
+
+        ``status`` is one of accepted, replaced, or rejected.  A replacement
+        returns the evicted entry so its requester can receive a deterministic
+        superseded receipt instead of waiting forever.
+        """
+        key = self._command_key(payload)
+        if self._has_key(key, active_payload):
+            return {"accepted": False, "status": "rejected", "error": "duplicate_command"}
+        priority = self._priority(payload)
+        replaced = None
+        if self.full:
+            # Evict the oldest lowest-priority item only when the incoming
+            # command has strictly higher priority.  Terminal controls can
+            # therefore get through a saturated queue without reordering peers.
+            victim_index = max(range(len(self._entries)),
+                               key=lambda index: (self._entries[index].priority,
+                                                  -self._entries[index].sequence))
+            victim = self._entries[victim_index]
+            if priority >= victim.priority:
+                return {"accepted": False, "status": "rejected", "error": "command_queue_full",
+                        "queue_depth": self.depth}
+            replaced = self._entries.pop(victim_index)
+        entry = _SessionCommandQueueEntry(payload, self._sequence, priority,
+                                          "replaced" if replaced is not None else "accepted")
+        self._sequence += 1
+        self._entries.append(entry)
+        result = {"accepted": True, "status": "accepted", "entry": entry,
+                  "queue_depth": self.depth}
+        if replaced is not None:
+            result["replaced"] = replaced
+            result["status"] = "replaced"
+        return result
+
+    def pop_next(self):
+        if not self._entries:
+            return None
+        index = min(range(len(self._entries)),
+                    key=lambda item: (self._entries[item].priority,
+                                      self._entries[item].sequence))
+        return self._entries.pop(index)
+
+    def snapshot(self):
+        return tuple(entry.payload.get("command") for entry in sorted(
+            self._entries, key=lambda item: (item.priority, item.sequence)))
 
 
 def _capture(factory, display_id="", *, window_id="", stop_requested, max_png_bytes=_MAX_SCREENSHOT_BYTES):
@@ -184,6 +292,34 @@ class _CaptureReleaseError(RuntimeError):
     retryable = True
 
 
+async def _close_audio_with_one_retry(audio) -> None:
+    """Retry a settled audio-owner failure once during worker teardown.
+
+    ``SessionAudio.close`` keeps an in-flight owner shielded and retires only
+    settled failed owners.  The worker previously called it once and exited,
+    so a transient source/ASR close failure never got its explicit retry.  A
+    second call is safe because confirmed lane owners are idempotent.  Do not
+    retry cancellation, and preserve both errors if the second attempt fails.
+    """
+    try:
+        await audio.close()
+    except asyncio.CancelledError:
+        raise
+    except Exception as first_error:
+        try:
+            await audio.close()
+        except asyncio.CancelledError:
+            raise
+        except Exception as second_error:
+            try:
+                second_error.add_note(
+                    "Initial audio close attempt: " + type(first_error).__name__
+                )
+            except Exception:
+                pass
+            raise second_error from first_error
+
+
 def _read_deepseek_key(store: DeepSeekKeyStore) -> str:
     key = store.read()
     if not key and store.last_error:
@@ -191,8 +327,15 @@ def _read_deepseek_key(store: DeepSeekKeyStore) -> str:
     return key
 
 
-def _make_session_answer_provider(settings, paths, **transport_options) -> DeepSeekAnswerProvider:
-    """Bind the selected routes without opening a connection or probing a standby."""
+def _make_session_answer_provider(settings, paths, *, route_snapshot: ProjectRouteSnapshot | None = None,
+                                  **transport_options) -> DeepSeekAnswerProvider:
+    """Bind one immutable scene route without opening a connection or probing a standby.
+
+    The caller freezes the route before creating the provider.  Keeping the
+    snapshot as an explicit argument prevents a later project/settings change
+    from mutating timeout policy or primary/standby selection of this scene.
+    """
+    route_snapshot = route_snapshot or project_route_snapshot(settings)
     text_profile = settings.answer_provider_profile
     backup_profile = settings.backup_answer_provider_profile
     screenshot_profile = bound_screenshot_profile(settings)
@@ -249,6 +392,13 @@ def _make_session_answer_provider(settings, paths, **transport_options) -> DeepS
         context_window_tokens=settings.deepseek_context_window_tokens,
         context_trigger_ratio=settings.deepseek_context_trigger_ratio,
         context_safety_tokens=settings.deepseek_context_safety_tokens,
+        answer_first_delta_timeout_seconds=route_snapshot.ordinary_first_delta_seconds,
+        answer_idle_timeout_seconds=route_snapshot.ordinary_idle_seconds,
+        thinking_first_delta_timeout_seconds=route_snapshot.thinking_first_delta_seconds,
+        thinking_idle_timeout_seconds=route_snapshot.thinking_idle_seconds,
+        screenshot_first_delta_timeout_seconds=route_snapshot.screenshot_first_delta_seconds,
+        screenshot_idle_timeout_seconds=route_snapshot.screenshot_idle_seconds,
+        route_snapshot_id=route_snapshot.route_snapshot_id,
         **profile_options,
     )
 
@@ -1462,10 +1612,18 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         stage = "START-ANSWER-CONTEXT"
         preparing("准备回答资料")
         effective_settings = course.effective_settings(prepared, settings)
+        # Freeze project routing and its timeout policy at scene creation.
+        # Subsequent settings/project edits belong to a later scene and must
+        # not rewrite this provider's primary, standby or screenshot route.
+        route_snapshot = project_route_snapshot(effective_settings, prepared.context.project_id)
+        effective_settings = settings_for_project_route(
+            effective_settings, prepared.context.project_id
+        )
         strategy_downgraded = False
         if settings.deepseek_external_enabled:
             host.provider = provider_factory() if provider_factory else _make_session_answer_provider(
                 effective_settings, paths,
+                route_snapshot=route_snapshot,
                 on_native_request_dispatch=host.usage.deepseek_dispatched,
                 usage_totals=host.usage.totals,
                 observe_answer_refusal=(partial(observe_answer_refusal_before_release, answer_failure_slot)
@@ -1479,7 +1637,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 except DeepSeekProviderUnavailable as error:
                     if error.code != "full_pack_capacity":
                         raise
-                    effective_settings = replace(settings, answer_material_strategy="broad")
+                    effective_settings = replace(effective_settings, answer_material_strategy="broad")
                     strategy_downgraded = True
                 if stop_event.is_set():
                     return
@@ -1503,6 +1661,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 requests.start_semantic_model()
         host.engine = SessionWorker(
             requests, host.provider, emit=host.emit, capacity=host.capacity,
+            endpoint_policy=EndpointPolicy.from_settings(settings),
+            supplement_policy=SupplementPolicy.from_settings(settings),
             retry_answers=settings.recovery_mode != "prompt_only",
             summarize_earlier_speech=settings.deepseek_spoken_summary_enabled,
             candidate_context_enabled=settings.effective_candidate_context_mode == "participate",
@@ -1651,7 +1811,8 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
 
     startup = asyncio.create_task(start_with_receipt())
     command = None
-    queued_command = None
+    active_command = None
+    command_queue = _SessionCommandQueue()
     phone_commands = set()
 
     def phone_command_done(task):
@@ -1681,7 +1842,36 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         host.send({"kind": "application_phone_reply", "session_id": session,
                    "request_id": request_id, "result": result})
 
-    async def deliver(payload):
+    command_receipt_names = {
+        "phone_connection", "phone_stop", "phone_rotate_tokens", "manual_question", "select_topic",
+        "set_interviewer_paused", "screenshot_capture", "screenshot_remove", "screenshot_clear",
+        "set_candidate_muted", "set_phone_reader_preferences", "screenshot_preview", "screenshot_submit_batch",
+    }
+
+    def send_command_receipt(payload, result, *, queue_status=None, queue_admission=None):
+        if stop_event.is_set():
+            return
+        name = payload.get("command")
+        receipt = {"kind": "command_result", "request_id": payload.get("request_id"),
+                   "command": name, **result}
+        if queue_status is not None:
+            receipt["queue_status"] = queue_status
+        if queue_admission is not None:
+            receipt["queue_admission"] = queue_admission
+        if name in command_receipt_names:
+            receipt["session_id"] = payload.get("session_id")
+        host.send(receipt)
+
+    def report_admission(payload, admission):
+        """Reply synchronously for commands which cannot be applied."""
+        if admission.get("accepted"):
+            return
+        result = {"accepted": False, "error": admission.get("error", "command_rejected"),
+                  "queue_depth": admission.get("queue_depth", command_queue.depth)}
+        send_command_receipt(payload, result, queue_status=admission.get("status", "rejected"))
+
+    async def deliver(entry):
+        payload = entry.payload
         try:
             if payload.get("command") in ("phone_rotate_tokens", "screenshot_capture",
                                          "set_interviewer_paused", "set_candidate_muted"):
@@ -1701,15 +1891,12 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                 host.error("SESSION-COMMAND", error, fatal=False)
             result = {"accepted": False, "error": "SESSION-COMMAND"}
         if not stop_event.is_set():
-            name = payload.get("command")
-            receipt = {"kind": "command_result", "request_id": payload.get("request_id"),
-                       "command": name, **result}
-            if name in ("phone_connection", "phone_stop", "phone_rotate_tokens", "manual_question", "select_topic",
-                        "set_interviewer_paused", "screenshot_capture", "screenshot_remove", "screenshot_clear",
-                        "set_candidate_muted",
-                        "set_phone_reader_preferences", "screenshot_preview", "screenshot_submit_batch"):
-                receipt["session_id"] = payload.get("session_id")
-            host.send(receipt)
+            # Admission and execution are distinct diagnostics.  The former
+            # records whether a click entered the queue, while applied means
+            # that its owner finished and produced the usual result payload.
+            result = {**result, "queue_depth": command_queue.depth}
+            send_command_receipt(payload, result, queue_status="applied",
+                                 queue_admission=entry.admission_status)
 
     stage = "SESSION-START"
     try:
@@ -1727,10 +1914,16 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
             if command is not None and command.done():
                 await command
                 command = None
-            if command is None and queued_command is not None:
-                command = asyncio.create_task(deliver(queued_command))
-                queued_command = None
-            if queued_command is None and (application_phone or command is None):
+                active_command = None
+            if command is None:
+                next_entry = command_queue.pop_next()
+                if next_entry is not None:
+                    active_command = next_entry
+                    command = asyncio.create_task(deliver(next_entry))
+            # Keep draining a bounded burst while a long-running command is
+            # active.  This is the path that avoids the former single-slot
+            # overwrite when a user clicks several controls quickly.
+            if application_phone or command is not None or command_queue.depth < command_queue.limit:
                 for _ in range(16):
                     try:
                         if not connection.poll():
@@ -1742,12 +1935,18 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
                         host.disconnected = True
                         break
                     if isinstance(payload, dict) and payload.get("kind") == "command":
-                        # One control at a time, while the owner still observes fatal input tasks.
-                        if command is None:
-                            command = asyncio.create_task(deliver(payload))
-                        else:
-                            queued_command = payload
-                        break
+                        admission = command_queue.admit(
+                            payload, active_payload=active_command.payload if active_command else None)
+                        replaced = admission.get("replaced")
+                        if replaced is not None:
+                            send_command_receipt(
+                                replaced.payload,
+                                {"accepted": False, "error": "command_replaced",
+                                 "replaced_by_request_id": payload.get("request_id"),
+                                 "queue_depth": command_queue.depth},
+                                queue_status="replaced")
+                        report_admission(payload, admission)
+                        continue
                     if (application_phone and isinstance(payload, dict)
                             and payload.get("kind") == "application_phone_request" and len(phone_commands) < 8):
                         task = asyncio.create_task(deliver_phone_request(payload))
@@ -1792,16 +1991,43 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         if commands:
             operations.append(track_cleanup(WorkerStopStage.COMMANDS, asyncio.gather(*commands, return_exceptions=True)))
         closes = {}
-        if not application_phone:
-            closes[WorkerCleanupFailure.PHONE] = asyncio.create_task(host._stop_phone(closing_session=True))
-        if host._capture_task is not None:
-            closes[WorkerCleanupFailure.CAPTURE] = asyncio.create_task(host._close_capture())
-        if host.audio is not None:
-            closes[WorkerCleanupFailure.AUDIO] = asyncio.create_task(host.audio.close())
-        if host.engine is not None:
-            closes[WorkerCleanupFailure.ANSWER] = asyncio.create_task(host._close_answers())
+        cleanup_receipts = []
 
-        close_semantic = (asyncio.create_task(semantic_requests.close_semantic_model())
+        async def close_owner(owner: str, operation):
+            """Close one retained owner and return a bounded diagnostic receipt.
+
+            The caller still receives a normal task result, so close-stage
+            classification no longer depends on interpreting an arbitrary
+            exception returned by ``gather``.  The first failure is retained in
+            the receipt and later cleanup stages remain independent.
+            """
+            try:
+                await operation
+            except asyncio.CancelledError:
+                return CleanupReceipt(owner=owner, confirmed=False, drained=False,
+                                      stopped=False, error_code="CLEANUP-CANCELLED",
+                                      first_failure="CLEANUP-CANCELLED")
+            except Exception as error:
+                code = str(getattr(error, "code", "") or "CLEANUP-FAILED")[:128]
+                return CleanupReceipt(owner=owner, confirmed=False, drained=False,
+                                      stopped=True, error_code=code, first_failure=code)
+            return CleanupReceipt(owner=owner, confirmed=True, drained=True, stopped=True)
+
+        if not application_phone:
+            closes[WorkerCleanupFailure.PHONE] = asyncio.create_task(
+                close_owner("phone", host._stop_phone(closing_session=True)))
+        if host._capture_task is not None:
+            closes[WorkerCleanupFailure.CAPTURE] = asyncio.create_task(
+                close_owner("capture", host._close_capture()))
+        if host.audio is not None:
+            closes[WorkerCleanupFailure.AUDIO] = asyncio.create_task(close_owner(
+                "audio", _close_audio_with_one_retry(host.audio)))
+        if host.engine is not None:
+            closes[WorkerCleanupFailure.ANSWER] = asyncio.create_task(
+                close_owner("answer", host._close_answers()))
+
+        close_semantic = (asyncio.create_task(close_owner(
+                              "semantic", semantic_requests.close_semantic_model()))
                           if semantic_requests is not None else None)
         if close_semantic is not None:
             operations.append(track_cleanup(WorkerStopStage.SEMANTIC, close_semantic))
@@ -1809,26 +2035,33 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         mark_cleanup(complete=WorkerStopStage.PREPARING)
         await asyncio.gather(*operations, return_exceptions=True)
         failures = WorkerCleanupFailure(0)
-        if close_semantic is not None and (close_semantic.cancelled() or close_semantic.exception() is not None):
-            failures |= WorkerCleanupFailure.ANSWER
+        if close_semantic is not None:
+            semantic_receipt = close_semantic.result() if not close_semantic.cancelled() else CleanupReceipt(
+                owner="semantic", error_code="CLEANUP-CANCELLED", first_failure="CLEANUP-CANCELLED")
+            cleanup_receipts.append(semantic_receipt)
+            if not semantic_receipt.confirmed:
+                failures |= WorkerCleanupFailure.ANSWER
         for step, task in closes.items():
-            error = asyncio.CancelledError() if task.cancelled() else task.exception()
-            if error is not None:
+            receipt = (task.result() if not task.cancelled() else CleanupReceipt(
+                owner=step.name.lower(), error_code="CLEANUP-CANCELLED",
+                first_failure="CLEANUP-CANCELLED"))
+            cleanup_receipts.append(receipt)
+            if not receipt.confirmed:
                 failures |= step
                 if not stop_event.is_set():
-                    host.error("SESSION-CLOSE", error, fatal=False)
+                    host.error("SESSION-CLOSE", RuntimeError(receipt.error_code or "CLEANUP-FAILED"), fatal=False)
         # The answer owner closes the shared provider. Retry only after that
         # owner has exited, or when startup never constructed it.
         if host.provider is not None and (host.engine is None or failures & WorkerCleanupFailure.ANSWER):
             mark_cleanup(begin=WorkerStopStage.PROVIDER)
-            try:
-                await host.provider.aclose()
-            except (Exception, asyncio.CancelledError) as error:
+            provider_receipt = await close_owner("provider", host.provider.aclose())
+            cleanup_receipts.append(provider_receipt)
+            if not provider_receipt.confirmed:
                 failures |= WorkerCleanupFailure.PROVIDER
                 if not stop_event.is_set():
-                    host.error("SESSION-CLOSE", error, fatal=False)
-            finally:
-                mark_cleanup(complete=WorkerStopStage.PROVIDER)
+                    host.error("SESSION-CLOSE", RuntimeError(
+                        provider_receipt.error_code or "CLEANUP-FAILED"), fatal=False)
+            mark_cleanup(complete=WorkerStopStage.PROVIDER)
         mark_cleanup(begin=WorkerStopStage.TEARDOWN)
         pulse.cancel()
         await asyncio.gather(pulse, stop_watch, return_exceptions=True)
@@ -1858,6 +2091,7 @@ async def _run_session(stop_event, connection, paths, settings, *, pack_factory=
         if failures or startup_error is not None:
             raise WorkerCleanupError(
                 failures, startup_failure=stage if startup_error is not None else None,
+                cleanup_receipts=tuple(cleanup_receipts),
             ) from (startup_error if startup_error is not None else outbox.failure)
     if outbox.failure is not None:
         raise outbox.failure

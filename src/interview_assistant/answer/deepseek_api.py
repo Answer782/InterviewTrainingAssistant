@@ -1149,6 +1149,7 @@ class DeepSeekApiClient:
         purpose: str = "stream",
         usage_kind: str | None = None,
         first_content_timeout_seconds: float | None = None,
+        idle_timeout_seconds: float | None = None,
         use_first_content_read_timeout: bool = False,
         sse_response_limit_bytes: int = MAX_SSE_RESPONSE_BYTES,
         before_request_dispatch: Callable[[], object] | None = None,
@@ -1169,6 +1170,7 @@ class DeepSeekApiClient:
         # existing first-content and idle deadlines observe that event.
         has_body = event_has_body if event_has_body is not None else _has_body_content
         first_content_timeout_seconds = _validated_first_content_timeout(first_content_timeout_seconds)
+        idle_timeout_seconds = _validated_idle_timeout(idle_timeout_seconds)
         key = self._validated_key()
         lease_owner = self._lease_owner(owner_id, purpose=purpose)
         client, lease_owner, _admission = await self._acquire_client(
@@ -1270,7 +1272,10 @@ class DeepSeekApiClient:
         emitted = False
         done = False
         first_content = False
-        budget = _ResponseBudget(first_content_timeout_seconds=first_content_timeout_seconds)
+        budget = _ResponseBudget(
+            first_content_timeout_seconds=first_content_timeout_seconds,
+            idle_timeout_seconds=idle_timeout_seconds,
+        )
         task_affine = _task_affine_transport(client)
         response_handle: _ManagedResponse | None = None
         lines: AsyncIterator[str] | None = None
@@ -3283,6 +3288,14 @@ def _validated_first_content_timeout(value: float | None) -> float:
     return timeout
 
 
+def _validated_idle_timeout(value: float | None) -> float:
+    """Validate the useful-body idle deadline before a transport owner starts."""
+    timeout = IDLE_TIMEOUT_SECONDS if value is None else float(value)
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("流式空闲期限必须是有限正数。")
+    return timeout
+
+
 class _ResponseBudget:
     """Absolute request and useful-body deadlines; heartbeats do not renew them."""
 
@@ -3291,18 +3304,31 @@ class _ResponseBudget:
         deadline: float | None = None,
         *,
         first_content_timeout_seconds: float | None = None,
+        idle_timeout_seconds: float | None = None,
     ) -> None:
         now = monotonic()
         self.deadline = now + MAX_REQUEST_LIFETIME_SECONDS if deadline is None else deadline
-        timeout = _validated_first_content_timeout(first_content_timeout_seconds)
-        self.progress_deadline = now + timeout
+        self.first_content_timeout_seconds = _validated_first_content_timeout(first_content_timeout_seconds)
+        self.idle_timeout_seconds = _validated_idle_timeout(idle_timeout_seconds)
+        # The first-content clock starts at the actual HTTP dispatch boundary,
+        # after the admission/dispatch gate.  Before that point no response
+        # deadline has been consumed by local queueing or preparation work.
+        self.progress_deadline = math.inf
+        self.dispatch_started = False
         self.has_content = False
         self.terminal_drain = False
         self.read_cancelled: Callable[[], bool] | None = None
 
     def content_received(self) -> None:
         self.has_content = True
-        self.progress_deadline = monotonic() + IDLE_TIMEOUT_SECONDS
+        self.progress_deadline = monotonic() + self.idle_timeout_seconds
+
+    def start_dispatch(self) -> None:
+        """Anchor the first-content deadline at the native HTTP boundary."""
+        if self.dispatch_started:
+            return
+        self.dispatch_started = True
+        self.progress_deadline = monotonic() + self.first_content_timeout_seconds
 
     def begin_terminal_drain(self) -> None:
         # A delimited DONE was checked against the progress deadline on read.
@@ -3315,10 +3341,14 @@ class _ResponseBudget:
         # cancellation. Do not let a retired lane start its next network wait.
         if self.read_cancelled is not None and self.read_cancelled():
             raise asyncio.CancelledError
-        deadline, code = min(
-            (self.deadline, 'request_timeout'),
-            (self.progress_deadline, 'read_timeout' if self.has_content else 'first_content_timeout'),
-        )
+        progress = self.progress_deadline
+        code = 'read_timeout' if self.has_content else 'first_content_timeout'
+        # A caller may inspect a budget before dispatch while constructing a
+        # request. Keep that observation bounded by the total lifetime without
+        # falsely consuming the first-content budget.
+        if not self.dispatch_started:
+            progress = math.inf
+        deadline, code = min((self.deadline, 'request_timeout'), (progress, code))
         remaining = deadline - monotonic()
         if remaining <= 0:
             raise _deadline_error(code)
@@ -3351,6 +3381,9 @@ async def _enter_response(
     request_extensions: dict[str, object] | None = None,
     on_native_request_dispatch: Callable[[], object] | None = None,
 ) -> _ManagedResponse:
+    # The dispatch gate has already completed. Start the response budget only
+    # now, immediately before HTTPX opens the native request.
+    budget.start_dispatch()
     remaining, code = budget.remaining()
     task_affine = _task_affine_transport(client)
     extensions = dict(request_extensions or {})

@@ -239,18 +239,26 @@ def missing_reading_annotations(text: str, *, proximity: int = 160) -> tuple[str
             note_owners.add(min(candidates)[1])
 
     missing: list[str] = []
-    annotated_sources: set[str] = set()
+    # Deduplicate by the parsed TeX body rather than the source delimiter.
+    # Thus ``$x=1$`` and ``\\(x=1\\)`` share one pronunciation note, while
+    # different internal whitespace or TeX environments remain distinct.
+    # A note may occur beside any occurrence of a repeated complete formula.
+    # Compute the covered TeX bodies before walking in source order so a later
+    # equivalent occurrence can satisfy an earlier one without forcing the
+    # model to repeat the same pronunciation.
+    annotated_tex = {
+        occurrences[index][2].tex
+        for index in note_owners
+    }
     for index, (_start, _end, part) in enumerate(occurrences):
         # The course prompt permits repeating the same complete formula in one
         # answer without repeating its pronunciation.  Once the first
         # occurrence is annotated, later identical occurrences are covered by
         # that rule.  A note near one formula must not silently cover a
         # different formula.
-        if part.source in annotated_sources:
+        if part.tex in annotated_tex:
             continue
-        if index in note_owners:
-            annotated_sources.add(part.source)
-        else:
+        if part.tex not in annotated_tex:
             missing.append(part.source)
 
     # split_math intentionally caps work at MAX_FORMULAS.  If the unparsed

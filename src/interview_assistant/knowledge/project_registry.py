@@ -304,11 +304,21 @@ class ProjectPackRegistry:
             )
         return project_id
 
-    def prepare_current(self, project_id: str):
-        """Keep the original strict prepare owner behind current admission."""
-        prepared = self.prepare(self.require_current(project_id))
+    def prepare_current(self, project_id: str, *, check_cancelled: Callable[[], None] | None = None):
+        """Keep the original strict prepare owner behind current admission.
+
+        Preparation is normally synchronous, but the index worker may be
+        cancelled while a large pack is being fingerprinted.  Carry the
+        worker's callback through both sides of the generation fence so a
+        cancelled scene does not wait for the entire pack hash to finish.
+        """
+        if check_cancelled is not None:
+            check_cancelled()
+        prepared = self.prepare(self.require_current(project_id), check_cancelled=check_cancelled)
         # A valid immutable directory can cease to be the selected one while
         # the library or native encoder loads. Recheck the portable pointer.
+        if check_cancelled is not None:
+            check_cancelled()
         if self._selection_changed(project_id):
             raise PackRegistryError("资料版本在准备期间已切换，请重新准备。")
         return prepared
@@ -388,7 +398,10 @@ class ProjectPackRegistry:
         except (OSError, UnicodeError, ValueError, TypeError, OverflowError, RecursionError) as exc:
             raise PackRegistryError(f'项目 {project_id} 注册验证失败：{type(exc).__name__}') from exc
 
-    def prepare(self, project_id, *, publication=False):
+    def prepare(
+        self, project_id, *, publication=False,
+        check_cancelled: Callable[[], None] | None = None,
+    ):
         """Return one immutable, fully verified pack generation.
 
         A pack is made from several separately-authored files.  Checking each
@@ -404,10 +417,14 @@ class ProjectPackRegistry:
         if version:
             from .material_versions import prepare_version
 
-            return prepare_version(self.paths, project_id, version)
+            return prepare_version(self.paths, project_id, version, check_cancelled=check_cancelled)
         for _attempt in range(3):
-            before = self._project_material_fingerprint(project_id)
-            prepared = self._prepare_once(project_id, publication=publication)
+            if check_cancelled is not None:
+                check_cancelled()
+            before = self._project_material_fingerprint(project_id, check_cancelled=check_cancelled)
+            prepared = self._prepare_once(
+                project_id, publication=publication, check_cancelled=check_cancelled,
+            )
             # ``AnswerLibrary`` normally follows authoring-file mtime changes.
             # The active session instead owns the exact entries/manifest it
             # passed validation, so later replacement cannot change a live
@@ -415,9 +432,14 @@ class ProjectPackRegistry:
             freeze = getattr(prepared.answer_library, 'freeze_snapshot', None)
             if callable(freeze):
                 freeze()
-            after = self._project_material_fingerprint(project_id)
+            if check_cancelled is not None:
+                check_cancelled()
+            after = self._project_material_fingerprint(project_id, check_cancelled=check_cancelled)
             if before == after:
                 if isinstance(prepared, PreparedProjectPack):
+                    bind_generation = getattr(prepared.answer_library, 'bind_pack_generation', None)
+                    if callable(bind_generation):
+                        bind_generation(prepared.pack_epoch, material_fingerprint=after)
                     return replace(
                         prepared,
                         material_fingerprint=after,
@@ -594,12 +616,19 @@ class ProjectPackRegistry:
             raise PackRegistryError('资料包在备份验证期间发生变化，请重新预览。')
         return file_digests
 
-    def _prepare_once(self, project_id, *, publication=False, load_semantic_model=True):
+    def _prepare_once(
+        self, project_id, *, publication=False, load_semantic_model=True,
+        check_cancelled: Callable[[], None] | None = None,
+    ):
         """Read and verify once; caller supplies the generation fence."""
+        if check_cancelled is not None:
+            check_cancelled()
         from .answer_library import AnswerLibrary
         from .context_pack import ContextPackIsolationError, load_context_pack
 
         descriptor, manifest = self._read_descriptor(project_id, publication=publication)
+        if check_cancelled is not None:
+            check_cancelled()
         strict = descriptor is not None
         model_relative = Path('semantic/bge-small-zh-v1.5/onnx/model.onnx')
         model_path = self.paths.models / model_relative
@@ -611,7 +640,8 @@ class ProjectPackRegistry:
         library = AnswerLibrary(self.paths.project_answer_library_file(project_id),
                                 semantic_index_path=self.paths.project_root(project_id) / 'knowledge' / 'semantic_index.npz',
                                 semantic_model_path=model_path,
-                                manifest_snapshot=manifest)
+                                manifest_snapshot=manifest,
+                                pack_epoch=str((manifest or {}).get('pack_epoch', '')))
         try:
             identity = library.require_project_isolation(project_id, strict_required=strict)
         except PackRegistryError:
@@ -630,6 +660,8 @@ class ProjectPackRegistry:
             # boundary as library rejection. Direct loader callers retain their
             # original error; handoff keeps the exact cause and failure status.
             raise PackRegistryError(str(exc)) from exc
+        if check_cancelled is not None:
+            check_cancelled()
         if strict and context is None:
             raise PackRegistryError('正式项目缺少资料正文 knowledge/interview_context.md。')
         if publication or strict:
@@ -653,6 +685,8 @@ class ProjectPackRegistry:
                 _, _, _, metadata = read_semantic_rows(library.semantic_index_path)
                 semantic_encoder_options(metadata)
         manifest_data = manifest or {}
+        if check_cancelled is not None:
+            check_cancelled()
         fact_review = None
         if publication:
             from .material_versions import check_declared_source_material
@@ -692,5 +726,8 @@ class ProjectPackRegistry:
         if context is not None:
             epoch = scoped_pack_epoch(epoch, has_declared_asr_aliases=bool(declared_epoch and context.asr_aliases))
             context = replace(context, pack_epoch=epoch)
+        bind_generation = getattr(library, 'bind_pack_generation', None)
+        if callable(bind_generation):
+            bind_generation(epoch)
         return PreparedProjectPack(descriptor, context, library, epoch, manifest_epoch=declared_epoch,
                                    fact_review=fact_review)

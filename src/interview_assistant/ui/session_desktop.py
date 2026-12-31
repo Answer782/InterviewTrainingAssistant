@@ -937,6 +937,10 @@ class SessionDesktop(QMainWindow):
         self._phase, self._session_id = "stopped", ""
         # Current diagnostic scene. Runtime rotates this across END -> START.
         self._diagnostic_scene_token: str | None = None
+        # Keep a bounded fence for scene tokens retired during END -> START.
+        # Late empty-session previews carrying one of these tokens must never
+        # reopen a parked diagnostic window from the previous scene.
+        self._retired_diagnostic_scene_tokens: deque[str] = deque(maxlen=8)
         self._diagnostic_session_id = ""
         self._transcript_exit_deferred = False
         self._start_preparation = "idle"
@@ -2092,6 +2096,8 @@ class SessionDesktop(QMainWindow):
         # that new scene arrives, otherwise the first preview of the next
         # session is mistaken for a stale event and the parked child remains
         # blank/hidden.
+        if self._diagnostic_scene_token:
+            self._retired_diagnostic_scene_tokens.append(self._diagnostic_scene_token)
         self._diagnostic_scene_token = None
         if (table := visible_transient(self, WorkAreaDialog, "answerTable")) is not None:
             table.reject()
@@ -2583,11 +2589,23 @@ class SessionDesktop(QMainWindow):
             return
         if kind in {"diagnostic_preview", "diagnostic_update", "diagnostic"}:
             session_id = event.get("session_id")
-            if (session_id is not None
-                    and (not isinstance(session_id, str) or session_id != self._diagnostic_session_id)):
+            # A missing or empty owner is unsafe here.  During END -> START a
+            # late worker event must not claim the parked diagnostic surface.
+            if session_id is not None and not isinstance(session_id, str):
                 return
             token = event.get("diagnostic_scene")
+            if session_id is None and token is None:
+                return
+            if not session_id:
+                # The runtime intentionally clears the session id while END or
+                # START preparation is in flight.  A scene token still binds a
+                # legitimate stopped/preparing preview to that lifecycle.
+                if token is None or self._phase not in {"stopped", "preparing", "failed", "recovering"}:
+                    return
+            elif session_id != self._diagnostic_session_id:
+                return
             if token is not None and (not isinstance(token, str) or not token
+                    or token in self._retired_diagnostic_scene_tokens
                     or (self._diagnostic_scene_token is not None
                         and token != self._diagnostic_scene_token)):
                 return
@@ -2605,6 +2623,8 @@ class SessionDesktop(QMainWindow):
                     return
                 if not self._exit_pending:
                     if token is not None:
+                        if token in self._retired_diagnostic_scene_tokens:
+                            self._retired_diagnostic_scene_tokens.remove(token)
                         self._diagnostic_scene_token = token
                     self._show_diagnostic_preview(event)
                 return
@@ -2627,6 +2647,8 @@ class SessionDesktop(QMainWindow):
                 if preview is None or not preview.isVisible() or preview.property("previewId") != preview_id:
                     return
             if token is not None:
+                if token in self._retired_diagnostic_scene_tokens:
+                    self._retired_diagnostic_scene_tokens.remove(token)
                 self._diagnostic_scene_token = token
         if kind == "diagnostic_scope_changed":
             token = event.get("diagnostic_scene")
@@ -2637,6 +2659,8 @@ class SessionDesktop(QMainWindow):
                         and token != self._diagnostic_scene_token
                         and self._phase not in {"stopping", "exiting", "stopped"}):
                     return
+                if token in self._retired_diagnostic_scene_tokens:
+                    self._retired_diagnostic_scene_tokens.remove(token)
                 self._diagnostic_scene_token = token
             preview = parked_transient(self, QDialog, "diagnosticPreview")
             if preview is not None:
@@ -3406,6 +3430,8 @@ class SessionDesktop(QMainWindow):
 
     @staticmethod
     def _update_diagnostic_preview(dialog, event):
+        if not isinstance(event, dict):
+            return
         if "writing" in event:
             dialog.export.setText("正在导出…" if event["writing"] else "导出诊断")
             dialog.export.setEnabled(not event["writing"])

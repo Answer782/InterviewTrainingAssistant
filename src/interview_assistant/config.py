@@ -470,7 +470,11 @@ class AppSettings:
     # this many seconds of verified frames for ordered replay after reconnect.
     # Normal recognition remains streaming and does not wait for this window.
     audio_recovery_buffer_seconds: float = 10.0
-    unfinished_pause_ms: int = 800
+    unfinished_pause_ms: int = 1200
+    # Supplement bounds are shared by the ASR/session workers.  They are
+    # persisted with the audio group and snapshotted at session start.
+    interviewer_supplement_min_wait_ms: int = 1000
+    interviewer_supplement_max_wait_ms: int = 10000
     maximum_turn_wait_ms: int = 2500
     asr_chunk_target_ms: int = 13000
     asr_chunk_max_ms: int = 20000
@@ -1760,6 +1764,15 @@ class SettingsStore:
             if (type(candidate.interviewer_final_delay_ms) is not int
                     or candidate.interviewer_final_delay_ms not in range(100, 10001, 100)):
                 raise ValueError("Invalid interviewer final delay")
+            if (type(candidate.unfinished_pause_ms) is not int
+                    or candidate.unfinished_pause_ms not in range(200, 5001, 100)):
+                raise ValueError("Invalid unfinished pause")
+            if (type(candidate.interviewer_supplement_min_wait_ms) is not int
+                    or candidate.interviewer_supplement_min_wait_ms not in range(1000, 10001, 100)
+                    or type(candidate.interviewer_supplement_max_wait_ms) is not int
+                    or candidate.interviewer_supplement_max_wait_ms not in range(1000, 10001, 100)
+                    or candidate.interviewer_supplement_min_wait_ms > candidate.interviewer_supplement_max_wait_ms):
+                raise ValueError("Invalid interviewer supplement window")
             asr_options = dict(model=candidate.asr_model, silence_ms=candidate.cloud_asr_silence_ms,
                                vad_model=candidate.cloud_asr_vad_model, context=candidate.cloud_asr_context,
                                vocabulary=tuple((term, 3) for term in candidate.cloud_asr_vocabulary))
@@ -1963,7 +1976,9 @@ class SettingsStore:
             "question_auto_trigger_threshold": (0.0, 1.0),
             "question_confirmation_threshold": (0.0, 1.0),
             "endpoint_pause_ms": (0, 600_000),
-            "unfinished_pause_ms": (0, 600_000),
+            "unfinished_pause_ms": (200, 5_000),
+            "interviewer_supplement_min_wait_ms": (1_000, 10_000),
+            "interviewer_supplement_max_wait_ms": (1_000, 10_000),
             "cloud_asr_silence_ms": (200, 6000),
             "maximum_turn_wait_ms": (0, 600_000),
             "asr_chunk_target_ms": (1, 600_000),
@@ -2062,6 +2077,13 @@ class SettingsStore:
                     if type(value) is int and value in range(100, 10001, 100):
                         accepted[name] = value
                     continue
+                if name in ("unfinished_pause_ms", "interviewer_supplement_min_wait_ms",
+                            "interviewer_supplement_max_wait_ms"):
+                    step = 100
+                    low, high = ranges[name]
+                    if type(value) is int and value % step == 0 and low <= value <= high:
+                        accepted[name] = value
+                    continue
                 if isinstance(value, int) and not isinstance(value, bool):
                     low, high = ranges.get(name, (-2**31, 2**31 - 1))
                     if low <= value <= high:
@@ -2090,6 +2112,8 @@ class SettingsStore:
                 if isinstance(value, (tuple, list)) and all(isinstance(item, str) for item in value):
                     accepted[name] = tuple(value)
         settings = AppSettings(**accepted)
+        if settings.interviewer_supplement_min_wait_ms > settings.interviewer_supplement_max_wait_ms:
+            raise ValueError("INTERVIEWER-SUPPLEMENT-WINDOW")
         if settings.backup_answer_provider_profile:
             primary = primary_answer_profile(settings)
             backup = settings.backup_answer_provider_profile
@@ -2196,6 +2220,8 @@ class SettingsStore:
                 "interviewer_final_delay_ms": settings.interviewer_final_delay_ms,
                 "audio_recovery_buffer_seconds": settings.audio_recovery_buffer_seconds,
                 "unfinished_pause_ms": settings.unfinished_pause_ms,
+                "interviewer_supplement_min_wait_ms": settings.interviewer_supplement_min_wait_ms,
+                "interviewer_supplement_max_wait_ms": settings.interviewer_supplement_max_wait_ms,
                 "maximum_turn_wait_ms": settings.maximum_turn_wait_ms,
                 "asr_chunk_target_ms": settings.asr_chunk_target_ms,
                 "asr_chunk_max_ms": settings.asr_chunk_max_ms,

@@ -49,10 +49,14 @@ _INTERNAL_METADATA_NAMES = (
     "topic_anchors", "route_mode", "response_policy", "pack_epoch", "project_id",
     "answerServicePrimary", "answerServiceBackup",
 )
+_INTERNAL_METADATA_STANDALONE = ("CONTINUE_CANDIDATE", "CLEARED")
 _INTERNAL_METADATA_ECHO = re.compile(
     r"(?ix)(?<![A-Za-z0-9_])(?:"
     + "|".join(re.escape(name) for name in _INTERNAL_METADATA_NAMES)
-    + r")(?![A-Za-z0-9_])\s*[：:=]"
+    # JSON, Markdown and model prose may quote a wire-only field name.  The
+    # quote belongs to the protocol spelling, so it must be rejected together
+    # with the separator instead of being allowed through as visible prose.
+    + r")(?![A-Za-z0-9_])\s*[\"'`]?\s*[：:=]"
     r"|(?<![A-Za-z0-9_])(?:CONTINUE_CANDIDATE|CLEARED)(?![A-Za-z0-9_])"
 )
 
@@ -406,19 +410,39 @@ def internal_metadata_prefix_start(text: str) -> int | None:
     """
     value = text or ""
     lowered = value.casefold()
-    max_length = max(map(len, _INTERNAL_METADATA_NAMES))
+    prefix_names = (*_INTERNAL_METADATA_NAMES, *_INTERNAL_METADATA_STANDALONE)
+    max_length = max(map(len, prefix_names))
     start_floor = max(0, len(value) - max_length - 2)
     for start in range(start_floor, len(value)):
         if start and (value[start - 1].isalnum() or value[start - 1] == "_"):
             continue
         suffix = lowered[start:]
-        for name in _INTERNAL_METADATA_NAMES:
+        # A streamed JSON key can begin with its opening quote.  Keep the
+        # quote in the private tail so it cannot be displayed before the
+        # separator arrives, while comparing the field name without it.
+        name_suffix = suffix.lstrip("\"'`")
+        for name in prefix_names:
             candidate = name.casefold()
-            if candidate.startswith(suffix):
+            # Do not hold ordinary prose such as the word ``answer`` merely
+            # because it is a prefix of ``answerServicePrimary``.  Underscore
+            # fields become unambiguous at their first separator, while the
+            # camel-case field needs a longer prefix.  A quoted JSON key is a
+            # strong signal and can safely use a shorter prefix.
+            quoted = suffix[:1] in {'"', "'", '`'}
+            # Standalone wire markers have no separator to distinguish a
+            # prefix, so retain even their first character across a streamed
+            # frame.  This prevents ``CONT`` + ``INUE_CANDIDATE`` (or
+            # ``C`` + ``LEARED``) from briefly reaching the UI.  Ordinary
+            # routing keys keep the longer thresholds below to avoid holding
+            # common prose words unnecessarily.
+            minimum = 1 if name in _INTERNAL_METADATA_STANDALONE else (
+                3 if quoted else (6 if "_" in candidate else 8)
+            )
+            if len(name_suffix) >= minimum and candidate.startswith(name_suffix):
                 return start
-            if suffix.startswith(candidate):
-                remainder = suffix[len(candidate):]
-                if not remainder or remainder.isspace():
+            if name_suffix.startswith(candidate):
+                remainder = name_suffix[len(candidate):]
+                if not remainder or not remainder.strip(" \t\"'`"):
                     return start
     return None
 

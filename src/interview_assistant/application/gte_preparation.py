@@ -78,7 +78,7 @@ def _prepare_gte(registry, project, check_cancelled, *, verified=None, build=Tru
             # A batch only needs to know the index is ready. Session startup
             # still owns its independent, complete validation of the pack.
             return None, None
-    prepared = registry.prepare_current(project)
+    prepared = registry.prepare_current(project, check_cancelled=check_cancelled)
     models = registry.paths.models
     # Bind the receipt to the bytes reopened here, even for uncached jobs.
     imported = imported_index_path(prepared)

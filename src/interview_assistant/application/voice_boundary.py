@@ -7,6 +7,7 @@ from collections.abc import Callable
 
 from ..answer.deepseek_api import cancel_open_request_task
 from ..answer.deepseek_provider import REQUEST_CLEANUP_ERRORS
+from ..pipeline.turns import SupplementPolicy
 
 
 class VoiceBoundary:
@@ -14,8 +15,18 @@ class VoiceBoundary:
 
     timeout_seconds = 2.5
 
-    def __init__(self, on_cleanup_failure: Callable[[BaseException], None]) -> None:
+    def __init__(self, on_cleanup_failure: Callable[[BaseException], None],
+                 *, supplement_policy: SupplementPolicy | None = None,
+                 policy: SupplementPolicy | None = None) -> None:
         self._on_cleanup_failure = on_cleanup_failure
+        if supplement_policy is not None and policy is not None and supplement_policy != policy:
+            raise ValueError("conflicting supplement policies")
+        self.supplement_policy = supplement_policy or policy or SupplementPolicy()
+        # Keep model classification bounded while honoring a shorter project
+        # supplement ceiling. The 2.5 s cap is the existing cleanup safety
+        # bound, not a second submission timer.
+        self.timeout_seconds = min(type(self).timeout_seconds,
+                                   self.supplement_policy.max_wait_ms / 1000)
         self._tasks: set[asyncio.Task] = set()
         self.current: asyncio.Task | None = None
         self._model: asyncio.Task | None = None

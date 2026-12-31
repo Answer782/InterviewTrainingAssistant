@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from ..discourse import is_feedback_only
 from ..domain import MAX_NORMAL_LOGICAL_SOURCE_SEGMENTS
+from .turns import SupplementPolicy
 
 _MAX_LOGICAL_BYTES = 320 * 1024
 _MAX_SEGMENT_BYTES = 32 * 1024
@@ -116,13 +117,39 @@ class QuestionCapacityError(ValueError):
 class QuestionAssembler:
     """One question/revision allocator; explicit worker merge decisions win."""
 
-    def __init__(self, scope: AssemblyScope):
+    def __init__(self, scope: AssemblyScope, *, supplement_policy: SupplementPolicy | None = None,
+                 policy: SupplementPolicy | None = None):
         self.scope = scope
+        if supplement_policy is not None and policy is not None and supplement_policy != policy:
+            raise ValueError("conflicting supplement policies")
+        self.supplement_policy = supplement_policy or policy or SupplementPolicy()
         self.current: LogicalQuestion | None = None
         self._pending: OrderedDict[tuple[str, str], RawAsrSegment] = OrderedDict()
         self._seen: OrderedDict[tuple[str, str], int] = OrderedDict()
         self._pending_merge: bool | None = None
         self.reason = "empty"
+
+    def resolve_merge_active(self, segment: RawAsrSegment, requested: bool | None) -> bool:
+        """Apply the shared supplement window before admission.
+
+        The worker remains the owner of semantic/model decisions. The policy
+        only supplies deterministic timing bounds, so callers can keep an
+        explicit ``False`` decision for an independently classified question.
+        """
+        if requested is None or self.current is None:
+            return bool(requested)
+        gap_ms = max(0, segment.start_ms - self.current.last_speech_ms)
+        if gap_ms <= self.supplement_policy.min_wait_ms:
+            # The first-second supplement grace applies to an automatic
+            # continuation.  A caller that explicitly requested a new turn
+            # (``requested=False``) has already made the boundary decision,
+            # for example after an ASR recovery generation or a manual topic
+            # switch.  Re-opening the grace window here would fold the new
+            # interviewer sentence into the previous logical question.
+            return requested is not False
+        if gap_ms > self.supplement_policy.max_wait_ms:
+            return False
+        return bool(requested)
 
     @staticmethod
     def _ordered(values) -> tuple[RawAsrSegment, ...]:

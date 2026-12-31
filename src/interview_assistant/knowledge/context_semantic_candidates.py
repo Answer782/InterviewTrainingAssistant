@@ -59,12 +59,14 @@ class ContextSemanticCandidateAdapter:
         answer_library_sha256: str,
         index,
         entries,
+        require_pack_epoch: bool = False,
     ) -> None:
         self.project_id = str(project_id).strip()
         self.context_sha256 = str(context_sha256).strip().lower()
         self.base_context_sha256 = str(base_context_sha256).strip().lower()
         self.pack_epoch = str(pack_epoch).strip().lower()
         self.answer_library_sha256 = str(answer_library_sha256).strip().lower()
+        self.require_pack_epoch = bool(require_pack_epoch)
         if not self.project_id or any(not _HASH_RE.fullmatch(value) for value in (
             self.context_sha256, self.base_context_sha256, self.pack_epoch,
             self.answer_library_sha256,
@@ -118,6 +120,12 @@ class ContextSemanticCandidateAdapter:
             answer_library_sha256=str(manifest.get("answer_library_sha256", "")),
             index=index,
             entries=library._entries(),
+            # ``semantic_identity_required`` predates the non-cyclic index
+            # epoch metadata protocol.  Do not infer strict index metadata
+            # enforcement from that older flag because existing generated
+            # indexes may legitimately omit ``pack_epoch``.  Strict checking
+            # is an explicit opt-in once a pack has declared the new field.
+            require_pack_epoch=bool(manifest.get("pack_epoch_required", False)),
         )
 
     @property
@@ -132,6 +140,7 @@ class ContextSemanticCandidateAdapter:
                 "project_id": self.project_id,
                 "context_sha256": self.context_sha256,
                 "pack_epoch": self.pack_epoch,
+                "require_pack_epoch": self.require_pack_epoch,
                 "candidate_entry_count": len(self._entries),
                 "cache_entry_count": len(self._cache),
                 "inference_count": self._inference_count,
@@ -147,9 +156,12 @@ class ContextSemanticCandidateAdapter:
             name = getattr(getattr(self._index, "index_path", None), "name", "semantic_index.npz")
             if name == "semantic_index.npz":
                 _LOG.warning("foreign_material_rejected project=%s index=%s", matched, name)
+        epoch = str(metadata.get("pack_epoch", "")).strip().lower()
+        epoch_ok = (not self.require_pack_epoch) or epoch == self.pack_epoch
         return (str(matched or "").strip() == self.project_id
                 and str(metadata.get("context_sha256", "")).strip().lower() == self.base_context_sha256
-                and semantic_answer_library_sha256(metadata) == self.answer_library_sha256)
+                and semantic_answer_library_sha256(metadata) == self.answer_library_sha256
+                and epoch_ok)
 
     def candidates(self, query: str, *, limit: int = 32) -> tuple[ContextSemanticCandidate, ...]:
         """Return bounded identifiers; invalid/failed inference yields no evidence.

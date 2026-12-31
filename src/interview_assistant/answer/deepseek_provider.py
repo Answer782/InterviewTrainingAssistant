@@ -156,6 +156,14 @@ SCREENSHOT_REASONING_FIRST_CONTENT_SECONDS = 45.0
 TEXT_REASONING_FIRST_CONTENT_SECONDS = 45.0
 REASONING_MAX_SSE_RESPONSE_BYTES = 8 * 1024 * 1024
 SCREENSHOT_WEB_FIRST_CONTENT_SECONDS = 170.0
+# Foreground provider deadlines are captured when a scene is created.  The
+# transport still anchors each first-content clock at native HTTP dispatch.
+ORDINARY_FIRST_CONTENT_SECONDS = 10.0
+ORDINARY_IDLE_TIMEOUT_SECONDS = 10.0
+THINKING_FIRST_CONTENT_SECONDS = TEXT_REASONING_FIRST_CONTENT_SECONDS
+THINKING_IDLE_TIMEOUT_SECONDS = 10.0
+SCREENSHOT_FIRST_CONTENT_SECONDS = SCREENSHOT_REASONING_FIRST_CONTENT_SECONDS
+SCREENSHOT_IDLE_TIMEOUT_SECONDS = 10.0
 # A probe shares the same FIFO admission and owner/lease cleanup as foreground
 # answers.  It is also the mandatory DeepSeek startup gate in direct_v200, so
 # its owner deadline must cover the configured native request timeout rather
@@ -194,6 +202,18 @@ def _reasoning_stream_limits(payload: dict[str, object], *, image: bool = False)
             "sse_response_limit_bytes": REASONING_MAX_SSE_RESPONSE_BYTES,
         }
     return {}
+
+
+def _positive_timeout(value: float, name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError(name)
+    try:
+        result = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(name) from exc
+    if not math.isfinite(result) or result <= 0:
+        raise ValueError(name)
+    return result
 
 
 def _emit_timeline(
@@ -683,6 +703,10 @@ class _Conversation:
     context_hash: str
     messages: list[dict[str, str]]
     standby_policy: StandbyPolicy = StandbyPolicy.PRIMARY
+    # Durable projection of consecutive primary first-body timeouts.  The
+    # policy enum remains the public route, while this counter makes the
+    # two-timeout lock rule explicit and survives unsent-backup rebuilds.
+    standby_timeout_count: int = 0
     session_id: str = ""
     project_id: str = ""
     pack_epoch: str = ""
@@ -899,15 +923,26 @@ class DeepSeekAnswerProvider(AnswerProvider):
         backup_profile: dict[str, str] | None = None,
         backup_client: DeepSeekApiClient | None = None,
         answer_failover_seconds: float = 8.0,
+        answer_first_delta_timeout_seconds: float = ORDINARY_FIRST_CONTENT_SECONDS,
+        answer_idle_timeout_seconds: float = ORDINARY_IDLE_TIMEOUT_SECONDS,
+        thinking_first_delta_timeout_seconds: float = THINKING_FIRST_CONTENT_SECONDS,
+        thinking_idle_timeout_seconds: float = THINKING_IDLE_TIMEOUT_SECONDS,
+        screenshot_first_delta_timeout_seconds: float = SCREENSHOT_FIRST_CONTENT_SECONDS,
+        screenshot_idle_timeout_seconds: float = SCREENSHOT_IDLE_TIMEOUT_SECONDS,
         screenshot_profile: dict[str, str] | None = None,
         screenshot_client: DeepSeekApiClient | None = None,
         research_client: DeepSeekApiClient | None = None,
         web_research_enabled: bool = True,
         research_model: str = DEFAULT_DEEPSEEK_MODEL,
+        route_snapshot_id: str = "",
     ) -> None:
         if type(answer_thinking_mode) is not str or answer_thinking_mode not in ("none", "low"):
             raise ValueError("DEEPSEEK-ANSWER-THINKING-MODE")
         self.answer_thinking_mode = answer_thinking_mode
+        # Credential-free identity of the immutable project route used for
+        # this provider.  It is diagnostic only and never enters prompts or
+        # request payloads.
+        self.route_snapshot_id = str(route_snapshot_id or "")[:128]
         self._screenshot_reasoning_effort = (None if screenshot_reasoning_effort is None else
                                              normalize_service_option(screenshot_reasoning_effort, code="ANSWER-SERVICE-EFFORT"))
         self._screenshot_service_tier = (None if screenshot_service_tier is None else
@@ -919,6 +954,24 @@ class DeepSeekAnswerProvider(AnswerProvider):
                 or not 0.1 <= answer_failover_seconds <= 60):
             raise ValueError("ANSWER-FAILOVER-SECONDS")
         self.answer_failover_seconds = float(answer_failover_seconds)
+        self.answer_first_delta_timeout_seconds = _positive_timeout(
+            answer_first_delta_timeout_seconds, "ANSWER-FIRST-DELTA-TIMEOUT"
+        )
+        self.answer_idle_timeout_seconds = _positive_timeout(
+            answer_idle_timeout_seconds, "ANSWER-IDLE-TIMEOUT"
+        )
+        self.thinking_first_delta_timeout_seconds = _positive_timeout(
+            thinking_first_delta_timeout_seconds, "THINKING-FIRST-DELTA-TIMEOUT"
+        )
+        self.thinking_idle_timeout_seconds = _positive_timeout(
+            thinking_idle_timeout_seconds, "THINKING-IDLE-TIMEOUT"
+        )
+        self.screenshot_first_delta_timeout_seconds = _positive_timeout(
+            screenshot_first_delta_timeout_seconds, "SCREENSHOT-FIRST-DELTA-TIMEOUT"
+        )
+        self.screenshot_idle_timeout_seconds = _positive_timeout(
+            screenshot_idle_timeout_seconds, "SCREENSHOT-IDLE-TIMEOUT"
+        )
         self._screenshot_profile = normalize_answer_profile(screenshot_profile or {})
         if ((self._answer_profile and client is None)
                 or bool(self._backup_profile) != (backup_client is not None)
@@ -3300,9 +3353,21 @@ class DeepSeekAnswerProvider(AnswerProvider):
         # before the first HTTP dispatch. Never rerun selection or history on timeout.
         standby = None
         if self._backup_profile and not request.image_attachments:
+            def standby_current() -> bool:
+                if self._closing or cancel.cancelled:
+                    return False
+                if state is None or not state.initialized or prepared_request is None:
+                    return True
+                return (
+                    self._sessions.get(request.session_id) is state
+                    and _same_prepared_request_owner(state, prepared_request, cancel)
+                )
+
             standby = StandbyStream(
                 self.answer_failover_seconds, state.standby_policy if state else StandbyPolicy.PRIMARY,
                 resume=standby_resume,
+                is_current=standby_current,
+                timeout_count=(state.standby_timeout_count if state is not None else None),
             )
             backup_payload = compatible_payload(self._backup_profile, payload)
             backup_sha, backup_size = wire_identity(self._backup_profile, backup_payload)
@@ -3475,11 +3540,15 @@ class DeepSeekAnswerProvider(AnswerProvider):
             emitted: list[AnswerDelta] = []
             if metadata_probe_section is not None and metadata_probe_section is not visible.section:
                 if metadata_probe_text:
-                    emitted.append(AnswerDelta(
-                        request.answer_id, metadata_probe_section, metadata_probe_text,
-                        sequence + len(emitted), self.provider_name,
-                        pending_fixed_card_validation=False,
-                    ))
+                    # A held suffix is either an ordinary trailing word or a
+                    # split internal field.  It cannot continue across an
+                    # answer-section boundary.  Releasing it here would make
+                    # a partial routing key visible before the terminal guard,
+                    # so fail closed instead of leaking it.
+                    raise DeepSeekProviderUnavailable(
+                        "当前模型返回了跨区段的内部路由字段，未提交正式答案。",
+                        retryable=True, code="internal_metadata_echo",
+                    )
                 metadata_probe_text = ""
             metadata_probe_section = visible.section
             candidate = metadata_probe_text + visible_text
@@ -3532,6 +3601,7 @@ class DeepSeekAnswerProvider(AnswerProvider):
         if screenshot_web:
             stream_limits = {
                 "first_content_timeout_seconds": SCREENSHOT_WEB_FIRST_CONTENT_SECONDS,
+                "idle_timeout_seconds": self.screenshot_idle_timeout_seconds,
                 "use_first_content_read_timeout": True,
                 "sse_response_limit_bytes": SCREENSHOT_WEB_MAX_SSE_RESPONSE_BYTES,
             }
@@ -3539,6 +3609,21 @@ class DeepSeekAnswerProvider(AnswerProvider):
             # The screenshot route can inherit, disable or override thinking.
             # Only the projected payload describes what the server receives.
             stream_limits = _reasoning_stream_limits(payload, image=bool(request.image_attachments))
+            thinking = bool(
+                payload.get("thinking") == {"type": "enabled"}
+                or payload.get("enable_thinking") is True
+                or str(payload.get("reasoning_effort") or "").lower()
+                not in ("", "disabled", "none", "off", "false")
+            )
+            if request.image_attachments:
+                stream_limits["first_content_timeout_seconds"] = self.screenshot_first_delta_timeout_seconds
+                stream_limits["idle_timeout_seconds"] = self.screenshot_idle_timeout_seconds
+            elif thinking:
+                stream_limits["first_content_timeout_seconds"] = self.thinking_first_delta_timeout_seconds
+                stream_limits["idle_timeout_seconds"] = self.thinking_idle_timeout_seconds
+            else:
+                stream_limits["first_content_timeout_seconds"] = self.answer_first_delta_timeout_seconds
+                stream_limits["idle_timeout_seconds"] = self.answer_idle_timeout_seconds
         if isinstance(client, DeepSeekApiClient) and getattr(client, "usage_totals", None) is not None:
             redo = request.question_revision > 0 or _request_attempt_number(request) > 1
             stream_limits["usage_kind"] = (("image_redo" if redo else "image") if request.image_attachments
@@ -3664,9 +3749,25 @@ class DeepSeekAnswerProvider(AnswerProvider):
                 owner_id=self.transport_owner_id_for_request(request, purpose="answer_backup"),
             )
             # Do not inherit reasoning limits from a different primary.
-            for name in ("first_content_timeout_seconds", "use_first_content_read_timeout", "sse_response_limit_bytes"):
+            for name in ("first_content_timeout_seconds", "idle_timeout_seconds",
+                         "use_first_content_read_timeout", "sse_response_limit_bytes"):
                 backup_options.pop(name, None)
-            backup_options.update(_reasoning_stream_limits(backup_payload))
+            backup_limits = _reasoning_stream_limits(backup_payload)
+            backup_thinking = bool(
+                backup_payload.get("thinking") == {"type": "enabled"}
+                or backup_payload.get("enable_thinking") is True
+                or str(backup_payload.get("reasoning_effort") or "").lower()
+                not in ("", "disabled", "none", "off", "false")
+            )
+            backup_limits["first_content_timeout_seconds"] = (
+                self.thinking_first_delta_timeout_seconds if backup_thinking
+                else self.answer_first_delta_timeout_seconds
+            )
+            backup_limits["idle_timeout_seconds"] = (
+                self.thinking_idle_timeout_seconds if backup_thinking
+                else self.answer_idle_timeout_seconds
+            )
+            backup_options.update(backup_limits)
 
             def open_backup():
                 nonlocal client
@@ -3770,6 +3871,11 @@ class DeepSeekAnswerProvider(AnswerProvider):
                         raise DeepSeekProviderUnavailable(
                             "当前模型达到输出上限，内容不完整。", code="answer_truncated",
                         )
+            if standby is not None and standby._late_body:
+                # A late primary body is an auditable secondary outcome. It
+                # never replaces the already-selected standby projection or
+                # reopens the durable answer commit.
+                _emit_timeline(timeline_callback, "answer_standby_primary_late_body_at")
             if (getattr(client, "requires_finish_reason", False)
                     or selected_fixed_reference) and not completed_on_wire:
                 raise DeepSeekProviderUnavailable(
@@ -3821,7 +3927,13 @@ class DeepSeekAnswerProvider(AnswerProvider):
                     rapid, detail, "" if request.image_attachments else request.local_opener)
             # Both routes already filtered each delta. Reinterpreting the joined
             # text could turn unrelated comparison signs into a second marker.
-            readable_body = (rapid + detail).strip()
+            # Follow-up text is user-visible answer content as well.  Keeping
+            # it out of the final guard allowed an internal field or a formula
+            # without its reading note to survive when it was emitted only in
+            # the FOLLOW_UP section.
+            readable_body = "\n".join(
+                part for part in (rapid, detail, *follow_up) if part
+            ).strip()
             if (not has_readable_text(readable_body) or (not literal_body and re.fullmatch(
                 r"(?:<[^<>]{1,128}>\s*)+", readable_body,
             ))):
@@ -3996,7 +4108,12 @@ class DeepSeekAnswerProvider(AnswerProvider):
                 # cancel that last delivery after the durable commit and make
                 # the same attempt appear failed in the outer ledger.
                 if standby is not None:
+                    # This assignment is inside the same current-owner fence
+                    # as the durable turn commit above.  A displaced stream can
+                    # therefore never lock a replacement scene or clear its
+                    # retry budget after the owner has changed.
                     state.standby_policy = standby.next_policy()
+                    state.standby_timeout_count = standby.next_timeout_count()
                 committed = True
             yield final_result
         except DeepSeekDispatchSuperseded as error:

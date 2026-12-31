@@ -85,6 +85,11 @@ class DiagnosticReportDialog(WorkAreaDialog):
         self.reject()
 
     def set_report(self, path, timeline):
+        # Export notifications can be assembled from partially written or
+        # legacy reports. Keep malformed fields from turning the diagnostic
+        # window into a second failure while it is explaining the first one.
+        path = path if isinstance(path, str) else ""
+        timeline = timeline if isinstance(timeline, str) else ""
         self._timeline = timeline
         self.path_view.setPlainText(path)
         self.details.setPlainText(timeline)

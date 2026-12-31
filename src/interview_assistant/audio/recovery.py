@@ -70,6 +70,10 @@ class AudioWindow:
         self._older: tuple[int, int, int] | None = None
         self.eviction_uncertain = False
         self.duration_ns = self.nbytes = 0
+        # The most recent trim records which admission limit forced eviction.
+        # Keep this as a small immutable tuple so diagnostics can copy it
+        # without retaining audio blocks or exposing mutable queue state.
+        self.last_trim_reasons: tuple[str, ...] = ()
 
     def __len__(self):
         return len(self._blocks)
@@ -88,6 +92,7 @@ class AudioWindow:
         self._older = None
         self.eviction_uncertain = False
         self.duration_ns = self.nbytes = 0
+        self.last_trim_reasons = ()
 
     def _account(self, block, direction):
         samples, rate, size = _size(block)
@@ -129,6 +134,16 @@ class AudioWindow:
         return (self.duration_ns > limit_ns or self.nbytes > MAX_BYTES
                 or len(self) > MAX_BLOCKS)
 
+    def _trim_reasons(self, limit_ns):
+        reasons = []
+        if self.duration_ns > limit_ns:
+            reasons.append("duration")
+        if self.nbytes > MAX_BYTES:
+            reasons.append("bytes")
+        if len(self) > MAX_BLOCKS:
+            reasons.append("blocks")
+        return tuple(reasons)
+
     def trim(self, limit_ns, *, track_evictions=False, partial_heads: set[int] | None = None):
         """Keep the newest samples and count each affected input block once.
 
@@ -149,7 +164,9 @@ class AudioWindow:
         if track_evictions and any(not isinstance(block, SentAudio) for block in self._blocks):
             raise TypeError("track_evictions_requires_sent_audio")
         before, removed = self.duration_ns, 0
+        reasons: set[str] = set()
         while self._blocks and self.exceeds(limit_ns):
+            reasons.update(self._trim_reasons(limit_ns))
             head = self.popleft()
             if partial_heads is not None and id(head) in partial_heads:
                 partial_heads.remove(id(head))
@@ -177,6 +194,8 @@ class AudioWindow:
                     partial_heads.add(id(tail))
                 self.appendleft(tail)
                 break
+        self.last_trim_reasons = tuple(name for name in ("duration", "bytes", "blocks")
+                                       if name in reasons)
         return removed, before - self.duration_ns
 
     def align_burst_timing(self):

@@ -42,21 +42,40 @@ class StandbyStream:
     """Choose a route once, at the first readable body or the primary deadline.
 
     The primary reads and closes on one task (required by native HTTP scopes).
-    A deadline revokes its publication rights immediately. On the first timeout
-    a late body may qualify the primary for one retry on the next question.
-    Both physical streams must finish cleanup before terminal commit.
+    A deadline revokes its publication rights immediately. The first timeout
+    always grants the next question one primary retry, whether or not the
+    displaced lane later yields a body. Both physical streams must finish
+    cleanup before terminal commit.
     """
 
     def __init__(self, seconds: float, policy: StandbyPolicy = StandbyPolicy.PRIMARY, *,
-                 resume: StandbyResume | None = None) -> None:
+                 resume: StandbyResume | None = None,
+                 is_current: Callable[[], bool] | None = None,
+                 timeout_count: int | None = None) -> None:
         self.seconds = seconds
         self.policy = policy
         self.switched = policy is StandbyPolicy.LOCKED or resume is not None
         self.timed_out = resume.timed_out if resume is not None else False
+        # A policy is the durable projection of this counter.  Keep the
+        # counter explicit so a first timeout always buys exactly one retry,
+        # even when the primary produces no late body at all.
+        policy_count = self._policy_timeout_count(policy)
+        persisted_count = 0 if timeout_count is None else max(0, min(2, int(timeout_count)))
+        # The resume receipt intentionally remains a two-field compatibility
+        # tuple.  Its policy is frozen by the owning conversation, so a timed
+        # out PRIMARY receipt is count 1 and a timed out RETRY_PRIMARY receipt
+        # is count 2.
+        resumed_count = (max(1, policy_count + 1)
+                         if resume is not None and resume.timed_out else 0)
+        self.timeout_count = min(2, max(policy_count, persisted_count, resumed_count))
         self.accepted = False
         self.observing = False
         self._late_body = resume.late_body if resume is not None else False
         self._stopping = False
+        # The owner supplies a generation fence for live provider streams.
+        # Standby callbacks can arrive after STOP or scene replacement, so a
+        # stale callback must be ignored before it mutates timeout/late state.
+        self._is_current = is_current
         self._ready = asyncio.Event()
         self._demand = asyncio.Event()
         self._batch: list[dict] = []
@@ -69,6 +88,22 @@ class StandbyStream:
         # earn a retry opportunity.
         self._late_probe = TaggedAnswerStreamParser()
 
+    def _current(self) -> bool:
+        if self._is_current is None:
+            return True
+        try:
+            return bool(self._is_current())
+        except Exception:
+            return False
+
+    @staticmethod
+    def _policy_timeout_count(policy: StandbyPolicy) -> int:
+        if policy is StandbyPolicy.RETRY_PRIMARY:
+            return 1
+        if policy is StandbyPolicy.LOCKED:
+            return 2
+        return 0
+
     def read_cancelled(self) -> bool:
         # First-timeout observation still needs the primary's late body.
         return self._stopping or (self.switched and not self.observing)
@@ -79,11 +114,20 @@ class StandbyStream:
             return StandbyPolicy.PRIMARY
         if not self.timed_out:
             return self.policy
-        return StandbyPolicy.RETRY_PRIMARY if self._late_body else StandbyPolicy.LOCKED
+        # Timeout count, rather than a late-body race, is the state-machine
+        # input.  The first timeout always gives the next question one primary
+        # retry.  Only the second consecutive timeout locks this session.
+        return StandbyPolicy.LOCKED if self.timeout_count >= 2 else StandbyPolicy.RETRY_PRIMARY
+
+    def next_timeout_count(self) -> int:
+        """Return the durable timeout count for a committed answer."""
+        if self.accepted:
+            return 0
+        return min(2, max(self.timeout_count, self._policy_timeout_count(self.next_policy())))
 
     def dispatch(self) -> None:
         # Called after lease admission and the final scope/privacy check.
-        if self._stopping or self.switched or self.accepted:
+        if self._stopping or self.switched or self.accepted or not self._current():
             return
         loop = asyncio.get_running_loop()
         if self._timer is not None:
@@ -92,7 +136,8 @@ class StandbyStream:
         self._timer = loop.call_at(self._deadline, self._expire)
 
     def _expire(self) -> None:
-        if self._stopping or self.accepted or self.switched or self._deadline is None:
+        if (self._stopping or self.accepted or self.switched or self._deadline is None
+                or not self._current()):
             return
         loop = asyncio.get_running_loop()
         # asyncio may promote a timer by up to one clock resolution. Keep
@@ -103,11 +148,18 @@ class StandbyStream:
         self._switch(timed_out=True)
 
     def _switch(self, timed_out: bool = False) -> None:
-        if self.accepted or self.switched:
+        if self.accepted or self.switched or not self._current():
             return
         self.switched = True
         self.timed_out = timed_out
-        self.observing = timed_out and self.policy is StandbyPolicy.PRIMARY
+        if timed_out:
+            self.timeout_count = min(
+                2, max(self.timeout_count, self._policy_timeout_count(self.policy)) + 1,
+            )
+        # Keep observing the displaced primary for every timed-out lane.  The
+        # second timeout still locks the next question, but its late body is a
+        # useful route outcome and must remain private.
+        self.observing = timed_out and self.policy is not StandbyPolicy.LOCKED
         if not self.observing and self._task is not asyncio.current_task():
             cancel_open_request_task(self._task)
         self._ready.set()
@@ -115,11 +167,11 @@ class StandbyStream:
     def primary_failed(self) -> None:
         # A known service failure must not turn into a first-body timeout
         # just because the original response takes time to close.
-        if self._deadline is not None:
+        if self._deadline is not None and self._current():
             self._switch(timed_out=asyncio.get_running_loop().time() >= self._deadline)
 
     def first_body(self) -> None:
-        if self.accepted:
+        if self.accepted or not self._current():
             return
         # A delayed timer callback cannot let a late frame win.
         if self._deadline is not None and asyncio.get_running_loop().time() >= self._deadline:
@@ -143,7 +195,7 @@ class StandbyStream:
                 async for event in stream:
                     # A completed HTTP read can win a cancellation race. Its
                     # consumer may already be joining us and cannot ack a frame.
-                    if self._stopping:
+                    if self._stopping or not self._current():
                         return
                     if self.switched:
                         # Transport runs the private body probe before yielding.
@@ -215,6 +267,8 @@ class StandbyStream:
             while True:
                 await self._ready.wait()
                 self._ready.clear()
+                if not self._current():
+                    return
                 if self.switched:
                     async with aclosing(open_backup()) as backup:
                         async for event in backup:

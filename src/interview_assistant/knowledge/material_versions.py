@@ -248,10 +248,15 @@ def version_registry(paths, project_id: str, version: str) -> ProjectPackRegistr
     return ProjectPackRegistry(replace(paths, projects=root.parent, portable=False))
 
 
-def prepare_version(paths, project_id: str, version: str):
+def prepare_version(
+    paths, project_id: str, version: str, *,
+    check_cancelled: Callable[[], None] | None = None,
+):
     registry = version_registry(paths, project_id, version)
+    if check_cancelled is not None:
+        check_cancelled()
     check_import_index(registry.paths.project_root(project_id) / _SEMANTIC_INDEX)
-    pack = registry.prepare(project_id, publication=True)
+    pack = registry.prepare(project_id, publication=True, check_cancelled=check_cancelled)
     if pack.material_fingerprint != version:
         raise PackRegistryError("保存的资料包与已验证版本的文件摘要不符。")
     return pack

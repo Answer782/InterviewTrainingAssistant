@@ -127,6 +127,7 @@ class _Lane:
     recovery_count_known: bool = True
     recovery_dropped_ns: int = 0
     recovery_device_gap: bool = False
+    recovery_trim_reasons: tuple[str, ...] = ()
     recovered_at: float = 0.0
     recovery_started_ns: int = 0
     consecutive_failures: int = 0
@@ -1195,8 +1196,20 @@ class SessionAudio:
     async def _close_recognition(self, lane) -> None:
         if lane.recognition_closing is None:
             lane.recognition_closing = asyncio.create_task(self._close_recognition_owned(lane))
-        await asyncio.shield(lane.recognition_closing)
-        lane.recognition_closing = None
+        owner = lane.recognition_closing
+        try:
+            await asyncio.shield(owner)
+        except BaseException:
+            # A completed failed owner must not poison every later retry. Keep
+            # an unfinished owner for concurrent waiters, but once the owner
+            # has settled, retire it so the next explicit call can invoke the
+            # underlying task.close() again and obtain a fresh receipt.
+            if owner.done() and lane.recognition_closing is owner:
+                lane.recognition_closing = None
+            raise
+        else:
+            if lane.recognition_closing is owner:
+                lane.recognition_closing = None
 
     async def _close_recognition_owned(self, lane) -> None:
         if lane.sender is not None:
@@ -1260,6 +1273,10 @@ class SessionAudio:
         blocks, duration = lane.queue.trim(lane.recovery_limit_ns, partial_heads=lane.recovery_partial_heads)
         lane.recovery_dropped_blocks += blocks
         lane.recovery_dropped_ns += duration
+        if lane.queue.last_trim_reasons:
+            lane.recovery_trim_reasons = tuple(dict.fromkeys(
+                (*lane.recovery_trim_reasons, *lane.queue.last_trim_reasons)
+            ))
 
     @staticmethod
     def _keep_valid_samples(lane, frame):
@@ -1353,11 +1370,22 @@ class SessionAudio:
         lane.cancel.cancel()
         if lane.source_closing is None:
             lane.source_closing = asyncio.create_task(lane.source.close())
+        owner = lane.source_closing
         try:
-            receipt = await asyncio.shield(lane.source_closing)
-        except Exception as error:
+            receipt = await asyncio.shield(owner)
+        except BaseException as error:
+            # Keep an in-flight close owner for concurrent callers, but retire
+            # a settled failed owner so a later recovery attempt can obtain a
+            # fresh source-close receipt instead of replaying the same error
+            # forever. Cancellation still propagates unchanged.
+            if owner.done() and lane.source_closing is owner:
+                lane.source_closing = None
+            if isinstance(error, asyncio.CancelledError):
+                raise
             raise CloudAsrError("ASR-CLOSE-UNCONFIRMED") from error
         if not _capture_released(receipt):
+            if owner.done() and lane.source_closing is owner:
+                lane.source_closing = None
             raise CloudAsrError("ASR-CLOSE-UNCONFIRMED")
 
     async def _restore_source(self, lane, current):
@@ -1410,6 +1438,7 @@ class SessionAudio:
                 "attempts": attempts,
                 "retry_wait_ms": retry_wait_ms,
                 "buffered_bytes": lane.queue.nbytes,
+                "limit_triggered": list(lane.recovery_trim_reasons),
                 "quality_warning": bool(lane.recovery_device_gap or lane.recovery_dropped_blocks
                                         or lane.recovery_dropped_ns or pause_truncated),
             }
@@ -1419,6 +1448,7 @@ class SessionAudio:
             lane.recovery_partial_heads.clear()
             lane.live_limit_ns = lane.queue.duration_ns + _LIVE_NS
             lane.recovery_dropped_ns = lane.recovery_dropped_blocks = 0
+            lane.recovery_trim_reasons = ()
             lane.recovery_device_gap = False
             lane.recovery_buffering = False
             lane.capture_id = uuid4().hex

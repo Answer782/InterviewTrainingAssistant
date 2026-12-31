@@ -1,6 +1,6 @@
 # Windows 便携包
 
-[1.0.2-preview 发布页](https://github.com/Answer782/InterviewTrainingAssistant/releases/tag/v1.0.2-preview)提供轻量版、含 Qwen 4B 版和独立 Qwen 4B 安装包。**首次使用可直接下载轻量版** `InterviewAssistantSimplified-windows-x64.zip`。主程序已装好时，只需下载模型安装包。两种分片下载的操作不同，见[分片下载与模型安装](#分片下载与模型安装)。
+GitHub 对应发布页提供轻量版、含 Qwen 4B 版和独立 Qwen 4B 安装包。本机候选版和正式版的路径、版本与摘要分别以 `app/candidate.json` 和 `app/current.json` 为准。**首次使用可直接下载轻量版** `InterviewAssistantSimplified-windows-x64.zip`。主程序已装好时，只需下载模型安装包。两种分片下载的操作不同，见[分片下载与模型安装](#分片下载与模型安装)。
 
 启动前先从 [Microsoft 官方下载页](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) 安装或更新 Visual C++ v14 x64 运行库。公开 ZIP 使用系统运行库。如果启动时提示缺少 `MSVCP140.dll` 或 `VCRUNTIME140.dll`，先修复该运行库并按安装程序提示重启。
 
@@ -14,7 +14,7 @@
    Get-FileHash -Algorithm SHA256 -LiteralPath 'E:\Downloads\InterviewAssistantSimplified-windows-x64.zip'
    ```
 
-2. 摘要一致后，将 ZIP 完整解压到普通本地目录，例如 `E:\Apps\InterviewAssistant\1.0.2-preview`。在解压目录内启动 `InterviewAssistantSimplified.exe`，并保留同目录的 `_internal` 和 `portable-mode.txt`。
+2. 摘要一致后，将 ZIP 完整解压到普通本地目录。在解压目录内启动 `InterviewAssistantSimplified.exe`，并保留同目录的 `_internal` 和 `portable-mode.txt`。
 3. 首次启动先确认数据目录。新配置有可跳过的分步引导，之后点分类导航区的「使用引导」重看。在分类上方搜索设置，选中结果即可跳到对应控件。未保存的栏目会标星，底部会显示修改数量和生效时间。点「查看变更」核对原值和新值后保存。
 4. 取得相应许可后，到「设置 → 云服务与模型 → 使用授权」点「确认用途」。填写云 ASR 地址，配置语音和答题凭据。通过引导浏览时不会自动自测。正常打开该页时，已获授权、允许云端答题且已保存首选模型密钥的配置可能自动发送一条计费自测请求。需要在线答题时，在「隐私与保存」勾选「允许云端答题」。
 5. 在「项目与选材」打开「管理本地资料包」，导入并启用自己有权使用的资料包。选择项目、选材方式和模型。在「音频与识别」选择音频设备，按需添加项目热词。保存后检查语音和答题服务，再点「开始本场」。
@@ -86,7 +86,7 @@ Get-FileHash -Algorithm SHA256 -LiteralPath $bundleName
 
 ```powershell
 $env:INTERVIEW_TRAINING_ASSISTANT_DATA_DIR = 'E:\InterviewAssistantData'
-& 'E:\Apps\InterviewAssistant\1.0.2-preview\InterviewAssistantSimplified.exe'
+& 'E:\Apps\InterviewAssistant\<verified-version>\InterviewAssistantSimplified.exe'
 ```
 
 此环境变量只影响当前 PowerShell 会话及其启动的子进程。每次启动需要同一目录时，从相同的环境启动。数据目录内含设置、资料和诊断，密钥与手机令牌保存在该目录的 `config` 下。换设备或 Windows 用户后，在新环境重新配置密钥和手机配对。

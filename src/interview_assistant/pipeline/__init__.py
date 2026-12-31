@@ -3,6 +3,7 @@
 from .followups import FollowUpAggregator, FollowUpDecision
 from .turns import (
     EndpointPolicy,
+    SupplementPolicy,
     QuestionAssessment,
     QuestionCategory,
     QuestionDeduplicator,
@@ -15,6 +16,7 @@ from .turns import (
 
 __all__ = [
     "EndpointPolicy",
+    "SupplementPolicy",
     "QuestionAssessment",
     "QuestionCategory",
     "QuestionDeduplicator",

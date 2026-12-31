@@ -2,11 +2,10 @@
 
 用自己的项目资料练习面试。面试助手把 Windows 桌面上的题目、语音转写、项目资料和 AI 回答放在同一个工作台。你可以用电脑完成整场练习，也可以让一部手机负责阅读，另一部负责翻看和发图。
 
-由 5.6Sol、6Sol、6.1Sol、6.2Sol 构建。
 
 **本版本仅限个人学习，禁止商用。** 源码公开供个人学习，适用范围见[个人学习许可](LICENSE)。
 
-**当前预览版 `1.0.2-preview`。此版本可能存在 Bug。** 建议先用虚构资料做一次完整的模拟练习，再换成自己的资料。切换版本前，请备份设置和重要资料。遇到问题时，可以从桌面打开诊断并导出脱敏报告。
+**当前本机候选版以 `app/candidate.json` 记录的版本和 SHA-256 为准。此版本可能存在 Bug。** 建议先用虚构资料做一次完整的模拟练习，再换成自己的资料。切换版本前，请备份设置和重要资料。遇到问题时，可以从桌面打开诊断并导出脱敏报告。
 
 只在个人模拟练习或已获明确许可的活动中使用。使用前向组织方和相关参与者确认 AI 辅助、语音采集与转写、截图、云端处理分别允许到什么范围。获准使用公开资料的场景，也应单独确认其他功能的许可。
 
@@ -38,7 +37,7 @@
 
 ## 选择下载
 
-从 [1.0.2-preview 发布页](https://github.com/Answer782/InterviewTrainingAssistant/releases/tag/v1.0.2-preview) 选择 Windows x64 包，下载后按发布页核对 SHA-256。两个主程序 ZIP 都需要完整解压。**首次运行前**，请从 [Microsoft 官方下载页](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) 安装或更新 Visual C++ v14 x64 运行库。公开 ZIP 从系统加载这些组件，包内不附带该运行库。
+公开版本请从 GitHub 对应发布页选择 Windows x64 包并核对 SHA-256。本机候选版和正式版的路径、版本与摘要分别以 `app/candidate.json` 和 `app/current.json` 为准。两个主程序 ZIP 都需要完整解压。**首次运行前**，请从 [Microsoft 官方下载页](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/) 安装或更新 Visual C++ v14 x64 运行库。公开 ZIP 从系统加载这些组件，包内不附带该运行库。
 
 | 版本 | 适合谁 | 怎么用 |
 | --- | --- | --- |
@@ -143,6 +142,6 @@ py -3.11 -m venv .venv
 
 包级延迟导入按实际随附的模块生成，源码导出和便携构建共用这条规则。离线检查逐项导入生成后的包级公开名称。
 
-源码中的 `.github/workflows/windows-portable.yml` 在固定的 Windows x64 和 Python 3.11.9 环境中运行离线测试，并通过构建和回读检查 ZIP。当前工作流只提供检查结果。可见桌面、真实设备和云服务由发布验收单独验证。 [第三方组件声明](docs/THIRD_PARTY_NOTICES.md)
+本地源码树不内置 GitHub Actions 或 Issue 模板。公开源码导出若要启用 Windows x64 的离线检查，应在导出仓库中单独提供工作流，并以本文件中的锁定环境和构建回执规则为准。可见桌面、真实设备和云服务始终由发布验收单独验证。 [第三方组件声明](docs/THIRD_PARTY_NOTICES.md)
 
-反馈请附最小复现与脱敏诊断。源码中的 `.github/ISSUE_TEMPLATE/bug-report.yml` 提供故障反馈表。
+反馈请附最小复现与脱敏诊断。

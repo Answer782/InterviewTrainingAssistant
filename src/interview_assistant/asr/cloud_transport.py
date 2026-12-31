@@ -52,6 +52,12 @@ class CloudAsrTask:
         self._opening_task: asyncio.Task | None = None
         self._socket_close_attempted = False
         self._socket_close_confirmed = False
+        # All callers must share one close pair for one socket.  The boolean
+        # above prevents a second attempt after the first one has started, but
+        # it is not enough for concurrent owners because the first pair may
+        # still be awaiting wait_closed().
+        self._socket_close_lock = asyncio.Lock()
+        self._socket_close_task: asyncio.Task | None = None
         self._receiver: asyncio.Task | None = None
         self._started = asyncio.Event()
         self._start_confirm_deadline: float | None = None
@@ -176,6 +182,7 @@ class CloudAsrTask:
         # The original opening operation owns a socket returned after its
         # close observer timed out too. It must never send or lose that socket.
         if self._closed:
+            await self._close_socket(self._socket)
             return
         if self._stop_requested():
             raise asyncio.CancelledError
@@ -436,6 +443,7 @@ class CloudAsrTask:
                 self._close_task = None
                 if not self._socket_close_confirmed:
                     self._socket_close_attempted = False
+                    self._socket_close_task = None
             raise
 
     async def _close_owned(self) -> None:
@@ -470,6 +478,11 @@ class CloudAsrTask:
                 async with self._send_lock:
                     if not self._socket_close_attempted:
                         await self._close_socket(socket)
+            elif self._socket_close_task is not None:
+                # A concurrent close owner may have started the pair and set
+                # the attempted flag before its wait_closed() completed.
+                # Join that single owner before reading the confirmation bit.
+                await asyncio.shield(self._socket_close_task)
             socket_confirmed = self._socket_close_confirmed
         receiver_confirmed = True
         if receiver is not None:
@@ -483,12 +496,26 @@ class CloudAsrTask:
             raise CloudAsrError("ASR-CLOSE-UNCONFIRMED") from None
 
     async def _close_socket(self, socket) -> None:
-        self._socket_close_attempted = True
+        async with self._socket_close_lock:
+            task = self._socket_close_task
+            if task is None:
+                self._socket_close_attempted = True
+                task = asyncio.create_task(
+                    self._close_socket_owned(socket), name="cloud-asr-socket-close-owned"
+                )
+                self._socket_close_task = task
+        # Shielding keeps the one socket owner alive when a close waiter is
+        # cancelled.  A later waiter joins this same task instead of issuing
+        # a second close()/wait_closed() pair.
+        await asyncio.shield(task)
+
+    async def _close_socket_owned(self, socket) -> None:
         closed = await self._close_operation(socket.close)
         waited = await self._close_operation(socket.wait_closed)
         self._socket_close_confirmed = closed and waited
 
     async def _close_operation(self, operation) -> bool:
+        self._close_operations[:] = [item for item in self._close_operations if not item.done()]
         try:
             pending = asyncio.create_task(operation(), name="cloud-asr-socket-close")
         except Exception:
@@ -498,6 +525,7 @@ class CloudAsrTask:
         self._close_operations.append(pending)
         pending.add_done_callback(self._observe_close_operation)
         done, _pending = await asyncio.wait({pending}, timeout=_CLOSE_TIMEOUT_SECONDS)
+        self._close_operations[:] = [item for item in self._close_operations if not item.done()]
         if pending not in done or pending.cancelled():
             return False
         return pending.exception() is None

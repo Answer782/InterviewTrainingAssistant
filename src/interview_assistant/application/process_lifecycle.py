@@ -49,6 +49,14 @@ PROCESS_STOP_GRACE_SECONDS = 2.0
 # leaked process and is force-terminated.
 ESTABLISHED_SESSION_STOP_GRACE_SECONDS = 20.0
 PROCESS_RELEASE_CHECK_SECONDS = 1.0
+# A failed force-stop may be explicitly rechecked once.  Further calls are
+# retained as a diagnosed terminal state instead of repeatedly touching the
+# same native owner.
+MAX_STOP_ATTEMPTS = 2
+# Handle close can fail transiently after the native owner has already
+# released.  Permit a small, explicit recheck budget for that narrow case,
+# while keeping force-stop retries capped separately.
+MAX_HANDLE_CLOSE_ATTEMPTS = 4
 
 
 ASR_TRANSPORT_FAULT_CODES = frozenset({
@@ -179,6 +187,27 @@ class WorkerFailure:
     stage: str
     retryable: bool = False
     lost_speaker: str | None = None
+
+
+@dataclass(frozen=True)
+class CleanupReceipt:
+    """Bounded, owner-level evidence from one close attempt.
+
+    ``confirmed`` describes the owner's own close acknowledgement.  ``drained``
+    describes whether queued work was consumed before close.  These values are
+    intentionally independent from the process-tree receipt because a worker
+    can disappear after its owner failed.  ``late_owner`` records completion
+    observed only after the normal stop deadline or force request.
+    """
+
+    owner: str = ""
+    attempt: int = 1
+    confirmed: bool = False
+    drained: bool = False
+    stopped: bool = False
+    error_code: str = ""
+    late_owner: bool = False
+    first_failure: str | None = None
 
 
 def safe_audio_probe_failure(speaker, code) -> AudioProbeFailure | None:
@@ -395,12 +424,14 @@ def desktop_probe_cleanup_status(exit_code: int | None) -> str | None:
 
 class WorkerCleanupError(RuntimeError):
     def __init__(self, failures: WorkerCleanupFailure, *, startup_failure: str | None = None,
-                 probe_failure: AudioProbeFailure | None = None):
+                 probe_failure: AudioProbeFailure | None = None,
+                 cleanup_receipts: tuple[CleanupReceipt, ...] = ()):
         super().__init__(startup_failure if startup_failure is not None and not failures
                          else "SESSION-CLOSE-UNCONFIRMED")
         self.failures = failures
         self.startup_failure = startup_failure
         self.probe_failure = probe_failure
+        self.cleanup_receipts = tuple(cleanup_receipts)
 
     @property
     def exit_code(self) -> int:
@@ -435,6 +466,14 @@ class StopReceipt:
     retired_after_fault: bool = False
     worker_failure: WorkerFailure | None = None
     cleanup_pending_at_force: tuple[str, ...] | None = None
+    # P0 close diagnostics. Appended with defaults so existing positional
+    # consumers remain source-compatible.
+    attempt: int = 1
+    confirmed: bool = False
+    drained: bool = False
+    late_owner: bool = False
+    first_failure: str | None = None
+    cleanup_receipts: tuple[CleanupReceipt, ...] = ()
 
 
 class SessionProcessLifecycle:
@@ -471,6 +510,7 @@ class SessionProcessLifecycle:
         self._release_deadline: float | None = None
         self._stop_started = 0.0
         self._force_attempted = False
+        self._stop_attempt = 0
         self._cleanup_pending_at_force: tuple[str, ...] | None = None
         self.forced = False
         self.last_stop: StopReceipt | None = None
@@ -501,6 +541,7 @@ class SessionProcessLifecycle:
             # remaining cleanup, with no second graceful interval.
             self.worker = error.owner
             self._stop_started = self._deadline = self._clock()
+            self._stop_attempt = 1
             self._release_deadline = self._deadline + PROCESS_RELEASE_CHECK_SECONDS
             self._stop_signal = "not_needed"
             self._force_result = error.force
@@ -581,6 +622,7 @@ class SessionProcessLifecycle:
             self._force_result = "not_needed"
             self._tree = self._ports = "unchecked"
             self._handles = "retained"
+            self._stop_attempt = 1
             try:
                 self.worker.request_stop()
             except Exception:
@@ -592,6 +634,28 @@ class SessionProcessLifecycle:
     def retry_stop(self) -> None:
         """Explicit resource recheck; does not grant another graceful interval."""
         if self.state is ProcessState.FAILED:
+            # A force attempt may have completed asynchronously after the
+            # bounded observation window.  If the owner now proves released,
+            # finalize that same owner without issuing another native force.
+            if self.worker is not None and self._force_result in {"failed", "sent"}:
+                if self._released(self.worker):
+                    self._finish_stop(self.worker)
+                    return
+            if self._force_result == "not_needed" and self._handles == "failed":
+                if self._stop_attempt >= MAX_HANDLE_CLOSE_ATTEMPTS:
+                    self.error_code = self.error_code or "PROCESS-HANDLE-CLOSE-RETRY-EXHAUSTED"
+                    return
+                self._stop_attempt += 1
+                self._reopen_at = None
+                self._stop()
+                self.tick()
+                return
+            if self._stop_attempt >= MAX_STOP_ATTEMPTS:
+                # Retain the original owner and failure without an unbounded
+                # sequence of native force attempts.
+                self.error_code = self.error_code or "PROCESS-STOP-RETRY-EXHAUSTED"
+                return
+            self._stop_attempt += 1
             self._reopen_at = None
             self._stop()
             self.tick()
@@ -678,8 +742,17 @@ class SessionProcessLifecycle:
         answer_request_code = None
         worker_failure = None
         service_cleanup = "not_reported"
+        cleanup_receipts: tuple[CleanupReceipt, ...] = ()
         if self._worker_reports_cleanup:
             startup_failure, cleanup_failures, probe_failure, startup_failure_code = _worker_exit_details(exit_code)
+            flags = WorkerCleanupFailure(0)
+            for name in cleanup_failures:
+                try:
+                    flags |= WorkerCleanupFailure[name.upper()]
+                except KeyError:
+                    # Exit-code decoding already bounds this list.  Keep the
+                    # receipt conservative if a future flag is unknown here.
+                    pass
             # The exact probe owner can publish its safe first cause before
             # the original provider close and without business IPC delivery.
             probe_slot = getattr(self.worker, "audio_probe_failure_slot", None)
@@ -712,6 +785,31 @@ class SessionProcessLifecycle:
                     startup_failure_code = startup_failure_code or worker_failure.code
             if service_cleanup != "confirmed":
                 self.error_code = self.error_code or "SESSION-CLOSE-UNCONFIRMED"
+            # Preserve a stable owner-level view even when the worker exited
+            # before it could send a richer close report.  This is diagnostic
+            # evidence and never drives another retry by itself.
+            late_owner = self._force_result == "sent"
+            stopped = service_cleanup in {"confirmed", "failed", "forced"}
+            cleanup_receipts = tuple(
+                CleanupReceipt(
+                    owner=flag.name.lower(),
+                    attempt=max(1, self._stop_attempt),
+                    confirmed=service_cleanup == "confirmed" and not bool(flags & flag),
+                    drained=service_cleanup == "confirmed" and not bool(flags & flag),
+                    stopped=stopped,
+                    error_code=(f"WORKER-CLEANUP-{flag.name}" if bool(flags & flag) else ""),
+                    late_owner=late_owner,
+                    first_failure=(f"WORKER-CLEANUP-{flag.name}" if bool(flags & flag) else None),
+                )
+                for flag in WorkerCleanupFailure
+            )
+        else:
+            late_owner = False
+        confirmed = service_cleanup == "confirmed" and self._handles == "closed"
+        drained = self._tree == "released" and self._ports in {"released", "not_tracked"}
+        first_failure = next((item.first_failure for item in cleanup_receipts if item.first_failure), None)
+        if first_failure is None and self.error_code:
+            first_failure = self.error_code
         self.last_stop = StopReceipt(
             round((self._clock() - self._stop_started) * 1000), self._stop_signal,
             self._force_result, self._tree, self._ports, self._handles, self.error_code,
@@ -723,6 +821,9 @@ class SessionProcessLifecycle:
             retired_after_fault=self._fault_retiring,
             worker_failure=worker_failure,
             cleanup_pending_at_force=self._cleanup_pending_at_force,
+            attempt=max(1, self._stop_attempt), confirmed=confirmed, drained=drained,
+            late_owner=late_owner, first_failure=first_failure,
+            cleanup_receipts=cleanup_receipts,
         )
 
     def _stop_failed(self, code: str) -> None:

@@ -447,20 +447,23 @@ def safe_response_byte_limit(value: object) -> dict[str, int] | None:
     return None
 
 
-def _answer_failure_detail(event: dict) -> str:
+def _answer_failure_detail(event: object) -> str:
+    """Return a bounded answer failure label for any untrusted event value."""
+    event = _mapping_or_empty(event)
     if event.get("kind") != "answer_result" or event.get("status") not in {"failed", "truncated"}:
         return ""
     if event.get("code") == "sse_response_too_large":
-        if size := event.get("response_byte_limit"):
+        size = safe_response_byte_limit(event.get("response_byte_limit"))
+        if size:
             return f"收到 {size['received_bytes']} 字节 · 本地上限 {size['limit_bytes']} 字节"
         return ""
     label = _ANSWER_TIMEOUT_LABELS.get(event.get("code"), "")
     if not label:
         return ""
     timing = _mapping_or_empty(event.get("latency_ms"))
-    if event["code"] == "read_timeout":
+    if event.get("code") == "read_timeout":
         label += "（已显示首段正文）" if "first_body_to_result_ms" in timing else "（尚未显示首段正文）"
-    if type(elapsed := timing.get("dispatch_to_result_ms")) is int:
+    if type(elapsed := timing.get("dispatch_to_result_ms")) is int and elapsed >= 0:
         label += f" · 派发至终态 {elapsed} 毫秒"
     return label
 
@@ -588,9 +591,16 @@ def safe_capture_gap(value: object) -> dict:
     if isinstance(recovery, dict):
         details = {
             key: count for key in ("buffered_frames", "required_ms", "reconnect_ms", "buffered_span_ms",
-                                      "buffer_limit_ms", "dropped_frames", "dropped_ms", "attempts", "retry_wait_ms", "buffered_bytes")
+                                      "buffer_limit_ms", "dropped_frames", "dropped_ms", "attempts", "retry_wait_ms",
+                                      "buffered_bytes")
             if type(count := recovery.get(key)) is int and 0 <= count <= 2**31 - 1
         }
+        limit_triggered = recovery.get("limit_triggered")
+        if isinstance(limit_triggered, (list, tuple)):
+            safe_limits = tuple(item for item in limit_triggered
+                                if item in {"duration", "bytes", "blocks"})
+            if safe_limits:
+                details["limit_triggered"] = list(dict.fromkeys(safe_limits))
         if type(quality := recovery.get("quality_warning")) is bool:
             details["quality_warning"] = quality
         if details:

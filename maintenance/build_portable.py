@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -68,11 +69,59 @@ RETRIEVAL_ASSETS = {
     "semantic/gte-multilingual-base/model_int8.onnx": "ab2bd164ebd8ca9003dc49a981b611e849b5d326f504c8873ba76e07fa6c0082",
     "semantic/gte-multilingual-base/tokenizer.json": "3a56def25aa40facc030ea8b0b87f3688e4b3c39eb8b45d5702b3a1300fe2a20",
 }
+SOURCE_LOCK_NAME = "source-lock.json"
 
 
 def _sha256(path: Path) -> str:
     with path.open("rb") as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _source_tree_identity(root: Path) -> tuple[str, int]:
+    """Return a stable digest for source files used by the portable build.
+
+    Generated caches and archives are excluded so a previous failed build cannot
+    silently change the source identity used in a later build.
+    """
+    files = sorted(
+        path for path in root.rglob("*")
+        if path.is_file()
+        and not any(part.casefold() in {".git", "__pycache__"} for part in path.relative_to(root).parts)
+        and path.suffix.casefold() not in {".pyc", ".pyo", ".zip"}
+    )
+    rows = []
+    for path in files:
+        relative = path.relative_to(root).as_posix()
+        rows.append(f"{relative}|{_sha256(path)}|{path.stat().st_size}")
+    payload = "\n".join(rows).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest(), len(files)
+
+
+def _source_lock(root: Path) -> dict[str, object]:
+    """Build the provenance fields copied into the bundle and archive receipt."""
+    tree_sha256, file_count = _source_tree_identity(root)
+    build_id = os.environ.get("INTERVIEW_BUILD_ID", "").strip()
+    if not build_id:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        build_id = f"local-{stamp}-{tree_sha256[:12]}"
+    github_commit = (
+        os.environ.get("INTERVIEW_GITHUB_COMMIT", "").strip()
+        or os.environ.get("GITHUB_SHA", "").strip()
+        or "unavailable"
+    )
+    return {
+        "schema_version": 1,
+        "build_id": build_id,
+        "source_root": str(root),
+        "source_tree_sha256": tree_sha256,
+        "source_file_count": file_count,
+        "github_repository": os.environ.get(
+            "INTERVIEW_GITHUB_REPOSITORY", "https://github.com/Answer782/InterviewTrainingAssistant"
+        ),
+        "github_commit": github_commit,
+        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "status": "unverified-github-commit" if github_commit == "unavailable" else "locked",
+    }
 
 
 def _is_reparse(path: Path) -> bool:
@@ -574,6 +623,7 @@ def build(output: Path, *, retrieval_models: Path | None = None, keep_scratch: b
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     stage = output / "build-inputs"
+    source_lock = _source_lock(ROOT)
     inventory = _stage_sources(stage)
     lock = stage / "requirements.lock"
 
@@ -615,6 +665,9 @@ run(sys.argv[2:])
     package = output / NAME
     for relative in (*PUBLIC_FILES, PORTABLE_MARKER):
         _copy(stage / relative, package / relative)
+    (package / SOURCE_LOCK_NAME).write_text(
+        json.dumps(source_lock, ensure_ascii=False, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
     retrieval_inventory = _bundle_retrieval_assets(retrieval_models.absolute(), package) if retrieval_models else {}
     collected = json.loads((stage / "collected-inputs.json").read_text(encoding="utf-8"))
     dependencies, vendored_dependencies = _dependency_notices(package, collected)
@@ -622,6 +675,7 @@ run(sys.argv[2:])
     _native_notices(package, native)
     target = output / ARCHIVE_NAME
     _write_archive(package, target, require_native_notice=True, build_receipt={
+        **source_lock,
         "python": platform.python_version(), "inputs_sha256": inventory,
         "python_environment_sha256": hashlib.sha256(json.dumps(environment, sort_keys=True).encode()).hexdigest(),
         "python_site_startup": environment["python"]["site_startup"],

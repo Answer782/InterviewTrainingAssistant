@@ -10,6 +10,18 @@ from enum import StrEnum
 from ..domain import SpeakerLabel
 
 
+AUTO_SUBMIT_WAIT_DEFAULT_MS = 500
+SUPPLEMENT_MIN_WAIT_DEFAULT_MS = 1_000
+SUPPLEMENT_MAX_WAIT_DEFAULT_MS = 10_000
+UNFINISHED_PAUSE_DEFAULT_MS = 1_200
+
+
+def _validate_ms(name: str, value: int, *, low: int, high: int, step: int | None = None) -> int:
+    if type(value) is not int or not low <= value <= high or (step is not None and value % step):
+        raise ValueError(f"{name} must be an integer in [{low}, {high}]")
+    return value
+
+
 class QuestionCategory(StrEnum):
     PROJECT = "project"
     KNOWLEDGE = "knowledge"
@@ -25,8 +37,58 @@ class EndpointPolicy:
     # A valid interviewer endpoint is actionable even when ASR returned a
     # fragment.  Keep the endpoint in the user's 0.8--1.2 s operating band.
     normal_pause_ms: int = 800
-    unfinished_pause_ms: int = 1200
+    unfinished_pause_ms: int = UNFINISHED_PAUSE_DEFAULT_MS
     maximum_wait_ms: int = 2500
+    auto_submit_wait_ms: int = AUTO_SUBMIT_WAIT_DEFAULT_MS
+
+    def __post_init__(self) -> None:
+        _validate_ms("normal_pause_ms", self.normal_pause_ms, low=0, high=600_000)
+        _validate_ms("unfinished_pause_ms", self.unfinished_pause_ms, low=200, high=5_000, step=100)
+        _validate_ms("maximum_wait_ms", self.maximum_wait_ms, low=0, high=600_000)
+        _validate_ms("auto_submit_wait_ms", self.auto_submit_wait_ms, low=100, high=10_000, step=100)
+
+    @classmethod
+    def from_settings(cls, settings) -> "EndpointPolicy":
+        return cls(normal_pause_ms=settings.endpoint_pause_ms,
+                   unfinished_pause_ms=settings.unfinished_pause_ms,
+                   maximum_wait_ms=settings.maximum_turn_wait_ms,
+                   auto_submit_wait_ms=settings.interviewer_final_delay_ms)
+
+    @property
+    def interviewer_final_delay_ms(self) -> int:
+        """Compatibility spelling used by settings/diagnostic consumers."""
+        return self.auto_submit_wait_ms
+
+
+@dataclass(frozen=True, slots=True)
+class SupplementPolicy:
+    """Immutable per-session supplement window.
+
+    The lower bound keeps a short continuation in the current candidate. The
+    upper bound is the last point at which a supplement may still be judged.
+    """
+
+    min_wait_ms: int = SUPPLEMENT_MIN_WAIT_DEFAULT_MS
+    max_wait_ms: int = SUPPLEMENT_MAX_WAIT_DEFAULT_MS
+
+    def __post_init__(self) -> None:
+        _validate_ms("supplement_min_wait_ms", self.min_wait_ms, low=1_000, high=10_000, step=100)
+        _validate_ms("supplement_max_wait_ms", self.max_wait_ms, low=1_000, high=10_000, step=100)
+        if self.min_wait_ms > self.max_wait_ms:
+            raise ValueError("supplement_min_wait_ms must not exceed supplement_max_wait_ms")
+
+    @classmethod
+    def from_settings(cls, settings) -> "SupplementPolicy":
+        return cls(settings.interviewer_supplement_min_wait_ms,
+                   settings.interviewer_supplement_max_wait_ms)
+
+    @property
+    def interviewer_supplement_min_wait_ms(self) -> int:
+        return self.min_wait_ms
+
+    @property
+    def interviewer_supplement_max_wait_ms(self) -> int:
+        return self.max_wait_ms
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,7 +147,11 @@ class TurnDetector:
         # endpoint gate.  Interviewers commonly pause after a statement,
         # open clause, or ASR-truncated fragment; all valid text must enter
         # the ordinary commit path at the same silence boundary.
-        threshold = self.policy.normal_pause_ms
+        # A partial ASR suffix is explicitly allowed a longer unfinished
+        # pause. Final text still uses the responsive normal endpoint.
+        threshold = (self.policy.unfinished_pause_ms
+                     if self._pieces and not self._pieces[-1].is_final
+                     else self.policy.normal_pause_ms)
         if silence_ms >= threshold or age_ms >= self.policy.maximum_wait_ms:
             return self._commit_if_ready(now_ms, force=True)
         return ()

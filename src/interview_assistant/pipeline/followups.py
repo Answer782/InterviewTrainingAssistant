@@ -12,6 +12,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
+from .turns import SupplementPolicy
+
 
 @dataclass(frozen=True, slots=True)
 class FollowUpDecision:
@@ -28,10 +30,25 @@ class FollowUpAggregator:
     def __init__(
         self,
         *,
+        policy: SupplementPolicy | None = None,
         immediate_window_ms: int = 2_500,
         short_window_ms: int = 6_000,
         long_window_ms: int = 15_000,
     ) -> None:
+        # Keep the historical constructor defaults for embedders that have
+        # not migrated yet. Production callers pass the immutable session
+        # policy, whose bounds are 1 s and 10 s.
+        if policy is not None:
+            self.policy = policy
+            immediate_window_ms = policy.min_wait_ms
+            long_window_ms = policy.max_wait_ms
+            short_window_ms = min(max(policy.min_wait_ms * 6, policy.min_wait_ms), policy.max_wait_ms)
+        else:
+            self.policy = SupplementPolicy(min_wait_ms=1_000, max_wait_ms=10_000)
+        if int(immediate_window_ms) < 0 or int(short_window_ms) < 0 or int(long_window_ms) < 0:
+            raise ValueError("follow-up windows must not be negative")
+        if int(immediate_window_ms) > int(short_window_ms) or int(short_window_ms) > int(long_window_ms):
+            raise ValueError("follow-up windows must be ordered")
         self.immediate_window_ms = int(immediate_window_ms)
         self.short_window_ms = int(short_window_ms)
         self.long_window_ms = int(long_window_ms)

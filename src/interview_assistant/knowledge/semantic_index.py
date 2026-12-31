@@ -74,12 +74,33 @@ def semantic_answer_library_sha256(metadata: dict[str, object]) -> str:
     return str(metadata.get("answer_library_sha256", metadata.get("pack_sha256", ""))).strip().lower()
 
 
-class SemanticOnnxIndex:
-    """Load a precomputed vector index and encode only the current question."""
+def _normalise_pack_epoch(value: object) -> str:
+    """Keep generation comparison deterministic while accepting legacy blanks."""
+    return str(value or "").strip().lower()
 
-    def __init__(self, index_path: Path, model_path: Path) -> None:
+
+class SemanticOnnxIndex:
+    """Load a precomputed vector index and encode only the current question.
+
+    ``SemanticOnnxIndex`` is intentionally reusable because answer libraries
+    keep one optional semantic layer around for the lifetime of a session.
+    The first implementation cached a failed ``load`` forever, though.  When
+    a staged material import replaced the model or index, that object could
+    therefore remain permanently unavailable.  A pack epoch is a cheap,
+    explicit generation fence.  Owners call :meth:`bind_generation` when a
+    candidate is ready to be activated and a changed epoch clears all derived
+    state before the next load.
+    """
+
+    def __init__(self, index_path: Path, model_path: Path, *, pack_epoch: str = "") -> None:
         self.index_path = Path(index_path)
         self.model_path = Path(model_path)
+        self._pack_epoch = _normalise_pack_epoch(pack_epoch)
+        self._base_pack_epoch = self._pack_epoch
+        # A scoped runtime epoch may be derived from the manifest epoch after
+        # the index is loaded. Keep both identities acceptable for metadata
+        # validation while the rows remain fenced to the current object.
+        self._accepted_pack_epochs: set[str] = ({self._pack_epoch} if self._pack_epoch else set())
         self._session = None
         self._tokenizer = None
         self._input_names: frozenset[str] = frozenset()
@@ -102,12 +123,87 @@ class SemanticOnnxIndex:
         return self._load_error
 
     @property
+    def pack_epoch(self) -> str:
+        """The generation currently bound to this optional index."""
+        return self._pack_epoch
+
+    @property
+    def generation(self) -> str:
+        """Alias used by diagnostics that display all generation fences."""
+        return self._pack_epoch
+
+    @property
     def metadata(self) -> dict[str, object]:
         return dict(self._metadata)
+
+    def diagnostics(self) -> dict[str, object]:
+        """Return non-sensitive load state for startup and scene diagnostics."""
+        return {
+            "pack_epoch": self._pack_epoch,
+            "loaded": bool(self._loaded),
+            "load_attempted": bool(self._load_attempted),
+            "load_error": self._load_error,
+        }
+
+    def bind_generation(self, pack_epoch: str, *, reason: str = "pack_generation_changed") -> bool:
+        """Bind this object to one pack generation.
+
+        The return value reports whether the bound generation changed.  The
+        first bind only records the generation.  A later bind invalidates all
+        loaded vectors and failure state atomically under the same lock used
+        by :meth:`load`.  The process-wide encoder session is retained because
+        pack epochs identify evidence rows, while model assets are shared.
+        """
+        generation = _normalise_pack_epoch(pack_epoch)
+        with self._load_lock:
+            if generation == self._pack_epoch:
+                return False
+            previous = self._pack_epoch
+            self._pack_epoch = generation
+            self._accepted_pack_epochs = {
+                value for value in (self._base_pack_epoch, generation) if value
+            }
+            # An empty initial generation is an unbound legacy caller.  If it
+            # already attempted a load, clear that result so the newly bound
+            # generation gets a fresh asset check.
+            changed = bool(previous or self._load_attempted)
+            if changed:
+                # A pack epoch changes the rows and their ownership.  The
+                # model asset is process-wide and remains immutable across
+                # pack generations, so retain its native session and avoid a
+                # needless ONNX reinitialization.
+                self._invalidate_locked(reason, preserve_encoder=True)
+            return changed
 
     def load(self) -> bool:
         with self._load_lock:
             return self._load_once()
+
+    def invalidate(self, *, reason: str = "invalidated") -> None:
+        """Forget a failed or stale load so a new material generation can retry.
+
+        The index object is intentionally reusable across project preparation,
+        but a failed first load must not poison later asset replacement.  The
+        lock keeps invalidation atomic with ``load`` and clears all derived
+        arrays before the next generation is allowed to publish.
+        """
+        with self._load_lock:
+            self._invalidate_locked(reason)
+
+    def _invalidate_locked(self, reason: str, *, preserve_encoder: bool = False) -> None:
+        """Clear derived state while ``_load_lock`` is held."""
+        if not preserve_encoder:
+            self._session = None
+            self._tokenizer = None
+            self._input_names = frozenset()
+            self._encoder = None
+        self._vectors = None
+        self._entry_ids = ()
+        self._patterns = ()
+        self._metadata = {}
+        self._loaded = False
+        self._load_attempted = False
+        self._load_error = str(reason or "invalidated")
 
     def _load_once(self) -> bool:
         if self._load_attempted:
@@ -118,6 +214,10 @@ class SemanticOnnxIndex:
                 self._load_error = "semantic index or ONNX model is absent"
                 return False
             self._vectors, self._entry_ids, self._patterns, self._metadata = read_semantic_rows(self.index_path)
+            declared_epoch = _normalise_pack_epoch(self._metadata.get("pack_epoch", ""))
+            if (self._pack_epoch and declared_epoch
+                    and declared_epoch not in self._accepted_pack_epochs):
+                raise ValueError("semantic index pack epoch differs from current generation")
             self._load_session()
             if self._encoder is None:
                 raise ValueError("semantic encoder is absent")
@@ -125,6 +225,7 @@ class SemanticOnnxIndex:
             if probe.shape != (1, self._vectors.shape[1]):
                 raise ValueError("semantic index dimension differs from encoder output")
             self._loaded = True
+            self._load_error = ""
             return self.available
         except Exception as exc:  # optional enhancement must never break startup
             self._load_error = "encoder_asset_mismatch" if isinstance(exc, LocalEncoderAssetMismatch) else type(exc).__name__
